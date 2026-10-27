@@ -1,5 +1,30 @@
 #!/usr/bin/env python3
-"""Refresh benchmarks/manifest.json from current evidence and build artifacts."""
+"""Refresh benchmarks/manifest.json from current evidence and build artifacts.
+
+Canonical capture flow (#1429): the manifest must describe the exact binary
+that produced the committed evidence. This script therefore refuses to
+produce a manifest that lies:
+
+  1. refuses ambient RUSTFLAGS/CFLAGS beyond the canonical remaps — composed
+     ambient flags silently break byte identity with `bun run verify` and
+     release packets;
+  2. refuses uncommitted changes under the binary/pack/harness inputs — the
+     manifest's commit field must describe the tree that was built;
+  3. builds the canonical release pair itself (cargo build --release
+     -p velqu-runtime -p q-bytecode-tool, the REBUILD.md §3 / ga-native-repro
+     mode) so the hashed binary is never a stale or wrong-mode artifact left
+     in target/ by an unrelated earlier build — a `--workspace` build of the
+     same tree produces a byte-different velqu-runtime;
+  4. refuses to bind evidence recorded by a different binary: every suite
+     summary records binaryHashes and must match the freshly built hash.
+     This makes a repeat of the 2026-09-16 refresh (which bound 09-10 runs
+     to a 09-16 binary — see
+     docs/reports/benchmark-manifest-capture-integrity.md) mechanically
+     impossible.
+
+Run at an evidence checkpoint after `scripts/benchmark` has recaptured the
+full suite.
+"""
 import hashlib
 import json
 import os
@@ -12,6 +37,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CANONICAL_BUILD = ["cargo", "build", "--locked", "--release", "-p", "velqu-runtime", "-p", "q-bytecode-tool"]
+# Everything that feeds the binary, the packs, or the harness. Evidence
+# OUTPUTS (benchmarks/raw/**, summaries, reports) may be dirty — they are
+# what is being captured.
+INPUT_PATHS = [
+    "crates", "packages", "examples", "baselines", "scripts",
+    "benchmarks/harness", "benchmarks/type-scale/measure.ts",
+    "Cargo.toml", "Cargo.lock", ".cargo",
+]
+SUMMARIES = [
+    "benchmarks/raw/route-count/summary.json",
+    "benchmarks/raw/cold-start/summary.json",
+    "benchmarks/raw/warm/summary.json",
+]
+
+def die(msg):
+    print(f"refresh-benchmark-manifest: {msg}", file=sys.stderr)
+    sys.exit(1)
 
 def sha256(path):
     h = hashlib.sha256()
@@ -39,6 +82,34 @@ if len(sys.argv) != 2 or not re.fullmatch(r'[0-9a-f]{40}', sys.argv[1]):
 commit = sys.argv[1]
 if commit != version(['git', 'rev-parse', '--verify', 'HEAD']):
     raise SystemExit('HEAD no longer matches the benchmark capture commit')
+
+# --- #1429 guards (see module docstring) ---
+_src = str(ROOT)
+for _var, _want in (("RUSTFLAGS", f"--remap-path-prefix={_src}=/velqu-src"),
+                    ("CFLAGS", f"-ffile-prefix-map={_src}=/velqu-src -fdebug-prefix-map={_src}=/velqu-src")):
+    _got = os.environ.get(_var, "").strip()
+    if _got and _got != _want:
+        die(f"ambient {_var}={_got!r} differs from the canonical remaps; unset it or export exactly {_want!r}")
+_dirty = subprocess.run(["git", "status", "--porcelain", "--", *INPUT_PATHS],
+                        cwd=ROOT, capture_output=True, text=True).stdout.strip()
+if _dirty:
+    die("uncommitted changes under build inputs — manifest commit would not describe the built tree:\n" + _dirty)
+_env = dict(os.environ)
+_env["RUSTFLAGS"] = f"--remap-path-prefix={_src}=/velqu-src"
+_env["CFLAGS"] = f"-ffile-prefix-map={_src}=/velqu-src -fdebug-prefix-map={_src}=/velqu-src"
+if subprocess.run(CANONICAL_BUILD, cwd=ROOT, env=_env).returncode != 0:
+    die("canonical release build failed: " + " ".join(CANONICAL_BUILD))
+_runtime_hash = sha256(ROOT / "target/release/velqu-runtime")
+for _rel in SUMMARIES:
+    if not (ROOT / _rel).is_file():
+        die(f"missing {_rel} — run scripts/benchmark to capture the full suite first")
+    _recorded = (read_json(_rel).get("binaryHashes") or {}).get("target/release/velqu-runtime")
+    if not _recorded:
+        die(f"{_rel} does not record binaryHashes — rerun scripts/benchmark with the updated harness")
+    if _recorded != _runtime_hash:
+        die(f"{_rel} records harness binary {_recorded[:12]}... but canonical build hashes "
+            f"{_runtime_hash[:12]}... — evidence was produced by a different binary; recapture required")
+
 warm = read_json('benchmarks/raw/warm/summary.json')
 cold = read_json('benchmarks/raw/cold-start/summary.json')
 route = read_json('benchmarks/raw/route-count/summary.json')
@@ -60,6 +131,9 @@ manifest = {
         'typescriptVersion': '5.9.3',
         'rustcVersion': version(['rustc', '--version']),
         'pinnedEngine': 'quickjs-ng 0.15.1 via rquickjs 0.12.2',
+        # #1429: the release binary's build mode is part of its identity —
+        # workspace-wide feature unification produces a different binary.
+        'buildCommand': ' '.join(CANONICAL_BUILD),
         'loadGenerator': 'benchmarks/harness/warm.ts, cold-start.ts, route-count.ts',
         'startupProfiler': 'scripts/capture-startup-profile.py',
         'allocatorProfiler': 'scripts/alloc-tracer.c via LD_PRELOAD',
