@@ -1,0 +1,11 @@
+{
+  "name": "@velqu/bench-type-scale",
+  "private": true,
+  "version": "0.1.0",
+  "dependencies": {
+    "@velqu/contract": "workspace:*",
+    "@velqu/core": "workspace:*",
+    "@velqu/schema": "workspace:*",
+    "@velqu/treaty": "workspace:*"
+  }
+}

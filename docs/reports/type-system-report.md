@@ -32,21 +32,24 @@ Sources: `packages/{schema,core,contract,treaty}`, `benchmarks/type-scale/`,
 6. **Published-contract mode**: `@velqu/contract` `RouteContract` shape drives
    the same Treaty client as source mode would; the compiler (M2) generates
    the `Api` type from the app — hand-written proof exists in the test.
-7. **Negative typing caught**: `@ts-expect-error` fixtures and a
-   deliberate wrong-typed call are rejected by tsc at 100/500/1,000 routes
-   (`negativeCaught: CAUGHT`).
+7. **Negative typing**: the corrected scale harness first requires a clean
+   compile, then requires `tsc` to reject a boolean Treaty path parameter for
+   the intended reason. Treaty accepts both strings and numbers for these parameters.
 
-## Scale results (fresh `tsc --noEmit`)
+## Historical scale results (`tsc --noEmit`)
 
-| Routes | best / worst run | budget | status |
+The old harness read only stderr and did not require a successful compile.
+Its retained timings and `negativeCaught` flags do not establish successful
+compilation or type enforcement. Use a fresh capture from the corrected
+harness for any performance claim.
+
+| Routes | best / worst run | budget | original assessment (not verified) |
 |---:|---|---:|---|
 | 100 | 2.1s / 4.8s | ≤1.5s | FAIL (fixed tsc floor ≈2s dominates) |
 | 500 | 2.2s / 2.9s | ≤3.0s | PASS |
 | 1,000 | 2.7s / 5.8s | ≤5.0s | PASS (borderline worst-case) |
 
-Raw: `benchmarks/type-scale/results.json` (wall time, peak RSS ~425–467MB is
-tsc itself, declaration sizes 14–144KB). No O(n²) blowup: 10× routes ≈ 1.3×
-time after the fixed floor.
+Historical artifact: `benchmarks/type-scale/results.json`.
 
 ## Deviation recorded (ID-011)
 

@@ -4,15 +4,33 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+status=$(git status --porcelain --untracked-files=all)
+if [[ -n "$status" ]]; then
+  printf '%s\n' 'Benchmark capture requires a clean worktree. Run individual harnesses in scratch for diagnostics.' >&2
+  exit 1
+fi
+commit=$(git rev-parse --verify HEAD)
+for name in WARM_DURATION WARM_REPETITIONS WARM_CONCURRENCY WARM_CANDIDATES WARM_RUN_ID COLD_RUN_ID ROUTE_COUNT_RUN_ID VELQU_PACK; do
+  if [[ -v "$name" ]]; then
+    printf 'Benchmark capture does not accept %s overrides. Run individual harnesses in scratch for diagnostics.\n' "$name" >&2
+    exit 1
+  fi
+done
+
+if [[ "$(bun --version)" != 1.4.0 || "$(rustc --version)" != 'rustc 1.96.0 '* ]]; then
+  printf '%s\n' 'Benchmark capture requires Bun 1.4.0 and Rust 1.96.0.' >&2
+  exit 1
+fi
+
 # Match release hashes across checkout paths; rquickjs-sys embeds C OUT_DIR.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$(pwd)=/velqu-src"
 export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$(pwd)=/velqu-src -fdebug-prefix-map=$(pwd)=/velqu-src"
 
-bun install --silent
-cargo build --release --workspace --quiet
-(cd baselines/raw-rust && cargo build --release --quiet)
-# The elysia2 baseline has its own lockfile and deps; a fresh checkout has
-# no node_modules there and the baseline fails to boot without them (#1303).
+bun install --frozen-lockfile --silent
+cargo build --locked --release --workspace --quiet
+(cd baselines/raw-rust && cargo build --locked --release --quiet)
+# These baselines have their own lockfiles outside the root workspace.
 (cd baselines/elysia2 && bun install --frozen-lockfile --silent)
+(cd baselines/lugas && bun install --frozen-lockfile --silent)
 
-bun benchmarks/harness/run-all.ts "$@"
+bun benchmarks/harness/run-all.ts "$commit"

@@ -19,6 +19,7 @@ step "OKF bundle structural validation"
 ./scripts/validate-production-plan || fail "validate-production-plan"
 python3 scripts/generate-benchmark-reports.py --check || fail "benchmark-reports"
 python3 scripts/analyze-soak.test.py || fail "analyze-soak"
+python3 -B scripts/capture-startup-profile.test.py || fail "startup profiler tests"
 python3 scripts/generate-conformance-report.py --check || fail "conformance-reports"
 
 step "Rust workspace formatting"
@@ -67,7 +68,8 @@ step "Independent-build reproducibility (M26-007-D)"
 ./scripts/compare-builds || fail "compare-builds"
 
 step "TypeScript test suites (packages + examples + conformance)"
-if ! bun test packages examples/proof conformance docs/browser-wasm/evidence/q-008/candidate-index.test.ts 2>buntest.log; then
+if ! bun test packages examples/proof conformance docs/browser-wasm/evidence/q-008/candidate-index.test.ts \
+  scripts/validate-benchmark-evidence.test.ts 2>buntest.log; then
   tail -40 buntest.log; fail "bun test"
 fi
 rm -f buntest.log
