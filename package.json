@@ -6,7 +6,8 @@
     "packages/*",
     "examples/proof",
     "examples/c1-probe",
-    "benchmarks/harness"
+    "benchmarks/harness",
+    "benchmarks/type-scale"
   ],
   "scripts": {
     "verify": "./scripts/verify",

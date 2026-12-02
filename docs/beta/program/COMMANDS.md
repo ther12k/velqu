@@ -41,3 +41,5 @@ bun run benchmark:all
 ```
 
 Run only the targeted command during implementation. Run full verification in verification/evidence/gate packets.
+
+Run `bun run benchmark:all` from a clean checkout of the commit being measured, using the pinned toolchains and a quiet Linux host. The default warm stage alone uses 50 minutes of timed sampling; leave additional time for builds and the other stages. For reduced runs, use the individual harnesses in a disposable checkout so the captured reports and raw data stay separate. The native suite does not refresh the separate ramp or browser-WASM evidence.

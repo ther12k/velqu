@@ -12,7 +12,7 @@ Environment: 13th Gen Intel Core i5-13420H, Linux 7.0.0-28-generic x86_64. Relea
 
 ## Current repeated-run evidence
 
-The table reports the median across repetitions for each candidate/route/concurrency cell. The one-second cells are protocol evidence and should not be treated as a replacement for a longer steady-state benchmark.
+The table reports the median across repetitions for each candidate/route/concurrency cell. Each repetition is a separate 10s timed cell; the reported medians are not pooled request percentiles.
 
 | Candidate | Route | c | median p50 (μs) | median p95 (μs) | median p99 (μs) | errors |
 |---|---|---:|---:|---:|---:|---:|

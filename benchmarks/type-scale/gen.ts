@@ -5,6 +5,7 @@
  */
 import { defineApp, defineModule, route } from "@velqu/core";
 import { s } from "@velqu/schema";
+import { relative, resolve } from "node:path";
 
 const N = parseInt(process.argv[2] ?? "100", 10);
 const outDir = process.argv[3];
@@ -37,11 +38,11 @@ for (let i = 0; i < N; i++) {
 }
 client += `\n} });\n\nconst ok = await api.res7.get({ id: 7 }).get();\nif (ok.data) console.log(ok.data.id);\n`;
 
-let types = `import type { RouteContract } from "@velqu/contract";\n\nexport interface ProofApi {\n`;
+let types = `import type { RouteContract } from "@velqu/contract";\n\nexport type ProofApi = {\n`;
 for (let i = 0; i < N; i++) {
   types += `  "res${i}.get": RouteContract<"/res${i}/item/:id", "GET", { id: number }, Record<string, never>, undefined, { 200: { id: number; n: number } }>;\n`;
 }
-types += `}\n`;
+types += `};\n`;
 
 await Bun.write(`${outDir}/app.ts`, src);
 await Bun.write(`${outDir}/client.ts`, client);
@@ -50,17 +51,8 @@ await Bun.write(
   `${outDir}/tsconfig.json`,
   JSON.stringify(
     {
-      extends: "../../tsconfig.base.json",
-      compilerOptions: {
-        noEmit: true,
-        baseUrl: ".",
-        paths: {
-          "@velqu/core": ["../../packages/core/src/index.ts"],
-          "@velqu/schema": ["../../packages/schema/src/index.ts"],
-          "@velqu/treaty": ["../../packages/treaty/src/index.ts"],
-          "@velqu/contract": ["../../packages/contract/src/index.ts"],
-        },
-      },
+      extends: `./${relative(resolve(outDir), resolve(import.meta.dir, "../../tsconfig.base.json"))}`,
+      compilerOptions: { noEmit: true },
       include: ["*.ts"],
     },
     null,

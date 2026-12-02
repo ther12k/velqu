@@ -2,6 +2,7 @@
 """Validate raw benchmark/summary parity without interpreting performance claims."""
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -66,17 +67,113 @@ if cold:
         if result.get("total", {}).get("n") != count:
             errors.append(f"cold-start: summary n mismatch for {cell}")
 
-warm = load("benchmarks/raw/warm/summary.json")
-if warm:
-    rows = raw_rows(warm, "warm")
-    repetitions = warm.get("repetitions", 1)
-    required = len(warm.get("concurrencyLevels", [])) * 4 * 4 * repetitions
-    if warm.get("format", "").startswith("velqu-warm-load-v3") and len(rows) != required:
-        errors.append(f"warm: raw row count {len(rows)} != expected {required}")
-    if warm.get("format", "").startswith("velqu-warm-load-v3") and repetitions < 5:
-        errors.append(f"warm: repetitions {repetitions} < required 5")
-    if warm.get("format", "").startswith("velqu-warm-load-v3") and not warm.get("randomizedCandidateOrder"):
+WARM_V3 = "velqu-warm-load-v3-randomized-repetitions"
+WARM_V4 = "velqu-warm-load-v4-randomized-repetitions"
+WARM_CANDIDATES = {"velqu", "raw-rust", "raw-bun", "elysia2", "lugas"}
+WARM_ROUTES = {"C0", "C1", "C2", "C3"}
+# v3 did not declare candidates, and both four- and five-candidate captures
+# used the same format. Only the known pre-Lugas captures have the old matrix.
+WARM_PRE_LUGAS_RUNS = {"g0-warm-1787214167", "warm-1789054920075"}
+
+def measured_duration(value):
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+
+def validate_warm():
+    before = len(errors)
+    warm = load("benchmarks/raw/warm/summary.json")
+    if len(errors) != before:
+        return
+    if not isinstance(warm, dict):
+        errors.append("warm: summary must be a JSON object")
+        return
+    format_id = warm.get("format")
+    if format_id not in (WARM_V3, WARM_V4):
+        errors.append(f"warm: unsupported format {format_id!r}")
+        return
+
+    raw = warm.get("raw")
+    run_id = warm.get("runId")
+    repetitions = warm.get("repetitions")
+    levels = warm.get("concurrencyLevels")
+    if not isinstance(raw, str) or not raw:
+        errors.append("warm: missing or invalid raw path")
+    if not isinstance(run_id, str) or not run_id:
+        errors.append("warm: runId must be a nonempty string")
+    if type(repetitions) is not int or repetitions < 5:
+        errors.append("warm: repetitions must be an integer >= 5")
+    if (not isinstance(levels, list) or not levels
+            or any(type(level) is not int or level < 1 for level in levels)
+            or len(set(levels)) != len(levels)):
+        errors.append("warm: concurrencyLevels must list distinct positive integers")
+    if warm.get("randomizedCandidateOrder") is not True:
         errors.append("warm: randomizedCandidateOrder is not true")
+
+    candidates, routes = WARM_CANDIDATES, WARM_ROUTES
+    if format_id == WARM_V4:
+        duration = warm.get("durationSec")
+        if type(duration) is not int or duration < 1:
+            errors.append("warm: durationSec must be a positive integer")
+        for field, expected in (("candidateIds", candidates), ("routeIds", routes)):
+            declared = warm.get(field)
+            if (not isinstance(declared, list) or len(declared) != len(expected)
+                    or any(not isinstance(item, str) for item in declared)
+                    or set(declared) != expected):
+                errors.append(f"warm: {field} must list exactly {sorted(expected)} without duplicates")
+    elif (isinstance(run_id, str) and run_id in WARM_PRE_LUGAS_RUNS
+            and raw == f"benchmarks/raw/warm/{run_id}.jsonl"):
+        candidates = candidates - {"lugas"}
+
+    results = warm.get("results")
+    if not isinstance(results, list):
+        errors.append("warm: results must be an array")
+    if len(errors) != before:
+        return
+
+    levels = set(levels)
+    expected_count = len(candidates) * len(routes) * len(levels) * repetitions
+
+    def index_cells(rows, source):
+        by_cell = {}
+        for i, row in enumerate(rows, 1):
+            if not isinstance(row, dict):
+                errors.append(f"warm: {source} row {i} must be a JSON object")
+                continue
+            candidate, route, concurrency, repetition = cell = (
+                row.get("candidate"), row.get("routeId"), row.get("concurrency"), row.get("repetition"),
+            )
+            if (not isinstance(candidate, str) or candidate not in candidates
+                    or not isinstance(route, str) or route not in routes
+                    or type(concurrency) is not int or concurrency not in levels
+                    or type(repetition) is not int or not 1 <= repetition <= repetitions):
+                errors.append(f"warm: {source} row {i} has undeclared cell {cell!r}")
+            elif cell in by_cell:
+                errors.append(f"warm: {source} row {i} has duplicate cell {cell!r}")
+            elif row.get("runId") != run_id:
+                errors.append(f"warm: {source} row {i} runId does not match summary")
+            elif format_id == WARM_V4 and (
+                type(row.get("durationSec")) is not int or row["durationSec"] != duration
+                or type(row.get("totalRequests")) is not int
+                or type(row.get("errors")) is not int
+                or not 0 <= row["errors"] < row["totalRequests"]
+                or any(not measured_duration(row.get(key)) for key in ("rps", "p50Us", "p95Us", "p99Us"))
+            ):
+                errors.append(f"warm: {source} row {i} lacks a valid timed request measurement")
+            else:
+                by_cell[cell] = row
+        # Every indexed cell belongs to the matrix and is unique, so cardinality
+        # proves coverage without allocating the entire declared cross product.
+        if len(by_cell) != expected_count:
+            errors.append(f"warm: {source} missing {expected_count - len(by_cell)} of {expected_count} cells")
+        return by_cell
+
+    raw_cells = index_cells(read_raw_path(raw, "warm"), "raw")
+    summary_cells = index_cells(results, "summary")
+    for cell in sorted(raw_cells.keys() & summary_cells.keys()):
+        if raw_cells[cell] != summary_cells[cell]:
+            errors.append(f"warm: summary/raw mismatch for cell {cell!r}")
+
+validate_warm()
 
 profile = ROOT / "benchmarks/raw/profiles/startup-10000.json"
 if not profile.is_file():
@@ -89,13 +186,14 @@ else:
     except Exception as exc:
         errors.append(f"invalid startup profile JSON: {exc}")
 
-manifest = load("benchmarks/manifest.json")
+route = load("benchmarks/raw/route-count/summary.json")
+manifest = load(sys.argv[1] if len(sys.argv) == 2 else "benchmarks/manifest.json")
 if manifest:
     try:
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
         captured_commit = manifest.get("commit") or ""
         if len(captured_commit) != 40 or any(c not in "0123456789abcdef" for c in captured_commit):
-            errors.append(f"manifest: capture commit is not a full sha256 git hash: {captured_commit!r}")
+            errors.append(f"manifest: capture commit is not a full git object ID: {captured_commit!r}")
         elif subprocess.run(["git", "merge-base", "--is-ancestor", captured_commit, head], cwd=ROOT, capture_output=True).returncode != 0:
             # Ancestry proves provenance only when it HOLDS (e.g. evidence
             # captured directly on an ancestor such as master). The delivery
@@ -124,10 +222,44 @@ if manifest:
             errors.append("manifest: startup profile reference mismatch")
         if startup.get("allocation", {}).get("status") != "captured":
             errors.append("manifest: allocation profile is not captured")
+        if manifest.get("format") == "velqu-benchmark-manifest-v3":
+            warm = load("benchmarks/raw/warm/summary.json")
+            if warm and (warm.get("format") != WARM_V4 or manifest.get("runs", {}).get("warm") != {
+                "runId": warm.get("runId"), "raw": warm.get("raw"),
+                "repetitions": warm.get("repetitions"), "rows": len(warm.get("results", [])),
+                "fixture": "warmColdFixturePack",
+            }):
+                errors.append("manifest: warm run does not match validated evidence")
+            required_paths = {
+                "warmColdFixturePack": "benchmarks/raw/packs/warm-cold-fixture.qpack",
+                "warmSamples": (warm or {}).get("raw"),
+                "coldSamples": (cold or {}).get("results", [{}])[0].get("raw"),
+                "routeCountSamples": (route or {}).get("raw"),
+                "startupProfile": "benchmarks/raw/profiles/startup-10000.json",
+                "startupAllocation": "benchmarks/raw/profiles/startup-10000.alloc.json",
+            }
+            for name, expected in required_paths.items():
+                if not expected or manifest.get("artifacts", {}).get(name, {}).get("path") != expected:
+                    errors.append(f"manifest: missing or mismatched artifact binding for {name}")
+            profile_data = load("benchmarks/raw/profiles/startup-10000.json") or {}
+            allocation = load("benchmarks/raw/profiles/startup-10000.alloc.json")
+            ready = profile_data.get("ready", {})
+            stages = ready.get("stages", [])
+            if (profile_data.get("status") != "captured" or ready.get("event") != "ready"
+                    or not measured_duration(ready.get("startupMs")) or ready["startupMs"] == 0
+                    or not stages or any(not measured_duration(stage.get("ms")) for stage in stages)
+                    or "listen" not in {stage.get("stage") for stage in stages}
+                    or profile_data.get("startupStages") != stages
+                    or profile_data.get("termination") != "ready-line-bounded"
+                    or startup.get("termination") != profile_data["termination"]):
+                errors.append("manifest: startup profile lacks a valid readiness measurement")
+            captured = profile_data.get("allocation", {})
+            if (not allocation or captured.get("status") != "captured"
+                    or captured.get("counts") != allocation or startup.get("allocation") != captured):
+                errors.append("manifest: startup allocation does not match captured sidecar")
     except Exception as exc:
         errors.append(f"manifest: validation failed: {exc}")
 
-route = load("benchmarks/raw/route-count/summary.json")
 if route:
     rows = raw_rows(route, "route-count")
     expected = route.get("samples")

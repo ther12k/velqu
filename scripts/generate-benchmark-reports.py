@@ -39,7 +39,36 @@ def cold_report():
     profile, stages, allocation, counts = profile_summary()
     rows = data["results"]
     raw = rel_raw(rows[0]["raw"])
-    startup_ms = profile.get("ready", {}).get("startupMs", 0)
+    ready = profile.get("ready", {})
+    candidates = {row['candidate'] for row in rows}
+    comparative = len(candidates) > 1
+    failures = sum(row['failures'] for row in rows)
+    if comparative:
+        capture = f"Run `{data['runId']}` compares {', '.join(sorted(candidates))} with "
+        outcome = f"{failures} failures/timeouts"
+        scope = "This comparison covers only the classes and candidates listed above."
+    else:
+        capture = f"Run `{data['runId']}` is a Velqu-only gate run with "
+        outcome = f"{failures or 'zero'} failures/timeouts"
+        scope = "This run is gate evidence for repeatability and correctness, not a fresh competitor cold-start comparison."
+    unit = "cell" if comparative else "class"
+    candidate_column = " Candidate |" if comparative else ""
+    candidate_separator = "---|" if comparative else ""
+    if ready.get("event") == "ready" and stages:
+        startup = (
+            f"The ready-line-bounded capture reports {ready['startupMs']:.1f} ms total: "
+            + ", ".join(f"{stage} {ms:.3f} ms" for stage, ms in stages.items()) + ". "
+        )
+        if allocation.get("status") == "captured":
+            startup += (
+                f"Allocator instrumentation captured {counts['mallocCalls']} mallocs, {counts['callocCalls']} callocs, "
+                f"{counts['reallocCalls']} reallocs, and {counts['freeCalls']} frees. "
+                "These counts describe startup only. "
+            )
+        startup += ("Linux `perf` counters were captured." if profile.get("perfStat") else
+                    f"Linux `perf` counters were not captured ({profile.get('perfUnavailable', 'wall-clock capture')}).")
+    else:
+        startup = "The retained profile has no valid runtime readiness event. It does not establish a startup time or allocator counts."
     lines = [
         "---",
         "type: Evidence Report",
@@ -52,34 +81,29 @@ def cold_report():
         "",
         "## Current gate evidence",
         "",
-        f"Run `{data['runId']}` is a Velqu-only gate run with {data['samplesPer']} fresh-process samples "
-        f"per class ({len(rows)} cells, {len(rows) * data['samplesPer']} rows, zero failures/timeouts). "
+        f"{capture}{data['samplesPer']} fresh-process samples "
+        f"per {unit} ({len(rows)} cells, {len(rows) * data['samplesPer']} rows, {outcome}). "
         f"Raw JSONL: `{raw}`.",
         "",
-        "| Class | Route | p50 total (ms) | p95 total (ms) | p99 total (ms) | failures |",
-        "|---|---|---:|---:|---:|---:|",
+        f"|{candidate_column} Class | Route | p50 total (ms) | p95 total (ms) | p99 total (ms) | failures |",
+        f"|{candidate_separator}---|---|---:|---:|---:|---:|",
     ]
     for row in rows:
         total = row["total"]
+        candidate = f" {row['candidate']} |" if comparative else ""
         lines.append(
-            f"| {row['class']} | {row['routeId']} | {fmt(total['p50'])} | "
+            f"|{candidate} {row['class']} | {row['routeId']} | {fmt(total['p50'])} | "
             f"{fmt(total['p95'])} | {fmt(total['p99'])} | {row['failures']} |"
         )
     lines += [
         "",
-        "This run is gate evidence for repeatability and correctness, not a fresh competitor cold-start comparison.",
+        scope,
         "",
         "## Startup profile",
         "",
         f"The 10,000-route startup profile is recorded at `benchmarks/raw/profiles/startup-10000.json`. "
         f"The generated fixture contains 10,001 routes because it retains the health route plus 10,000 generated routes. "
-        f"The ready-line-bounded capture reports {startup_ms:.1f} ms total: pack.load {stages.get('pack.load', 0):.1f} ms, "
-        f"serialized router load {stages.get('router.build', 0):.1f} ms, engine.spawn {stages.get('engine.spawn', 0):.3f} ms, "
-        f"bundle.load {stages.get('bundle.load', 0):.1f} ms, and listen {stages.get('listen', 0):.3f} ms. "
-        f"Allocator instrumentation captured {counts.get('mallocCalls', 0)} mallocs, {counts.get('callocCalls', 0)} callocs, "
-        f"{counts.get('reallocCalls', 0)} reallocs, and {counts.get('freeCalls', 0)} frees. Linux `perf` counters were "
-        "unavailable because the host sets `perf_event_paranoid=4`; allocator counts are startup instrumentation, "
-        "not a general allocator benchmark.",
+        f"{startup}",
         "",
         "## Historical competitor comparison",
         "",
@@ -100,7 +124,7 @@ def cold_report():
         "",
         "## Scope",
         "",
-        "These numbers describe only this host, pinned versions, release builds, loopback HTTP/1.1, and the frozen fixture workloads. G0 remains IN_PROGRESS while allocation profiling, report parity automation, and the commit-bound release packet are completed.",
+        "These numbers describe only this host, pinned versions, release builds, loopback HTTP/1.1, and the frozen fixture workloads. G0 remains IN_PROGRESS until the current evidence packet is regenerated from the final clean commit.",
         "",
     ]
     return "\n".join(lines)
@@ -164,6 +188,18 @@ def warm_report():
         key = (row["candidate"], row["routeId"], row["concurrency"])
         grouped.setdefault(key, []).append(row)
     errors = sum(row.get("errors", 0) for row in rows)
+    legacy = data["format"] != "velqu-warm-load-v4-randomized-repetitions"
+    if legacy:
+        host = "13th Gen Intel Core i5-13420H, Linux 7.0.0-28-generic x86_64"
+        scope = "Velqu executes on exactly one QuickJS worker for this milestone; multi-worker scaling is scheduled for M3. "
+        duration_note = (
+            f"Each repetition is a separate {data['durationSec']}s timed cell; the reported medians are not pooled request percentiles."
+        )
+    else:
+        environment = load("benchmarks/manifest.json")["environment"]
+        host = f"{environment['cpu']}, {environment['platform']} (kernel {environment['kernel']})"
+        scope = ""
+        duration_note = "Each repetition is a separate timed cell; the reported medians are not pooled request percentiles."
     lines = [
         "---",
         "type: Evidence Report",
@@ -177,12 +213,12 @@ def warm_report():
         f"Current gate source: `benchmarks/raw/warm/summary.json`; raw JSONL: `{rel_raw(data['raw'])}`. "
         f"The run uses {data['durationSec']}s cells, concurrency {', '.join(map(str, data['concurrencyLevels']))}, "
         f"{data['repetitions']} independent randomized repetitions, {len(rows)} raw cells, and {errors} errors.",
-        "Environment: 13th Gen Intel Core i5-13420H, Linux 7.0.0-28-generic x86_64. Release builds. Logging disabled across all candidates.",
+        f"Environment: {host}. Release builds. Logging disabled across all candidates.",
         "",
         "## Current repeated-run evidence",
         "",
         "The table reports the median across repetitions for each candidate/route/concurrency cell. "
-        "The one-second cells are protocol evidence and should not be treated as a replacement for a longer steady-state benchmark.",
+        f"{duration_note}",
         "",
         "| Candidate | Route | c | median p50 (μs) | median p95 (μs) | median p99 (μs) | errors |",
         "|---|---|---:|---:|---:|---:|---:|",
@@ -212,8 +248,8 @@ def warm_report():
         "",
         "## Architecture and scope",
         "",
-        "Velqu executes on exactly one QuickJS worker for this milestone; multi-worker scaling is scheduled for M3. "
-        "The repeated run reported zero errors across all cells. These measurements describe only this host, pinned versions, release builds, loopback HTTP/1.1, and the frozen fixture workloads. "
+        f"{scope}The repeated run reported {errors or 'zero'} errors across all cells. "
+        "These measurements describe only this host, pinned versions, release builds, loopback HTTP/1.1, and the frozen fixture workloads. "
         "G0 remains IN_PROGRESS until the current evidence packet is regenerated from the final clean commit.",
         "",
     ]
