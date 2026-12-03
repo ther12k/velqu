@@ -233,7 +233,18 @@ def warm_report():
             f"{statistics.median(r['p99Us'] for r in group):.1f} | "
             f"{sum(r['errors'] for r in group)} |"
         )
+    spreads = [
+        min(r["rps"] for r in group) / statistics.median(r["rps"] for r in group)
+        for group in grouped.values() if group
+    ]
     lines += [
+        "",
+        "## Host stability",
+        "",
+        f"Across the {len(spreads)} cells, the slowest of {data['repetitions']} repetitions fell below 80% of its cell's "
+        f"median throughput in {sum(s < 0.8 for s in spreads)} cells and below 95% in {sum(s < 0.95 for s in spreads)} cells. "
+        "A wide spread indicates interference on the host during that cell; medians limit the effect of a single slow "
+        "repetition but do not remove it.",
         "",
         "## Historical 10-second comparison",
         "",

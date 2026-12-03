@@ -36,20 +36,33 @@ Sources: `packages/{schema,core,contract,treaty}`, `benchmarks/type-scale/`,
    compile, then requires `tsc` to reject a boolean Treaty path parameter for
    the intended reason. Treaty accepts both strings and numbers for these parameters.
 
-## Historical scale results (`tsc --noEmit`)
+## Scale results from the corrected harness
+
+Captured at commit `cf149038` on a shared 4-vCPU VM (AMD EPYC). The harness
+takes one sample per size, and the host showed bursty CPU steal when checked
+a few minutes later, so these are single noisy samples rather than a verdict.
+
+| Routes | fresh `tsc` | peak RSS | recorded budget |
+|---:|---:|---:|---:|
+| 100 | 2.575 s | 253 MiB | ≤1.5 s |
+| 500 | 5.603 s | 347 MiB | ≤3.0 s |
+| 1,000 | 11.836 s | 473 MiB | ≤5.0 s |
+
+Source: `benchmarks/type-scale/results.json`. A repeat on the same host gave
+2.480 s / 5.859 s / 10.925 s, and a quieter run an hour earlier gave
+0.986 s / 2.788 s / 6.862 s. The 1,000-route time exceeded its budget in
+every sample; the 100- and 500-route verdicts depend on host load. Time grows
+roughly linearly with route count after a fixed `tsc` startup cost, so the
+earlier "10× routes ≈ 1.3× time" reading does not hold under the corrected
+harness.
+
+### Earlier results (unverified)
 
 The old harness read only stderr and did not require a successful compile.
-Its retained timings and `negativeCaught` flags do not establish successful
-compilation or type enforcement. Use a fresh capture from the corrected
-harness for any performance claim.
-
-| Routes | best / worst run | budget | original assessment (not verified) |
-|---:|---|---:|---|
-| 100 | 2.1s / 4.8s | ≤1.5s | FAIL (fixed tsc floor ≈2s dominates) |
-| 500 | 2.2s / 2.9s | ≤3.0s | PASS |
-| 1,000 | 2.7s / 5.8s | ≤5.0s | PASS (borderline worst-case) |
-
-Historical artifact: `benchmarks/type-scale/results.json`.
+Its timings and `negativeCaught` flags do not establish successful
+compilation or type enforcement. It reported 2.1–4.8 s (100 routes),
+2.2–2.9 s (500 routes) and 2.7–5.8 s (1,000 routes) against the same budgets,
+and assessed the 500- and 1,000-route sizes as passing.
 
 ## Deviation recorded (ID-011)
 
