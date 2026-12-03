@@ -22,7 +22,7 @@ function warmReport(format: string, failedRepetitions: number[] = []) {
     writeFileSync(join(dir, "benchmarks/manifest.json"), JSON.stringify({
       environment: { cpu: "Test CPU", platform: "Linux", kernel: "test-kernel" },
     }));
-    const base = { candidate: "velqu", routeId: "C0", concurrency: 1, errors: 0 };
+    const base = { candidate: "velqu", routeId: "C0", concurrency: 1, errors: 0, rps: 1000 };
     const results = [
       { ...base, p50Us: 10, p95Us: 10, p99Us: 10, successfulRequests: 1, latencySumUs: 10, meanUs: 10 },
       { ...base, p50Us: 20, p95Us: 20, p99Us: 20, successfulRequests: 9, latencySumUs: 180, meanUs: 20 },
