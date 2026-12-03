@@ -7,6 +7,7 @@
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
+import { summarizeWarmLatencies } from "./warm-stats";
 
 const ROOT = import.meta.dir + "/../..";
 
@@ -78,7 +79,7 @@ async function runWarmLoad(
   route: { id: string; path: string },
   concurrency: number,
   durationSec: number,
-): Promise<{ rps: number; p50Us: number; p95Us: number; p99Us: number; errors: number; rssKb: number; totalRequests: number }> {
+): Promise<ReturnType<typeof summarizeWarmLatencies> & { rps: number; errors: number; rssKb: number; totalRequests: number }> {
   const port = freePort();
   const { cmd, args, env, cwd } = cand.spawn(port);
   const proc = Bun.spawn([cmd, ...args], { env: { ...process.env, ...env }, cwd, stdout: "ignore", stderr: "ignore" });
@@ -137,8 +138,7 @@ async function runWarmLoad(
     const totalElapsedSec = (performance.now() - t0) / 1000;
     const rps = Math.round(completed / totalElapsedSec);
 
-    latenciesUs.sort((a, b) => a - b);
-    const p = (q: number) => Math.round((latenciesUs[Math.min(latenciesUs.length - 1, Math.round(q * (latenciesUs.length - 1)))] ?? 0) * 10) / 10;
+    const { meanUs, latencySumUs, successfulRequests, p50Us, p95Us, p99Us } = summarizeWarmLatencies(latenciesUs);
 
     let rssKb = 0;
     try {
@@ -151,12 +151,15 @@ async function runWarmLoad(
 
     return {
       rps,
-      p50Us: p(0.5),
-      p95Us: p(0.95),
-      p99Us: p(0.99),
+      p50Us,
+      p95Us,
+      p99Us,
       errors,
       rssKb,
       totalRequests: completed,
+      meanUs,
+      latencySumUs,
+      successfulRequests,
     };
   } catch (e) {
     proc.kill();
@@ -234,7 +237,7 @@ async function main() {
   const rawRelative = `benchmarks/raw/warm/${runId}.jsonl`;
   writeFileSync(rawPath, results.map((row) => JSON.stringify(row)).join("\n") + "\n");
   const summary = {
-    format: "velqu-warm-load-v4-randomized-repetitions",
+    format: "velqu-warm-load-v5-latency-mean",
     generatedAt: new Date().toISOString(),
     runId,
     seed,

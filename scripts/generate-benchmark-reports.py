@@ -188,7 +188,10 @@ def warm_report():
         key = (row["candidate"], row["routeId"], row["concurrency"])
         grouped.setdefault(key, []).append(row)
     errors = sum(row.get("errors", 0) for row in rows)
-    legacy = data["format"] != "velqu-warm-load-v4-randomized-repetitions"
+    has_mean = data["format"] == "velqu-warm-load-v5-latency-mean"
+    legacy = data["format"] not in (
+        "velqu-warm-load-v4-randomized-repetitions", "velqu-warm-load-v5-latency-mean",
+    )
     if legacy:
         host = "13th Gen Intel Core i5-13420H, Linux 7.0.0-28-generic x86_64"
         scope = "Velqu executes on exactly one QuickJS worker for this milestone; multi-worker scaling is scheduled for M3. "
@@ -200,6 +203,26 @@ def warm_report():
         host = f"{environment['cpu']}, {environment['platform']} (kernel {environment['kernel']})"
         scope = ""
         duration_note = "Each repetition is a separate timed cell; the reported medians are not pooled request percentiles."
+    if has_mean:
+        description = (
+            "The mean pools successful request latencies across repetitions; each percentile is the "
+            "median of the corresponding repetition percentiles, excluding repetitions with no successful responses. "
+            + duration_note
+        )
+        measurement = (
+            "Environment: " + host + ". Timed latency ends when fetch returns a 200 response; "
+            "the timed loop does not consume or check response bodies."
+        )
+        mean_header = " successful requests | measured repetitions | pooled mean (μs) |"
+        mean_separator = "---:|---:|---:|"
+    else:
+        description = "The table reports the median across repetitions for each candidate/route/concurrency cell. " + duration_note
+        measurement = f"Environment: {host}. Release builds. Logging disabled across all candidates."
+        mean_header = mean_separator = ""
+    empty_repetitions = sum(r["successfulRequests"] == 0 for r in rows) if has_mean else 0
+    noun = "repetition has" if empty_repetitions == 1 else "repetitions have"
+    warning = ([f"WARNING: {empty_repetitions} {noun} no successful response; "
+                "this run is not valid benchmark evidence.", ""] if empty_repetitions else [])
     lines = [
         "---",
         "type: Evidence Report",
@@ -213,25 +236,32 @@ def warm_report():
         f"Current gate source: `benchmarks/raw/warm/summary.json`; raw JSONL: `{rel_raw(data['raw'])}`. "
         f"The run uses {data['durationSec']}s cells, concurrency {', '.join(map(str, data['concurrencyLevels']))}, "
         f"{data['repetitions']} independent randomized repetitions, {len(rows)} raw cells, and {errors} errors.",
-        f"Environment: {host}. Release builds. Logging disabled across all candidates.",
+        measurement,
         "",
+        *warning,
         "## Current repeated-run evidence",
         "",
-        "The table reports the median across repetitions for each candidate/route/concurrency cell. "
-        f"{duration_note}",
+        description,
         "",
-        "| Candidate | Route | c | median p50 (μs) | median p95 (μs) | median p99 (μs) | errors |",
-        "|---|---|---:|---:|---:|---:|---:|",
+        f"| Candidate | Route | c |{mean_header} median p50 (μs) | median p95 (μs) | median p99 (μs) | errors |",
+        f"|---|---|---:|{mean_separator}---:|---:|---:|---:|",
     ]
     for key in sorted(grouped):
         candidate, route, concurrency = key
         group = grouped[key]
+        if has_mean:
+            measured = [r for r in group if r["successfulRequests"] > 0]
+            successes = sum(r["successfulRequests"] for r in measured)
+            mean = f"{sum(r['latencySumUs'] for r in measured) / successes:.1f}" if successes else "n/a"
+            mean_values = f"{successes} | {len(measured)}/{len(group)} | {mean} | "
+        else:
+            measured = group
+            mean_values = ""
+        percentiles = [f"{statistics.median(r[field] for r in measured):.1f}" if measured else "n/a"
+                       for field in ("p50Us", "p95Us", "p99Us")]
         lines.append(
-            f"| {candidate} | {route} | {concurrency} | "
-            f"{statistics.median(r['p50Us'] for r in group):.1f} | "
-            f"{statistics.median(r['p95Us'] for r in group):.1f} | "
-            f"{statistics.median(r['p99Us'] for r in group):.1f} | "
-            f"{sum(r['errors'] for r in group)} |"
+            f"| {candidate} | {route} | {concurrency} | {mean_values}"
+            f"{' | '.join(percentiles)} | {sum(r['errors'] for r in group)} |"
         )
     lines += [
         "",
