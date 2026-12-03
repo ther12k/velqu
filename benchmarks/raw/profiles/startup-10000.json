@@ -1,10 +1,10 @@
 {
   "format": "velqu-startup-profile-v1",
-  "generatedAt": "2026-09-10T16:22:43Z",
+  "generatedAt": "2026-12-02T23:21:01Z",
   "pack": "benchmarks/raw/packs/app-10000.qpack",
   "runtime": "target/release/velqu-runtime",
   "tools": {
-    "perf": "/usr/bin/perf",
+    "perf": null,
     "time": "/usr/bin/time",
     "valgrind": null,
     "cc": "/usr/bin/cc"
@@ -15,40 +15,179 @@
     "library": "target/alloc-tracer.so",
     "output": "benchmarks/raw/profiles/startup-10000.alloc.json",
     "counts": {
-      "mallocCalls": 7755106,
-      "callocCalls": 1,
-      "reallocCalls": 280332,
-      "freeCalls": 7755108,
-      "allocatedBytes": 590268388,
-      "reallocatedBytes": 490528320
+      "mallocCalls": 8090809,
+      "callocCalls": 20545,
+      "reallocCalls": 516011,
+      "freeCalls": 8111297,
+      "allocatedBytes": 642082755,
+      "reallocatedBytes": 504681128
     }
   },
   "status": "captured",
-  "perfUnavailable": "host denied performance counters; retried with wall-clock",
-  "exitCode": 2,
-  "elapsedMs": 8006.644,
-  "stdout": "",
-  "stderr": "{\"level\":\"error\",\"event\":\"startup.rejected\",\"stage\":\"config.resolve\",\"error\":\"port from cli must be in range 1..=65535, got 0 (values are never clamped)\"}\n",
-  "tool": "wall-clock",
-  "startupStages": [],
   "attempts": [
     {
-      "tool": "perf",
-      "exitCode": 1,
-      "elapsedMs": 2002.831,
-      "stdout": "",
-      "stderr": "Error:\nNo supported events found.\nAccess to performance monitoring and observability operations is limited.\nConsider adjusting /proc/sys/kernel/perf_event_paranoid setting to open\naccess to performance monitoring and observability operations for processes\nwithout CAP_PERFMON, CAP_SYS_PTRACE or CAP_SYS_ADMIN Linux capability.\nMore information can be found at 'Perf events and tool security' document:\nhttps://www.kernel.org/doc/html/latest/admin-guide/perf-security.html\nperf_event_paranoid setting is 4:\n  -1: Allow use of (almost) all events by all users\n      Ignore mlock limit after perf_event_mlock_kb without CAP_IPC_LOCK\n>= 0: Disallow raw and ftrace function tracepoint access\n>= 1: Disallow CPU event access\n>= 2: Disallow kernel profiling\nTo make the adjusted perf_event_paranoid setting permanent preserve it\nin /etc/sysctl.conf (e.g. kernel.perf_event_paranoid = <setting>)\n",
-      "ready": null
-    },
-    {
       "tool": "wall-clock",
-      "exitCode": 2,
-      "elapsedMs": 8006.644,
-      "stdout": "",
-      "stderr": "{\"level\":\"error\",\"event\":\"startup.rejected\",\"stage\":\"config.resolve\",\"error\":\"port from cli must be in range 1..=65535, got 0 (values are never clamped)\"}\n",
-      "ready": null
+      "exitCode": 0,
+      "elapsedMs": 1090.028,
+      "stdout": "{\"level\":\"info\",\"event\":\"ready\",\"appId\":\"scale-10000\",\"routes\":10001,\"handlers\":10001,\"addr\":\"127.0.0.1:38539\",\"mode\":\"shared\",\"engine\":\"quickjs-ng/0.15.1\",\"runtimeAbi\":1,\"contextProfile\":\"full\",\"serviceProfile\":\"serverless\",\"startupWorkers\":1,\"config\":{\"host\":\"127.0.0.1\",\"hostSource\":\"cli\",\"port\":38539,\"portSource\":\"cli\",\"maxBodyBytes\":1048576,\"maxBodyBytesSource\":\"default\",\"maxQueue\":256,\"maxQueueSource\":\"default\",\"log\":\"off\",\"logSource\":\"cli\",\"logSample\":0,\"logSampleSource\":\"default\",\"metrics\":\"off\",\"metricsSource\":\"default\",\"activeProfile\":null,\"proxyMode\":\"reverse-proxy\",\"proxyModeSource\":\"default\"},\"contractHash\":\"638aa8da86548aaf0371f11dcd3dd651\",\"startupMs\":1038.700036,\"stages\":[{\"stage\":\"pack.load\",\"ms\":995.5740539999999},{\"stage\":\"router.build\",\"ms\":3.256707},{\"stage\":\"config.resolve\",\"ms\":0.036024},{\"stage\":\"engine.spawn\",\"ms\":0.016876},{\"stage\":\"bundle.load\",\"ms\":39.4525},{\"stage\":\"listen\",\"ms\":0.113971}],\"bundleEvalMs\":37.308793}\n{\"level\":\"info\",\"event\":\"drain.begin\",\"pending\":0}\n{\"level\":\"info\",\"event\":\"shutdown.complete\",\"stats\":{\"invocations\":0,\"policy_calls\":0,\"handler_calls\":0,\"immediate_results\":0,\"promise_results\":0,\"promise_watches\":0,\"job_queue_drains\":0,\"settlement_scans\":0,\"timer_ops_started\":0,\"timer_ops_completed\":0,\"postgres_ops_started\":0,\"postgres_ops_completed\":0,\"pending_ops\":0,\"native_tasks_started\":0,\"native_tasks_alive\":0,\"native_tasks_completed\":0,\"native_tasks_aborted\":0,\"scheduler_boundary_violations\":0,\"queue_poisoned\":false,\"poison_events\":0,\"late_completions_dropped\":0,\"cancelled_invocations\":0,\"timeouts\":0,\"engine_failures\":0,\"contract_violations\":0,\"numeric_dispatches\":0,\"legacy_map_dispatches\":0,\"heap_used\":7282176,\"defers_admitted\":0,\"defers_rejected\":0,\"defer_drains\":0,\"defers_drained\":0,\"defer_drains_interrupted\":0,\"defers_dropped_at_shutdown\":0},\"stageMetrics\":{\"route\":0,\"queue\":0,\"decode\":0,\"bridge\":0,\"js\":0,\"encode\":0,\"write\":0,\"slab_live\":0,\"queue_pending\":0,\"body_bytes\":0},\"invocations\":{\"pending\":0,\"registered\":0,\"settled\":0},\"drain\":{\"refused\":0,\"completed\":0,\"aborted\":0},\"loadShed\":{\"all_workers_full\":0,\"class_ceiling\":0,\"draining\":0,\"global_admission_full\":0,\"long_running_slots\":0,\"tracking_full\":0,\"worker_queue_full\":0},\"fetchPool\":{\"initialized\":false,\"drained\":true}}\n{\"level\":\"info\",\"event\":\"ops.worker.status\",\"status\":{\"queue\":{\"pending\":0,\"slabLive\":0,\"invocationsPending\":0},\"worker\":{\"quarantined\":false,\"queuePoisoned\":false,\"poisonEvents\":0},\"memory\":{\"heapUsedBytes\":7282176},\"tasks\":{\"nativeStarted\":0,\"nativeAlive\":0,\"nativeCompleted\":0,\"nativeAborted\":0},\"slots\":{\"live\":0,\"capacity\":256},\"drain\":{\"draining\":true,\"refused\":0},\"loadShed\":{\"all_workers_full\":0,\"class_ceiling\":0,\"draining\":0,\"global_admission_full\":0,\"long_running_slots\":0,\"tracking_full\":0,\"worker_queue_full\":0},\"pools\":{\"fetch\":{\"initialized\":false,\"shutdown\":true,\"active\":0,\"max_active\":128,\"rejections\":0},\"postgres\":{\"linked\":false}}}}\n",
+      "stderr": "",
+      "ready": {
+        "level": "info",
+        "event": "ready",
+        "appId": "scale-10000",
+        "routes": 10001,
+        "handlers": 10001,
+        "addr": "127.0.0.1:38539",
+        "mode": "shared",
+        "engine": "quickjs-ng/0.15.1",
+        "runtimeAbi": 1,
+        "contextProfile": "full",
+        "serviceProfile": "serverless",
+        "startupWorkers": 1,
+        "config": {
+          "host": "127.0.0.1",
+          "hostSource": "cli",
+          "port": 38539,
+          "portSource": "cli",
+          "maxBodyBytes": 1048576,
+          "maxBodyBytesSource": "default",
+          "maxQueue": 256,
+          "maxQueueSource": "default",
+          "log": "off",
+          "logSource": "cli",
+          "logSample": 0,
+          "logSampleSource": "default",
+          "metrics": "off",
+          "metricsSource": "default",
+          "activeProfile": null,
+          "proxyMode": "reverse-proxy",
+          "proxyModeSource": "default"
+        },
+        "contractHash": "638aa8da86548aaf0371f11dcd3dd651",
+        "startupMs": 1038.700036,
+        "stages": [
+          {
+            "stage": "pack.load",
+            "ms": 995.5740539999999
+          },
+          {
+            "stage": "router.build",
+            "ms": 3.256707
+          },
+          {
+            "stage": "config.resolve",
+            "ms": 0.036024
+          },
+          {
+            "stage": "engine.spawn",
+            "ms": 0.016876
+          },
+          {
+            "stage": "bundle.load",
+            "ms": 39.4525
+          },
+          {
+            "stage": "listen",
+            "ms": 0.113971
+          }
+        ],
+        "bundleEvalMs": 37.308793
+      },
+      "rejection": null
     }
   ],
-  "termination": "ready-line-bounded",
-  "warning": "runtime did not emit a ready line"
+  "tool": "wall-clock",
+  "exitCode": 0,
+  "elapsedMs": 1090.028,
+  "stdout": "{\"level\":\"info\",\"event\":\"ready\",\"appId\":\"scale-10000\",\"routes\":10001,\"handlers\":10001,\"addr\":\"127.0.0.1:38539\",\"mode\":\"shared\",\"engine\":\"quickjs-ng/0.15.1\",\"runtimeAbi\":1,\"contextProfile\":\"full\",\"serviceProfile\":\"serverless\",\"startupWorkers\":1,\"config\":{\"host\":\"127.0.0.1\",\"hostSource\":\"cli\",\"port\":38539,\"portSource\":\"cli\",\"maxBodyBytes\":1048576,\"maxBodyBytesSource\":\"default\",\"maxQueue\":256,\"maxQueueSource\":\"default\",\"log\":\"off\",\"logSource\":\"cli\",\"logSample\":0,\"logSampleSource\":\"default\",\"metrics\":\"off\",\"metricsSource\":\"default\",\"activeProfile\":null,\"proxyMode\":\"reverse-proxy\",\"proxyModeSource\":\"default\"},\"contractHash\":\"638aa8da86548aaf0371f11dcd3dd651\",\"startupMs\":1038.700036,\"stages\":[{\"stage\":\"pack.load\",\"ms\":995.5740539999999},{\"stage\":\"router.build\",\"ms\":3.256707},{\"stage\":\"config.resolve\",\"ms\":0.036024},{\"stage\":\"engine.spawn\",\"ms\":0.016876},{\"stage\":\"bundle.load\",\"ms\":39.4525},{\"stage\":\"listen\",\"ms\":0.113971}],\"bundleEvalMs\":37.308793}\n{\"level\":\"info\",\"event\":\"drain.begin\",\"pending\":0}\n{\"level\":\"info\",\"event\":\"shutdown.complete\",\"stats\":{\"invocations\":0,\"policy_calls\":0,\"handler_calls\":0,\"immediate_results\":0,\"promise_results\":0,\"promise_watches\":0,\"job_queue_drains\":0,\"settlement_scans\":0,\"timer_ops_started\":0,\"timer_ops_completed\":0,\"postgres_ops_started\":0,\"postgres_ops_completed\":0,\"pending_ops\":0,\"native_tasks_started\":0,\"native_tasks_alive\":0,\"native_tasks_completed\":0,\"native_tasks_aborted\":0,\"scheduler_boundary_violations\":0,\"queue_poisoned\":false,\"poison_events\":0,\"late_completions_dropped\":0,\"cancelled_invocations\":0,\"timeouts\":0,\"engine_failures\":0,\"contract_violations\":0,\"numeric_dispatches\":0,\"legacy_map_dispatches\":0,\"heap_used\":7282176,\"defers_admitted\":0,\"defers_rejected\":0,\"defer_drains\":0,\"defers_drained\":0,\"defer_drains_interrupted\":0,\"defers_dropped_at_shutdown\":0},\"stageMetrics\":{\"route\":0,\"queue\":0,\"decode\":0,\"bridge\":0,\"js\":0,\"encode\":0,\"write\":0,\"slab_live\":0,\"queue_pending\":0,\"body_bytes\":0},\"invocations\":{\"pending\":0,\"registered\":0,\"settled\":0},\"drain\":{\"refused\":0,\"completed\":0,\"aborted\":0},\"loadShed\":{\"all_workers_full\":0,\"class_ceiling\":0,\"draining\":0,\"global_admission_full\":0,\"long_running_slots\":0,\"tracking_full\":0,\"worker_queue_full\":0},\"fetchPool\":{\"initialized\":false,\"drained\":true}}\n{\"level\":\"info\",\"event\":\"ops.worker.status\",\"status\":{\"queue\":{\"pending\":0,\"slabLive\":0,\"invocationsPending\":0},\"worker\":{\"quarantined\":false,\"queuePoisoned\":false,\"poisonEvents\":0},\"memory\":{\"heapUsedBytes\":7282176},\"tasks\":{\"nativeStarted\":0,\"nativeAlive\":0,\"nativeCompleted\":0,\"nativeAborted\":0},\"slots\":{\"live\":0,\"capacity\":256},\"drain\":{\"draining\":true,\"refused\":0},\"loadShed\":{\"all_workers_full\":0,\"class_ceiling\":0,\"draining\":0,\"global_admission_full\":0,\"long_running_slots\":0,\"tracking_full\":0,\"worker_queue_full\":0},\"pools\":{\"fetch\":{\"initialized\":false,\"shutdown\":true,\"active\":0,\"max_active\":128,\"rejections\":0},\"postgres\":{\"linked\":false}}}}\n",
+  "stderr": "",
+  "ready": {
+    "level": "info",
+    "event": "ready",
+    "appId": "scale-10000",
+    "routes": 10001,
+    "handlers": 10001,
+    "addr": "127.0.0.1:38539",
+    "mode": "shared",
+    "engine": "quickjs-ng/0.15.1",
+    "runtimeAbi": 1,
+    "contextProfile": "full",
+    "serviceProfile": "serverless",
+    "startupWorkers": 1,
+    "config": {
+      "host": "127.0.0.1",
+      "hostSource": "cli",
+      "port": 38539,
+      "portSource": "cli",
+      "maxBodyBytes": 1048576,
+      "maxBodyBytesSource": "default",
+      "maxQueue": 256,
+      "maxQueueSource": "default",
+      "log": "off",
+      "logSource": "cli",
+      "logSample": 0,
+      "logSampleSource": "default",
+      "metrics": "off",
+      "metricsSource": "default",
+      "activeProfile": null,
+      "proxyMode": "reverse-proxy",
+      "proxyModeSource": "default"
+    },
+    "contractHash": "638aa8da86548aaf0371f11dcd3dd651",
+    "startupMs": 1038.700036,
+    "stages": [
+      {
+        "stage": "pack.load",
+        "ms": 995.5740539999999
+      },
+      {
+        "stage": "router.build",
+        "ms": 3.256707
+      },
+      {
+        "stage": "config.resolve",
+        "ms": 0.036024
+      },
+      {
+        "stage": "engine.spawn",
+        "ms": 0.016876
+      },
+      {
+        "stage": "bundle.load",
+        "ms": 39.4525
+      },
+      {
+        "stage": "listen",
+        "ms": 0.113971
+      }
+    ],
+    "bundleEvalMs": 37.308793
+  },
+  "startupStages": [
+    {
+      "stage": "pack.load",
+      "ms": 995.5740539999999
+    },
+    {
+      "stage": "router.build",
+      "ms": 3.256707
+    },
+    {
+      "stage": "config.resolve",
+      "ms": 0.036024
+    },
+    {
+      "stage": "engine.spawn",
+      "ms": 0.016876
+    },
+    {
+      "stage": "bundle.load",
+      "ms": 39.4525
+    },
+    {
+      "stage": "listen",
+      "ms": 0.113971
+    }
+  ],
+  "termination": "ready-line-bounded"
 }
