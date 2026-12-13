@@ -9,44 +9,44 @@ milestone: M0–M2.3
 
 ## Current gate evidence
 
-Run `cold-1789054622405` compares elysia2, raw-bun, raw-rust, velqu with 60 fresh-process samples per cell (28 cells, 1680 rows, 0 failures/timeouts). Raw JSONL: `benchmarks/raw/cold-start/cold-1789054622405.jsonl`.
+Run `cold-1796250436608` compares elysia2, raw-bun, raw-rust, velqu with 60 fresh-process samples per cell (28 cells, 1680 rows, 0 failures/timeouts). Raw JSONL: `benchmarks/raw/cold-start/cold-1796250436608.jsonl`.
 
 | Candidate | Class | Route | p50 total (ms) | p95 total (ms) | p99 total (ms) | failures |
 |---|---|---|---:|---:|---:|---:|
-| velqu | C0 | health.live | 6.609 | 9.329 | 10.868 | 0 |
-| velqu | C1 | js.text | 6.855 | 11.512 | 14.672 | 0 |
-| velqu | C2 | js.json | 6.681 | 9.938 | 11.194 | 0 |
-| velqu | C3 | hello.get | 6.664 | 11.863 | 12.736 | 0 |
-| velqu | C3b | users.create | 6.441 | 13.604 | 14.736 | 0 |
-| velqu | C4 | users.get | 7.522 | 11.685 | 14.782 | 0 |
-| velqu | C5 | async.timer | 18.121 | 21.205 | 21.878 | 0 |
-| raw-rust | C0 | health.live | 2.357 | 4.062 | 6.844 | 0 |
-| raw-rust | C1 | js.text | 2.240 | 3.711 | 4.364 | 0 |
-| raw-rust | C2 | js.json | 2.475 | 3.261 | 4.234 | 0 |
-| raw-rust | C3 | hello.get | 2.373 | 3.476 | 3.953 | 0 |
-| raw-rust | C3b | users.create | 2.402 | 4.234 | 5.559 | 0 |
-| raw-rust | C4 | users.get | 2.401 | 3.764 | 4.462 | 0 |
-| raw-rust | C5 | async.timer | 13.679 | 15.027 | 15.581 | 0 |
-| raw-bun | C0 | health.live | 9.958 | 15.747 | 17.180 | 0 |
-| raw-bun | C1 | js.text | 9.191 | 12.886 | 17.429 | 0 |
-| raw-bun | C2 | js.json | 9.439 | 16.901 | 21.560 | 0 |
-| raw-bun | C3 | hello.get | 10.014 | 19.688 | 23.172 | 0 |
-| raw-bun | C3b | users.create | 10.774 | 16.770 | 20.793 | 0 |
-| raw-bun | C4 | users.get | 10.248 | 17.694 | 20.655 | 0 |
-| raw-bun | C5 | async.timer | 19.811 | 27.264 | 28.937 | 0 |
-| elysia2 | C0 | health.live | 108.117 | 157.443 | 177.255 | 0 |
-| elysia2 | C1 | js.text | 101.150 | 137.201 | 142.953 | 0 |
-| elysia2 | C2 | js.json | 106.241 | 189.213 | 198.947 | 0 |
-| elysia2 | C3 | hello.get | 146.741 | 194.017 | 210.490 | 0 |
-| elysia2 | C3b | users.create | 145.437 | 229.361 | 234.076 | 0 |
-| elysia2 | C4 | users.get | 153.773 | 198.361 | 230.871 | 0 |
-| elysia2 | C5 | async.timer | 163.229 | 228.887 | 244.793 | 0 |
+| velqu | C0 | health.live | 3.363 | 3.696 | 3.766 | 0 |
+| velqu | C1 | js.text | 3.351 | 3.736 | 3.963 | 0 |
+| velqu | C2 | js.json | 3.480 | 3.905 | 4.391 | 0 |
+| velqu | C3 | hello.get | 3.420 | 3.795 | 3.822 | 0 |
+| velqu | C3b | users.create | 3.452 | 3.807 | 3.935 | 0 |
+| velqu | C4 | users.get | 3.680 | 4.228 | 4.749 | 0 |
+| velqu | C5 | async.timer | 14.564 | 15.086 | 15.176 | 0 |
+| raw-rust | C0 | health.live | 0.900 | 1.187 | 1.244 | 0 |
+| raw-rust | C1 | js.text | 0.916 | 1.148 | 1.177 | 0 |
+| raw-rust | C2 | js.json | 0.956 | 1.294 | 1.361 | 0 |
+| raw-rust | C3 | hello.get | 0.923 | 1.215 | 1.228 | 0 |
+| raw-rust | C3b | users.create | 0.984 | 1.345 | 1.378 | 0 |
+| raw-rust | C4 | users.get | 0.943 | 1.224 | 1.241 | 0 |
+| raw-rust | C5 | async.timer | 12.095 | 12.597 | 12.886 | 0 |
+| raw-bun | C0 | health.live | 4.304 | 5.179 | 5.381 | 0 |
+| raw-bun | C1 | js.text | 4.335 | 5.391 | 5.504 | 0 |
+| raw-bun | C2 | js.json | 4.407 | 5.186 | 5.231 | 0 |
+| raw-bun | C3 | hello.get | 4.410 | 5.231 | 5.480 | 0 |
+| raw-bun | C3b | users.create | 4.772 | 5.569 | 5.614 | 0 |
+| raw-bun | C4 | users.get | 4.481 | 5.241 | 5.390 | 0 |
+| raw-bun | C5 | async.timer | 14.783 | 15.707 | 15.935 | 0 |
+| elysia2 | C0 | health.live | 51.596 | 55.689 | 57.179 | 0 |
+| elysia2 | C1 | js.text | 51.833 | 55.687 | 56.994 | 0 |
+| elysia2 | C2 | js.json | 52.088 | 56.698 | 58.532 | 0 |
+| elysia2 | C3 | hello.get | 74.877 | 82.154 | 83.349 | 0 |
+| elysia2 | C3b | users.create | 75.261 | 81.224 | 82.140 | 0 |
+| elysia2 | C4 | users.get | 74.292 | 80.613 | 82.437 | 0 |
+| elysia2 | C5 | async.timer | 87.060 | 92.552 | 93.977 | 0 |
 
 This comparison covers only the classes and candidates listed above.
 
 ## Startup profile
 
-The 10,000-route startup profile is recorded at `benchmarks/raw/profiles/startup-10000.json`. The generated fixture contains 10,001 routes because it retains the health route plus 10,000 generated routes. The retained profile has no valid runtime readiness event. It does not establish a startup time or allocator counts.
+The 10,000-route startup profile is recorded at `benchmarks/raw/profiles/startup-10000.json`. The generated fixture contains 10,001 routes because it retains the health route plus 10,000 generated routes. The ready-line-bounded capture reports 1038.7 ms total: pack.load 995.574 ms, router.build 3.257 ms, config.resolve 0.036 ms, engine.spawn 0.017 ms, bundle.load 39.453 ms, listen 0.114 ms. Allocator instrumentation captured 8090809 mallocs, 20545 callocs, 516011 reallocs, and 8111297 frees. These counts describe startup only. Linux `perf` counters were not captured (wall-clock capture).
 
 ## Historical competitor comparison
 
@@ -62,14 +62,14 @@ The following earlier comparison remains historical context only and is not part
 
 ## Route-count scaling
 
-The route-count suite uses 40 fresh processes per cell, randomized candidate/size order (seed 3881366700, run route-count-1789054694139), and reports failures per cell. Raw and summary artifacts: `benchmarks/raw/route-count/route-count-1789054919962.jsonl` and `benchmarks/raw/route-count/summary.json`.
+The route-count suite uses 40 fresh processes per cell, randomized candidate/size order (seed 2322287708, run route-count-1796250472171), and reports failures per cell. Raw and summary artifacts: `benchmarks/raw/route-count/route-count-1796250610619.jsonl` and `benchmarks/raw/route-count/summary.json`.
 
 | Candidate | 25 routes p50 | 100 routes p50 | 1,000 routes p50 | 5,000 routes p50 | 10,000 routes p50 | 10,000 p95 | 10,000 RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| velqu (bytecode) | 7.87ms | 15.351ms | 113.791ms | 584.054ms | 1281.557ms | 1507.425ms | 306.1 MB |
-| velqu (source) | 9.061ms | 16.506ms | 121.678ms | 590.901ms | 1307.276ms | 1650.327ms | 306.5 MB |
-| raw-bun | 9.984ms | 9.043ms | 8.596ms | 9.082ms | 9.474ms | 20.193ms | 19.5 MB |
-| elysia2 | 151.82ms | 174.944ms | 191.962ms | 284.447ms | 401.954ms | 527.404ms | 95.9 MB |
+| elysia2 | 81.291ms | 81.811ms | 101.245ms | 153.631ms | 217.519ms | 235.472ms | 95.5 MB |
+| velqu (bytecode) | 3.981ms | 7.813ms | 69.56ms | 394.606ms | 847.864ms | 865.572ms | 306.8 MB |
+| velqu (source) | 4.65ms | 8.82ms | 71.42ms | 397.232ms | 857.378ms | 881.026ms | 307.1 MB |
+| raw-bun | 4.894ms | 4.707ms | 5.005ms | 4.929ms | 4.965ms | 5.449ms | 18.9 MB |
 
 These are observations for this host and fixture, not universal performance claims. Binary QPack v2 remains the planned lever for reducing JSON-pack parsing cost.
 

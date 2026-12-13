@@ -1,6 +1,6 @@
 import type { RouteContract } from "@velqu/contract";
 
-export interface ProofApi {
+export type ProofApi = {
   "res0.get": RouteContract<"/res0/item/:id", "GET", { id: number }, Record<string, never>, undefined, { 200: { id: number; n: number } }>;
   "res1.get": RouteContract<"/res1/item/:id", "GET", { id: number }, Record<string, never>, undefined, { 200: { id: number; n: number } }>;
   "res2.get": RouteContract<"/res2/item/:id", "GET", { id: number }, Record<string, never>, undefined, { 200: { id: number; n: number } }>;
@@ -501,4 +501,4 @@ export interface ProofApi {
   "res497.get": RouteContract<"/res497/item/:id", "GET", { id: number }, Record<string, never>, undefined, { 200: { id: number; n: number } }>;
   "res498.get": RouteContract<"/res498/item/:id", "GET", { id: number }, Record<string, never>, undefined, { 200: { id: number; n: number } }>;
   "res499.get": RouteContract<"/res499/item/:id", "GET", { id: number }, Record<string, never>, undefined, { 200: { id: number; n: number } }>;
-}
+};
