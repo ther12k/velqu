@@ -1,7 +1,7 @@
 {
   "format": "velqu-benchmark-manifest-v3",
-  "generatedAt": "2026-12-02T23:21:45.411471Z",
-  "commit": "cf1490383fe5696e72a95165ee3ef8820e38d55e",
+  "generatedAt": "2026-12-13T13:44:51.762916Z",
+  "commit": "23d7aa5ce8751d5ae12aa7ec04759ffd673a7117",
   "environment": {
     "platform": "Linux-6.18.60-instabox-x86_64-with-glibc2.41",
     "kernel": "6.18.60-instabox",
@@ -29,24 +29,24 @@
       "sha256": "e140e5e933bfa29131ca3673a11dc12c7da7f02d18d379168dba5abfd332bdd3"
     },
     "warmSamples": {
-      "path": "benchmarks/raw/warm/warm-1796250610686.jsonl",
-      "sha256": "2f1b8cf95062a73e70c47f39856cc9cb578ba37537bdac0432df8069c8cc4751"
+      "path": "benchmarks/raw/warm/warm-1797166419639.jsonl",
+      "sha256": "7ddd6260798d2e427b043b984fba882a56fd4ef649c4a82a4d633e5bc7a01517"
     },
     "coldSamples": {
-      "path": "benchmarks/raw/cold-start/cold-1796250436608.jsonl",
-      "sha256": "a160417ec0b9a816bca7acc5d35c84f78ba598042f8ea75425daebc12c6c2513"
+      "path": "benchmarks/raw/cold-start/cold-1797166254399.jsonl",
+      "sha256": "96a34ef61ea74412271af284ac48d85f192b4637d322fc7a1e95c9ed68a5073e"
     },
     "routeCountSamples": {
-      "path": "benchmarks/raw/route-count/route-count-1796250610619.jsonl",
-      "sha256": "a19b4413202b66d31e9d276881f2a335b9a4413ca7b028aae452437f70f5d715"
+      "path": "benchmarks/raw/route-count/route-count-1797166419576.jsonl",
+      "sha256": "364167e95a313aab1f811578206eee1d1d14476020b0e2fd58596e75b066a0b6"
     },
     "startupProfile": {
       "path": "benchmarks/raw/profiles/startup-10000.json",
-      "sha256": "1ba413b7244d5a13a3284867604a4bd6f1871f556ed17a5eaecf3a1047689669"
+      "sha256": "5f75d4122e14e43679f0b9f6aba843588ea72bf52f4b2966cf8907cf8b943bb6"
     },
     "startupAllocation": {
       "path": "benchmarks/raw/profiles/startup-10000.alloc.json",
-      "sha256": "08f9addd936fff2a305e063aa92e0b17f31d95d3f7400dacdc6e0b5ca9f7d79b"
+      "sha256": "3e426305e703e347f1a5a82b744aa12fc18a851b58db809fa274df6abf53d544"
     },
     "routeCountPack25": {
       "path": "benchmarks/raw/packs/app-25.qpack",
@@ -91,24 +91,24 @@
   },
   "runs": {
     "warm": {
-      "runId": "warm-1796250610686",
+      "runId": "warm-1797166419639",
       "repetitions": 5,
       "rows": 300,
-      "raw": "benchmarks/raw/warm/warm-1796250610686.jsonl",
+      "raw": "benchmarks/raw/warm/warm-1797166419639.jsonl",
       "fixture": "warmColdFixturePack"
     },
     "cold": {
-      "runId": "cold-1796250436608",
+      "runId": "cold-1797166254399",
       "samplesPer": 60,
       "rows": 1680,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl",
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl",
       "fixture": "warmColdFixturePack"
     },
     "routeCount": {
-      "runId": "route-count-1796250472171",
+      "runId": "route-count-1797166286795",
       "samples": 40,
       "rows": 800,
-      "raw": "benchmarks/raw/route-count/route-count-1796250610619.jsonl"
+      "raw": "benchmarks/raw/route-count/route-count-1797166419576.jsonl"
     },
     "startup": {
       "profile": "benchmarks/raw/profiles/startup-10000.json",
@@ -118,11 +118,11 @@
         "library": "target/alloc-tracer.so",
         "output": "benchmarks/raw/profiles/startup-10000.alloc.json",
         "counts": {
-          "mallocCalls": 8090809,
+          "mallocCalls": 8090833,
           "callocCalls": 20545,
           "reallocCalls": 516011,
-          "freeCalls": 8111297,
-          "allocatedBytes": 642082755,
+          "freeCalls": 8111321,
+          "allocatedBytes": 642083619,
           "reallocatedBytes": 504681128
         }
       },
