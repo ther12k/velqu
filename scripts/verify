@@ -69,7 +69,8 @@ step "Independent-build reproducibility (M26-007-D)"
 
 step "TypeScript test suites (packages + examples + conformance)"
 if ! bun test packages examples/proof conformance docs/browser-wasm/evidence/q-008/candidate-index.test.ts \
-  scripts/validate-benchmark-evidence.test.ts 2>buntest.log; then
+  benchmarks/harness/warm-stats.test.ts benchmarks/harness/warm.test.ts scripts/validate-benchmark-evidence.test.ts \
+  scripts/generate-benchmark-reports.test.ts 2>buntest.log; then
   tail -40 buntest.log; fail "bun test"
 fi
 rm -f buntest.log
