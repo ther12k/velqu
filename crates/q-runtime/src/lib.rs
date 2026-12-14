@@ -56,6 +56,8 @@ pub struct RunConfig {
     pub log_sample: Option<u64>,
     /// M8-002: native /metrics exposition posture (on | off).
     pub metrics: Option<String>,
+    /// #1424: outbound fetch egress trust (`deny` or `test-loopback`).
+    pub fetch_egress: Option<String>,
     /// BETA-008-A: deployment boundary (`reverse-proxy` or explicit `direct`).
     pub proxy_mode: Option<String>,
     /// M26-002-C: explicit source-rebuild recovery path.
@@ -183,6 +185,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 log: cfg.log.clone(),
                 log_sample: cfg.log_sample,
                 metrics: cfg.metrics.clone(),
+                fetch_egress: cfg.fetch_egress.clone(),
                 proxy_mode: cfg.proxy_mode.clone(),
             },
             env: &|k| std::env::var(k).ok(),
@@ -271,10 +274,19 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 None => service_profile::ServiceProfile::default(),
             };
         let startup_workers = service_profile.initial_workers();
+        // #1424: outbound fetch egress trust is an explicit, auditable
+        // configuration choice. The serving default is the ADR-0033
+        // default policy — deny (private/loopback/link-local/metadata
+        // denied). `test-loopback` opts into the documented
+        // integration-test loopback trust (FetchPolicy::
+        // trusted_loopback_explicit); anything else already failed closed
+        // in config resolution, and this match has no fallback.
+        let fetch_policy = match resolved.fetch_egress {
+            "test-loopback" => q_capabilities::FetchPolicy::trusted_loopback_explicit(),
+            _ => q_capabilities::FetchPolicy::default(),
+        };
         let fetch_dialer = Some(q_engine_quickjs::FetchDialerHandle(Arc::new(
-            fetch_bridge::PoolFetchDialer::new(
-                q_capabilities::FetchPolicy::trusted_loopback_explicit(),
-            ),
+            fetch_bridge::PoolFetchDialer::new(fetch_policy),
         )));
         // BETA-004-D: link runtime:postgres only when the pack requires it.
         // A required-but-unconfigured capability fails closed at startup
@@ -560,9 +572,9 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 std::time::Duration::from_millis(q_capabilities::SHUTDOWN_BUDGET_MS),
             )
             .await;
-        let (drain_completed, mut drain_aborted) = match serve_drain {
-            Ok(d) => (d.completed, d.aborted),
-            Err(_) => (0, 0),
+        let (drain_completed, drain_reaped, mut drain_aborted) = match serve_drain {
+            Ok(d) => (d.completed, d.reaped_while_serving, d.aborted),
+            Err(_) => (0, 0, 0),
         };
         // M3-007-D: defensive ownership sweep. Every aborted connection's
         // CancelOnDrop guard already settled its binding during the
@@ -603,15 +615,19 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     "registered": ownership.registered,
                     "settled": ownership.settled,
                 },
-                // M3-007-B/C/D: admissions refused after the drain
+                // M3-007-B/C/D + #1422: admissions refused after the drain
                 // flip; in-flight connections completed within the
                 // budget; stragglers force-aborted at expiry (their
                 // invocations cancelled through ownership exactly once —
-                // no orphan, by construction and by sweep).
+                // no orphan, by construction and by sweep); and
+                // connection tasks reaped while still serving — every
+                // admitted connection is accounted exactly once across
+                // completed + aborted + reapedWhileServing.
                 "drain": {
                     "refused": state.drain_gate.refused(),
                     "completed": drain_completed,
                     "aborted": drain_aborted,
+                    "reapedWhileServing": drain_reaped,
                 },
                 // M3-008-C: refusals by their closed-set load-shed kind.
                 "loadShed": state.load_shed.snapshot(),
