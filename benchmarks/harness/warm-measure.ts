@@ -5,7 +5,7 @@
  * - Every started request ends in exactly one terminal category:
  *   success | httpError | transportError | validationError | timeout | cancelled.
  * - At any snapshot: started = terminalTotal + outstanding.
- * - goodput counts only validated successes (status 200, body fully read
+ * - goodput counts only validated successes (expected status, body fully read
  *   and accepted by the validator), never failed attempts.
  * - Latency percentiles describe full-body latency of successes;
  *   time-to-headers is reported separately and is not labelled TTFB.
@@ -48,8 +48,10 @@ export interface WarmMeasureConfig {
   requestTimeoutMs: number;
   /** Sequential warm-up requests before the window (excluded from rates). */
   warmupRequests: number;
-  /** Accept/reject a fully-read 200 body. Default: accept any body. */
+  /** Accept/reject a fully-read expected-status body. Default: accept any body. */
   validateBody?: (body: Uint8Array) => boolean;
+  /** Expected HTTP status for goodput. Default 200. */
+  expectedStatus?: number;
   fetchFn?: (url: string, init: { signal: AbortSignal }) => Promise<Response>;
   now?: () => number;
   /** Test seam for timer behaviour; defaults to global timers. */
@@ -146,7 +148,7 @@ async function runOne(
       const body = new Uint8Array(await res.arrayBuffer());
       const bodyEnd = now();
       if (expired(bodyEnd)) return { category: deadlineCategory, headersUs, fullBodyUs: null };
-      if (res.status !== 200) return { category: "httpError", headersUs, fullBodyUs: null };
+      if (res.status !== (cfg.expectedStatus ?? 200)) return { category: "httpError", headersUs, fullBodyUs: null };
       if (cfg.validateBody) {
         let valid: boolean;
         try {
@@ -196,6 +198,10 @@ function validateConfig(cfg: WarmMeasureConfig): void {
     throw new Error("durationMs must be finite and greater than 2");
   }
   if (!posInt(cfg.requestTimeoutMs)) throw new Error("requestTimeoutMs must be a positive integer");
+  if (cfg.expectedStatus !== undefined
+      && !(Number.isSafeInteger(cfg.expectedStatus) && cfg.expectedStatus >= 100 && cfg.expectedStatus <= 599)) {
+    throw new Error("expectedStatus must be an integer HTTP status");
+  }
   if (!(Number.isSafeInteger(cfg.warmupRequests) && cfg.warmupRequests >= 0)) {
     throw new Error("warmupRequests must be a non-negative integer");
   }
@@ -221,7 +227,7 @@ export async function measureWarmLoad(cfg: WarmMeasureConfig): Promise<WarmMeasu
       const body = new Uint8Array(await res.arrayBuffer());
       const bodyEnd = now();
       if (bodyEnd >= wDeadline) return false;
-      return res.status === 200 && (!cfg.validateBody || cfg.validateBody(body));
+      return res.status === (cfg.expectedStatus ?? 200) && (!cfg.validateBody || cfg.validateBody(body));
     })();
     operation.catch(() => {});
     let cancelGuard: () => void = () => {};
