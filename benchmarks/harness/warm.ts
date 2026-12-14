@@ -7,7 +7,8 @@
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
-import { summarizeWarmLatencies } from "./warm-stats";
+import { hostname } from "node:os";
+import { measureWarmLoad, WARM_METHODOLOGY_VERSION, type WarmMeasureResult } from "./warm-measure";
 
 const ROOT = import.meta.dir + "/../..";
 
@@ -61,10 +62,12 @@ const CANDIDATES: Candidate[] = [
 ];
 
 const ROUTES = [
-  { id: "C0", path: "/health/live" },
-  { id: "C1", path: "/js-text" },
-  { id: "C2", path: "/js-json" },
-  { id: "C3", path: "/hello/Rafi" },
+  { id: "C0", path: "/health/live", validateBody: (b: Uint8Array) => b.length > 0 },
+  { id: "C1", path: "/js-text", validateBody: (b: Uint8Array) => b.length > 0 },
+  { id: "C2", path: "/js-json", validateBody: (b: Uint8Array) => {
+      try { JSON.parse(new TextDecoder().decode(b)); return true; } catch { return false; }
+    } },
+  { id: "C3", path: "/hello/Rafi", validateBody: (b: Uint8Array) => b.length > 0 },
 ];
 
 function freePort(): number {
@@ -76,10 +79,12 @@ function freePort(): number {
 
 async function runWarmLoad(
   cand: Candidate,
-  route: { id: string; path: string },
+  route: (typeof ROUTES)[number],
   concurrency: number,
   durationSec: number,
-): Promise<ReturnType<typeof summarizeWarmLatencies> & { rps: number; errors: number; rssKb: number; totalRequests: number }> {
+  requestTimeoutMs: number,
+  warmupRequests: number,
+): Promise<WarmMeasureResult & { rssKb: number }> {
   const port = freePort();
   const { cmd, args, env, cwd } = cand.spawn(port);
   const proc = Bun.spawn([cmd, ...args], { env: { ...process.env, ...env }, cwd, stdout: "ignore", stderr: "ignore" });
@@ -104,41 +109,14 @@ async function runWarmLoad(
     }
 
     const url = `http://127.0.0.1:${port}${route.path}`;
-
-    // Warmup (100 requests)
-    for (let i = 0; i < 100; i++) {
-      try { await fetch(url); } catch {}
-    }
-
-    // Fixed-duration measurement: workers run until deadline
-    const latenciesUs: number[] = [];
-    let errors = 0;
-    let completed = 0;
-    const deadlineMs = performance.now() + durationSec * 1000;
-
-    const t0 = performance.now();
-    const workers = Array.from({ length: concurrency }, async () => {
-      while (performance.now() < deadlineMs) {
-        const start = performance.now();
-        try {
-          const res = await fetch(url);
-          if (res.status === 200) {
-            latenciesUs.push((performance.now() - start) * 1000);
-          } else {
-            errors++;
-          }
-        } catch {
-          errors++;
-        }
-        completed++;
-      }
+    const measured = await measureWarmLoad({
+      url,
+      concurrency,
+      durationMs: durationSec * 1000,
+      requestTimeoutMs,
+      warmupRequests,
+      validateBody: route.validateBody,
     });
-
-    await Promise.all(workers);
-    const totalElapsedSec = (performance.now() - t0) / 1000;
-    const rps = Math.round(completed / totalElapsedSec);
-
-    const { meanUs, latencySumUs, successfulRequests, p50Us, p95Us, p99Us } = summarizeWarmLatencies(latenciesUs);
 
     let rssKb = 0;
     try {
@@ -149,18 +127,7 @@ async function runWarmLoad(
     proc.kill();
     await proc.exited;
 
-    return {
-      rps,
-      p50Us,
-      p95Us,
-      p99Us,
-      errors,
-      rssKb,
-      totalRequests: completed,
-      meanUs,
-      latencySumUs,
-      successfulRequests,
-    };
+    return { ...measured, rssKb };
   } catch (e) {
     proc.kill();
     await proc.exited;
@@ -184,10 +151,13 @@ async function main() {
   mkdirSync(outDir, { recursive: true });
 
   const durationSec = Number(process.env.WARM_DURATION ?? "10");
+  const requestTimeoutMs = Number(process.env.WARM_REQUEST_TIMEOUT_MS ?? "5000");
+  const warmupRequests = Number(process.env.WARM_WARMUP_REQUESTS ?? "100");
   const repetitions = Number(process.env.WARM_REPETITIONS ?? "5");
   const concurrencyLevels = (process.env.WARM_CONCURRENCY ?? "1,10,50").split(",").map(Number);
   const positiveInteger = (value: number) => Number.isSafeInteger(value) && value > 0;
   if (!positiveInteger(durationSec) || !positiveInteger(repetitions)
+      || !positiveInteger(requestTimeoutMs) || !(Number.isSafeInteger(warmupRequests) && warmupRequests >= 0)
       || !concurrencyLevels.every(positiveInteger) || new Set(concurrencyLevels).size !== concurrencyLevels.length) {
     throw new Error("Warm duration, repetitions, and distinct concurrency levels must be positive integers");
   }
@@ -217,7 +187,7 @@ async function main() {
     console.log(`  repetition ${repetition}/${repetitions}: randomized ${shuffled.items.length} cells`);
     for (const { cand, route, concurrency } of shuffled.items) {
       console.log(`  measuring ${cand.id} on ${route.id} c=${concurrency}...`);
-      const res = await runWarmLoad(cand, route, concurrency, durationSec);
+      const res = await runWarmLoad(cand, route, concurrency, durationSec, requestTimeoutMs, warmupRequests);
       results.push({
         runId,
         repetition,
@@ -237,7 +207,13 @@ async function main() {
   const rawRelative = `benchmarks/raw/warm/${runId}.jsonl`;
   writeFileSync(rawPath, results.map((row) => JSON.stringify(row)).join("\n") + "\n");
   const summary = {
-    format: "velqu-warm-load-v5-latency-mean",
+    format: "velqu-warm-load-v6-goodput-accounting",
+    methodologyVersion: WARM_METHODOLOGY_VERSION,
+    config: { durationSec, repetitions, concurrencyLevels, requestTimeoutMs, warmupRequests },
+    environment: {
+      bunVersion: Bun.version, platform: process.platform, arch: process.arch,
+      hostname: hostname(), subjectSha: process.env.WARM_SUBJECT_SHA ?? null,
+    },
     generatedAt: new Date().toISOString(),
     runId,
     seed,

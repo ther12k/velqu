@@ -10,7 +10,7 @@ test("retains all-error cells without inventing latency statistics", async () =>
     const baseline = join(root, "baselines/raw-bun");
     mkdirSync(harness, { recursive: true });
     mkdirSync(baseline, { recursive: true });
-    for (const name of ["warm.ts", "warm-stats.ts"]) {
+    for (const name of ["warm.ts", "warm-stats.ts", "warm-measure.ts"]) {
       copyFileSync(join(import.meta.dir, name), join(harness, name));
     }
     writeFileSync(join(baseline, "server.ts"), `
@@ -37,13 +37,21 @@ test("retains all-error cells without inventing latency statistics", async () =>
     const summary = JSON.parse(readFileSync(join(root, "benchmarks/raw/warm/summary.json"), "utf8"));
     const rows = readFileSync(join(root, summary.raw), "utf8").trim().split("\n").map((line) => JSON.parse(line));
     expect(rows).toEqual(summary.results);
+    expect(summary.methodologyVersion).toBe("warm-v6-goodput-accounting");
+    expect(summary.config.requestTimeoutMs).toBe(5000);
+    expect(summary.environment.bunVersion).toBe(Bun.version);
     expect(rows).toHaveLength(4);
     for (const row of rows) {
       expect(row.totalRequests).toBeGreaterThan(0);
       expect(row.errors).toBe(row.totalRequests);
       expect(row).toMatchObject({
         successfulRequests: 0, latencySumUs: 0, meanUs: null, p50Us: null, p95Us: null, p99Us: null,
+        methodologyVersion: "warm-v6-goodput-accounting", goodputRps: 0, outstanding: 0,
       });
+      // At most one in-flight request per worker is window-cancelled.
+      expect(row.terminal.httpError + row.terminal.cancelled).toBe(row.totalRequests);
+      expect(row.terminal.cancelled).toBeLessThanOrEqual(row.concurrency);
+      expect(row.started).toBe(row.terminalTotal);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
