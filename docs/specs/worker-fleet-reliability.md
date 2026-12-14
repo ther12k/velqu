@@ -3,8 +3,9 @@
 Status: D3 APPROVED by Rizky 2026-12-15. Revised after Astra reviews
 (round 1 correctness 87/readiness 78 B1–B5/P1.1–P1.8; round 2
 correctness 93/readiness 87, residual R1–R3 + P1-A–P1-F; round 3
-correctness 96/readiness 92, residual R2 aggregate physical capacity
-bound + R3 scope-matched revalidation closed below).
+correctness 96/readiness 92; round 4 correctness 97/readiness 94,
+residual P0 R2 reserved-ledger invariant closed below; R3
+scope-matched revalidation closed in round 3).
 Local drafting only; based on PR #1436 head `a7c15f45` (pre-P0-merge
 master — rebase onto current master `232cf5eb` or later and revalidate
 gap analysis before implementation). No behavior in this document is
@@ -116,6 +117,17 @@ acceptable if the invariant is provable by the race tests below.
   exhaust while the snapshot still shows eligible capacity, the
   coordinator re-scans once under snapshot consistency before rejecting
   with the reason that snapshot proves.
+- Admission atomically **reserves one physical-ledger unit** in the
+  same linearization as ownership bind (round-4 R2): reservation
+  succeeds only if
+  `aggregate_physical_live + aggregate_physical_reserved < aggregate_physical_bound`
+  at that instant, and increments `aggregate_physical_reserved` by
+  one. Check-then-reserve as separate steps is forbidden — concurrent
+  admissions racing for the last unit produce exactly one reservation
+  and typed `saturated`/`physical-capacity` rejection for the rest,
+  with no overshoot and no leaked reservation from a failed bind
+  (a bind that loses any other linearization releases its reservation
+  in the same atomic step).
 - If quarantine/drain/shared-integrity linearizes first, admission must
   not bind (re-select over remaining eligible, bounded attempts = fleet
   size; then bounded rejection). If admission linearizes first, the job
@@ -136,8 +148,22 @@ in the readiness body still show quarantined workers.
 
 ## Queued and in-flight fate
 
+- `Queued → Running` converts the admission reservation to live
+  (`aggregate_physical_reserved -= 1`, `aggregate_physical_live += 1`)
+  atomically at the start linearization point — a transfer within the
+  ledger, never a second charge, so committed total is unchanged by
+  starting. A job that never starts never becomes live.
+- Cancellation (or any terminal settlement) **before execution
+  starts** releases the reservation exactly once
+  (`aggregate_physical_reserved -= 1`), by the terminal-CAS owner
+  bound to the origin generation; a racing start either linearizes
+  first (reservation already converted, cancel then follows in-flight
+  fate and releases only on physical return) or loses (no execution,
+  reservation released once). No path releases both a reservation and
+  a live unit for one invocation, and none releases neither.
 - Queued (admitted, not started) on quarantined generation: settle
-  exactly once, typed worker-unavailable. No automatic re-dispatch:
+  exactly once, typed worker-unavailable, releasing its reservation
+  exactly once as above. No automatic re-dispatch:
   side-effect safety is unknown at this layer. (Future opt-in
   idempotent-replay needs its own spec.)
 - In-flight, graceful-severity quarantine (P1.8): may finish until its
@@ -221,21 +247,40 @@ retired, and stuck — the fleet enforces one hard aggregate cap:
 ```text
 aggregate_physical_live =
   Σ physical_execution_live over every generation not yet at zero
+  + built replacement base footprints currently occupying resources
   (detached_work_live is a subset, never double-counted, never free)
+aggregate_physical_reserved =
+  physical units promised but not yet occupying resources:
+  admitted queued invocations (one unit each) + replacement base
+  footprints reserved before/during build. Every ledger unit is in
+  exactly one state — reserved, live, or released — never two.
 aggregate_physical_bound =
   nominal_fleet_slot_capacity + detached_allowance
   detached_allowance default = one worker's slot capacity
   (configurable, validated ≥ 0; hard cap, not a target)
-invariant: aggregate_physical_live ≤ aggregate_physical_bound
+invariant (round-4 R2, at every linearization point):
+  aggregate_physical_live + aggregate_physical_reserved
+    ≤ aggregate_physical_bound
 ```
 
-- **Admission** additionally requires
-  `aggregate_physical_live < aggregate_physical_bound`; detached work
-  from retired generations therefore blocks new admissions at the cap
-  even when an eligible worker shows logical capacity. Rejection is
-  typed `saturated` with reason detail `physical-capacity`.
-- **Replacement** reserves its physical footprint (thread + runtime +
-  its slot capacity) against the same bound before build starts. If
+- **Admission** atomically reserves against the invariant above (see
+  Admission): it binds only if the reservation keeps
+  `live + reserved ≤ bound`. Counting only live is insufficient —
+  queued reservations already promised the capacity, so detached work
+  plus queued work together block new admissions at the cap even when
+  an eligible worker shows logical capacity. Rejection is typed
+  `saturated` with reason detail `physical-capacity`.
+- **Replacement** reserves its base physical footprint (thread +
+  runtime, charged in slot-equivalent ledger units) in the **same
+  ledger** before build starts — atomically, under the same
+  `live + reserved ≤ bound` invariant as admission, so replacement
+  and admission racing for the last unit cannot both win. The
+  reservation converts reserved → live when the built generation
+  occupies its resources (no double count); slot units for its
+  future invocations are reserved per admission like any worker's,
+  not pre-charged. Build failure/abandonment releases the
+  reservation exactly once; a stopped generation releases its live
+  footprint only when its physical accounting reaches zero. If
   the reservation would exceed the bound — typically because a stuck
   predecessor still holds detached work — replacement is **rejected /
   deferred**: the slot stays `Quarantined`, no partial build, no
@@ -384,8 +429,9 @@ rejections by reason, drain completed/aborted, stuck generations,
 shared-integrity latch state + timestamp, circuit-breaker state per route,
 logical_pending, logical_slots_live, physical_execution_live,
 detached_work_live, generations_retired_live, generations_stuck,
-aggregate_physical_live, aggregate_physical_bound,
-aggregate_physical_headroom, replacement_deferred_physical_capacity,
+aggregate_physical_live, aggregate_physical_reserved,
+aggregate_physical_committed (= live + reserved), aggregate_physical_bound,
+aggregate_physical_headroom (= bound - committed), replacement_deferred_physical_capacity,
 shared-integrity latch cause scope + revalidation proof scope/result,
 delivery delivered vs suppressed_untrusted counts
 ```
@@ -466,6 +512,10 @@ their implementation phase, not deferred to the end.
 | Timeout count with intervening exception | new `timeout_with_intervening_exception` | P1 |
 | Selection exhaustion rejection reason truthful | new `admission_selection_exhaustion` | P1 |
 | Aggregate physical live never exceeds bound across generations | new `aggregate_physical_capacity_bound` | P0 |
+| Concurrent admissions race last physical unit: exactly one reserves, invariant holds, no leak | new `concurrent_admission_last_physical_unit` | P0 |
+| Queued→Running converts reservation to live, committed unchanged | new `queued_running_reservation_conversion` | P0 |
+| Cancel before execution releases reservation exactly once | new `cancel_before_execution_releases_reservation` | P0 |
+| Admission vs replacement race last unit: one ledger winner | new `admission_replacement_last_unit_race` | P0 |
 | Replacement rejected/deferred at bound, resumes after predecessor releases | new `replacement_rejected_at_physical_bound` | P0 |
 | Detached work blocks admission at aggregate cap | new `detached_work_blocks_admission_at_cap` | P0 |
 | Deferred replacement does not consume restart budget | new `deferred_replacement_budget_untouched` | P1 |
