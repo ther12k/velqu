@@ -15,6 +15,9 @@
 //!   classified cannot become a connection (rebinding window closed);
 //! - serving default: the default policy denies loopback egress; the
 //!   test-loopback opt-in still reaches a local mock origin.
+//! - pins carry IPs only, never ports: parallel requests to the SAME
+//!   host at different authority ports each dial their own URI's port
+//!   (a stored port could belong to another request's authority);
 //! - #1424 review hardening: the pin registry is bound to ONE egress
 //!   policy per process (hyper-util's resolver has no per-request
 //!   context, so request-bound pins are structurally unavailable; the
@@ -106,7 +109,6 @@ async fn pinned_client_dials_only_validated_addresses() {
         test_trust_tag(),
         "velqu-pinned.example.invalid",
         &[std::net::IpAddr::from([127u8, 0, 0, 1])],
-        good.port,
     )
     .expect("first pin under the test-trust policy");
 
@@ -286,12 +288,11 @@ async fn second_egress_policy_is_refused_fail_closed() {
     let _guard = lock_pins().await;
 
     // Deterministically establish the active tag (whatever ran first).
-    let seed_port = MockOrigin::spawn("seed").port;
+    let _seed = MockOrigin::spawn("seed");
     pin_validated_addrs(
         test_trust_tag(),
         "tag-seed.example.invalid",
         &[std::net::IpAddr::from([127u8, 0, 0, 1])],
-        seed_port,
     )
     .expect("active tag is the test-trust policy");
 
@@ -306,7 +307,6 @@ async fn second_egress_policy_is_refused_fail_closed() {
         process_policy_tag(&other),
         "tag-second.example.invalid",
         &[std::net::IpAddr::from([127u8, 0, 0, 1])],
-        1,
     )
     .expect_err("a second egress policy must be refused");
     assert!(
@@ -352,12 +352,11 @@ async fn concurrent_pin_and_dial_reaches_each_host_own_validated_origin() {
     let _guard = lock_pins().await;
 
     // Establish the active tag.
-    let seed_port = MockOrigin::spawn("tag-seed").port;
+    let _seed = MockOrigin::spawn("tag-seed");
     pin_validated_addrs(
         test_trust_tag(),
         "churn-seed.example.invalid",
         &[std::net::IpAddr::from([127u8, 0, 0, 1])],
-        seed_port,
     )
     .expect("active tag is the test-trust policy");
 
@@ -382,10 +381,9 @@ async fn concurrent_pin_and_dial_reaches_each_host_own_validated_origin() {
                 test_trust_tag(),
                 &host,
                 &[std::net::IpAddr::from([127u8, 0, 0, 1])],
-                port,
             )
             .expect("same policy pins concurrently");
-            let req = hyper::Request::get(format!("http://{host}/"))
+            let req = hyper::Request::get(format!("http://{host}:{port}/"))
                 .header("connection", "close")
                 .body(http_body_util::Empty::<bytes::Bytes>::new())
                 .expect("request");
@@ -425,10 +423,9 @@ async fn concurrent_pin_and_dial_reaches_each_host_own_validated_origin() {
         test_trust_tag(),
         "churn-0.example.invalid",
         &[std::net::IpAddr::from([127u8, 0, 0, 1])],
-        rebind_port,
     )
     .expect("re-pin under the same policy");
-    let req = hyper::Request::get("http://churn-0.example.invalid/")
+    let req = hyper::Request::get(format!("http://churn-0.example.invalid:{rebind_port}/"))
         .header("connection", "close")
         .body(http_body_util::Empty::<bytes::Bytes>::new())
         .expect("request");
@@ -442,12 +439,78 @@ async fn concurrent_pin_and_dial_reaches_each_host_own_validated_origin() {
         .to_bytes();
     let text = String::from_utf8_lossy(&body).into_owned();
     assert!(
-        text.contains("c0") || text.contains("c8"),
-        "re-pinned dial must reach a VALIDATED origin (old pooled or new pin), got: {text}"
+        text.contains("c8"),
+        "re-pinned dial must reach the origin at the URI's port, got: {text}"
     );
-    let c8_hits = rebind_hits.load(Ordering::SeqCst);
-    assert!(
-        c8_hits <= 1,
-        "the new validated origin is reached at most once, got {c8_hits}"
+    assert_eq!(
+        rebind_hits.load(Ordering::SeqCst),
+        1,
+        "the new validated origin is reached exactly once"
+    );
+}
+
+#[tokio::test]
+async fn parallel_same_host_requests_dial_their_own_uri_port() {
+    // Dot P2 (#1433): the pin registry is keyed by hostname and the
+    // resolver has no per-request context, so a stored SocketAddr port
+    // is not guaranteed to belong to the URI being dialed — hyper-util
+    // keeps a nonzero resolver port when the URI has no explicit port.
+    // Pins therefore carry validated IPs only and the connector takes
+    // the port from each request's URI. Controlled transport proof:
+    // ONE pinned host, TWO origins on different ports, parallel
+    // requests interleaved across both authorities — every response
+    // must come from the origin at its own URI's port, never swapped.
+    let _guard = lock_pins().await;
+    let alpha = MockOrigin::spawn("port-alpha");
+    let beta = MockOrigin::spawn("port-beta");
+    pin_validated_addrs(
+        test_trust_tag(),
+        "velqu-ports.example.invalid",
+        &[std::net::IpAddr::from([127u8, 0, 0, 1])],
+    )
+    .expect("pin validated IP only");
+
+    const ROUNDS: usize = 8;
+    let client = Arc::new(build_pinned_client_with_bounds(&PoolBounds::default()));
+    let mut handles = Vec::new();
+    for i in 0..ROUNDS {
+        for (port, marker) in [(alpha.port, "port-alpha"), (beta.port, "port-beta")] {
+            let client = Arc::clone(&client);
+            handles.push(tokio::spawn(async move {
+                let req = hyper::Request::get(format!(
+                    "http://velqu-ports.example.invalid:{port}/round-{i}"
+                ))
+                .header("connection", "close")
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .expect("request");
+                let res = tokio::time::timeout(Duration::from_secs(10), client.request(req))
+                    .await
+                    .expect("request within timeout")
+                    .expect("pinned dial must succeed");
+                assert_eq!(res.status(), 200);
+                let body = http_body_util::BodyExt::collect(res.into_body())
+                    .await
+                    .expect("body")
+                    .to_bytes();
+                let text = String::from_utf8_lossy(&body).into_owned();
+                assert!(
+                    text.contains(marker),
+                    "request to port {port} must reach {marker}, got: {text}"
+                );
+            }));
+        }
+    }
+    for h in handles {
+        h.await.expect("parallel port task");
+    }
+    assert_eq!(
+        alpha.hits.load(Ordering::SeqCst),
+        ROUNDS,
+        "alpha origin hit exactly once per alpha-port request"
+    );
+    assert_eq!(
+        beta.hits.load(Ordering::SeqCst),
+        ROUNDS,
+        "beta origin hit exactly once per beta-port request"
     );
 }

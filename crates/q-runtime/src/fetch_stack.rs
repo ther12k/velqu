@@ -116,12 +116,20 @@ pub fn build_connector_with_bounds(bounds: &PoolBounds) -> OutboundConnector {
 /// immediately after classification passes; consumed by
 /// [`ValidatedDnsResolver`] to pin the dial. Bounded by
 /// [`VALIDATED_PIN_LIMIT`] with recycling eviction.
-type ValidatedPins = Arc<Mutex<HashMap<String, Vec<std::net::SocketAddr>>>>;
+///
+/// IPs only, never ports: the resolver has no per-request context, so a
+/// stored port could belong to a different request's authority than the
+/// URI being dialed (hyper-util keeps a nonzero resolver port when the
+/// URI carries no explicit port). The connector alone chooses the port,
+/// from the URI it is dialing.
+type ValidatedPins = Arc<Mutex<HashMap<String, Vec<std::net::IpAddr>>>>;
 
 /// Bound on retained validated pins (#1424: every new mutable shared
-/// structure is bounded). Each pin is a host string + a handful of socket
-/// addresses; the bound is on retained hosts, not requests — a burst of
-/// distinct destinations recycles the oldest entries.
+/// structure is bounded). Each pin is a host string + a handful of IP
+/// addresses; the bound is on retained hosts, not requests or DNS work —
+/// a burst of distinct destinations recycles the oldest entries. DNS
+/// work itself is bounded by pool admission + the total fetch deadline
+/// in the dialer, not by this limit.
 pub const VALIDATED_PIN_LIMIT: usize = 10_000;
 
 static VALIDATED_PINS: OnceLock<ValidatedPins> = OnceLock::new();
@@ -160,12 +168,7 @@ pub fn process_policy_tag(policy: &FetchPolicy) -> u64 {
 /// Fails closed when a DIFFERENT egress policy attempts to pin: the
 /// registry is bound to the first policy that pinned in this process
 /// (see [`ACTIVE_EGRESS_POLICY`]).
-pub fn pin_validated_addrs(
-    tag: u64,
-    host: &str,
-    addrs: &[std::net::IpAddr],
-    port: u16,
-) -> Result<(), String> {
+pub fn pin_validated_addrs(tag: u64, host: &str, addrs: &[std::net::IpAddr]) -> Result<(), String> {
     {
         let mut active = ACTIVE_EGRESS_POLICY
             .lock()
@@ -182,10 +185,6 @@ pub fn pin_validated_addrs(
         }
     }
     let key = host.to_ascii_lowercase();
-    let sockets: Vec<std::net::SocketAddr> = addrs
-        .iter()
-        .map(|ip| std::net::SocketAddr::new(*ip, port))
-        .collect();
     let pins = validated_pins();
     let Ok(mut map) = pins.lock() else {
         return Err("validated-address registry unavailable".into());
@@ -196,19 +195,36 @@ pub fn pin_validated_addrs(
             map.remove(&oldest);
         }
     }
-    map.insert(key, sockets);
+    map.insert(key, addrs.to_vec());
     Ok(())
+}
+
+/// Map validated IPs to resolver socket addresses with port 0 — the
+/// signal for hyper-util to substitute the dialing URI's port (explicit
+/// authority port or scheme default). Never embed a request's port here:
+/// the registry is keyed by host only and shared across requests.
+fn pinned_socket_addrs(addrs: &[std::net::IpAddr]) -> Vec<std::net::SocketAddr> {
+    addrs
+        .iter()
+        .map(|ip| std::net::SocketAddr::new(*ip, 0))
+        .collect()
 }
 
 /// #1424: resolve through the validated-address pins. The SSRF gate
 /// classifies DNS answers BEFORE the request is dispatched; this resolver
-/// serves exactly the addresses it validated (port already set by the
-/// pin), so the connector cannot dial an address that was never
-/// classified — closing the validate/dial rebinding window where the
-/// connector's own independent DNS lookup could return a different,
-/// policy-denied address (ADR-0033 §3 connect-to-validated-address).
-/// IP-literal hosts never reach this resolver (hyper-util connects
-/// directly) — they are classified in-line by the policy gate.
+/// serves exactly the IPs it validated, so the connector cannot dial an
+/// address that was never classified — closing the validate/dial
+/// rebinding window where the connector's own independent DNS lookup
+/// could return a different, policy-denied address (ADR-0033 §3
+/// connect-to-validated-address). IP-literal hosts never reach this
+/// resolver (hyper-util connects directly) — they are classified in-line
+/// by the policy gate.
+///
+/// Port contract: pins carry no port and the resolver emits port 0, so
+/// hyper-util fills in the port from the URI being dialed (explicit
+/// authority port, else the scheme default). A port validated for one
+/// request can therefore never leak into another request to the same
+/// host.
 ///
 /// Fail closed: a host with no recorded pin (stale pin after recycling,
 /// or a caller that skipped the gate) resolves to nothing, and the
@@ -265,7 +281,7 @@ impl tower_service::Service<hyper_util::client::legacy::connect::dns::Name>
                 return Err("validated-address registry unavailable".to_string());
             };
             match map.get(&host) {
-                Some(addrs) => Ok(addrs.clone().into_iter()),
+                Some(addrs) => Ok(pinned_socket_addrs(addrs).into_iter()),
                 None => {
                     misses.fetch_add(1, Ordering::Relaxed);
                     Err(format!(
@@ -664,6 +680,22 @@ mod tests {
         };
         let pool = FetchPool::with_bounds(bounds);
         assert_eq!(pool.semaphore.available_permits(), 1024);
+    }
+
+    #[test]
+    fn pinned_socket_addrs_carry_no_port() {
+        // The pin registry is keyed by host and shared across requests;
+        // emitting any nonzero port would let one request's authority
+        // port leak into another request's dial (hyper-util keeps a
+        // nonzero resolver port when the URI has no explicit port).
+        // Port 0 makes the connector use the dialing URI's port.
+        let addrs = pinned_socket_addrs(&[
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            std::net::IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+        ]);
+        assert_eq!(addrs.len(), 2);
+        assert!(addrs.iter().all(|a| a.port() == 0));
+        assert_eq!(addrs[0].ip(), std::net::IpAddr::from([127, 0, 0, 1]));
     }
 
     #[test]

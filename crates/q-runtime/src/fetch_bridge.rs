@@ -130,25 +130,11 @@ async fn validated_target(
     }
     // #1424 (ADR-0033 §3): hostname — classify the DNS answers AND pin
     // them for the connector's dial. The pinned client's resolver serves
-    // exactly these addresses, so the connection can never be dialed to
-    // an address that escaped classification (validate-then-discard left
-    // a rebinding window where the connector re-resolved independently).
-    let port = target
-        .rsplit_once("://")
-        .and_then(|(_, rest)| {
-            let authority = rest.split('/').next().unwrap_or("");
-            let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-            hostport.rsplit_once(':').and_then(|(h, p)| {
-                // the last segment is a port only if it is not part of an
-                // IPv6 literal and parses as u16
-                if h.contains(']') || !p.is_empty() {
-                    p.parse::<u16>().ok()
-                } else {
-                    None
-                }
-            })
-        })
-        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    // exactly these IPs, so the connection can never be dialed to an
+    // address that escaped classification (validate-then-discard left a
+    // rebinding window where the connector re-resolved independently).
+    // IPs only: the port always comes from the URI being dialed, never
+    // from the host-keyed pin registry.
     let policy2 = policy.clone();
     let host2 = host.clone();
     let addrs =
@@ -156,7 +142,7 @@ async fn validated_target(
             .await
             .map_err(|e| format!("resolver task failed: {e}"))?
             .map_err(policy_err)?;
-    crate::fetch_stack::pin_validated_addrs(policy_tag, &host, &addrs, port)
+    crate::fetch_stack::pin_validated_addrs(policy_tag, &host, &addrs)
         .map_err(|e| format!("fetch policy rejected request: {e}"))?;
     Ok(())
 }
@@ -178,11 +164,14 @@ fn dial_following_redirects(
         let current_body = body;
 
         loop {
-            validated_target(&policy, policy_tag, &current_url).await?;
-
+            // Admission before resolution: the permit (and the total
+            // deadline wrapping this future) bounds DNS work as well as
+            // the dial, so a burst of distinct hosts cannot spawn
+            // unbounded blocking resolver tasks ahead of the pool bound.
             let permit = shared_pool()
                 .try_acquire_permit()
                 .map_err(|e| e.to_string())?;
+            validated_target(&policy, policy_tag, &current_url).await?;
             // #1424: the PINNED client — its resolver serves only the
             // addresses the policy gate just classified and pinned.
             let client = shared_pool().client_pinned();
