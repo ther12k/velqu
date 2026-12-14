@@ -53,7 +53,8 @@ worker (duplicate side effects, poison-pill cascade).
   revalidation). Worker quarantine only: worker-local runtime
   corruption while canonical artifact identity is verified intact.
   A single worker's poison, OOM, deadline, or handler fault is not
-  shared. It is a **latched fleet-level fault** (B5), not an
+  shared and never latches the fleet. Only a shared-integrity
+  failure is a **latched fleet-level fault** (B5), not an
   aggregation of worker health; see fault containment below.
 
 ```text
@@ -141,11 +142,17 @@ acceptable if the invariant is provable by the race tests below.
   by reason. No unbounded queueing waiting for recovery.
 
 Rejection reason precedence (P1.6, deterministic under simultaneity):
-`shared-integrity` > `draining` > `saturated` (healthy workers exist
-but all saturated) > `no-eligible-worker` (zero healthy: all
-quarantined/recovering/starting/stopped). Mixed quarantine+saturation
-with ≥1 healthy saturated worker reports `saturated`; degraded counts
-in the readiness body still show quarantined workers.
+`shared-integrity` > `draining` > `physical-capacity` (≥1
+admission-eligible worker exists but the aggregate physical bound
+has no headroom; reported as typed `saturated` with reason detail
+`physical-capacity`) > `saturated` (healthy workers exist but all
+saturated) > `no-eligible-worker` (zero healthy: all
+quarantined/recovering/starting/stopped). `physical-capacity`
+never masks `no-eligible-worker`: with zero eligible workers the
+worker-state reason wins even if the bound is also exhausted.
+Mixed quarantine+saturation with ≥1 healthy saturated worker
+reports `saturated`; degraded counts in the readiness body still
+show quarantined workers.
 
 ## Queued and in-flight fate
 
