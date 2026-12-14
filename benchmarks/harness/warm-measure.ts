@@ -22,7 +22,10 @@
  *   validator time/exceptions never change latency or transport category.
  * - completionRps counts every terminal settlement (incl. cancelled), so
  *   it equals attemptRps once outstanding reaches zero; goodput is primary.
- * - Warm-up runs before the window and is counted separately.
+ * - Warm-up runs before the window and is counted separately; each warm-up
+ *   request has the same absolute deadline, and one that ignores abort
+ *   past a bounded grace fails the whole measurement fast (never run the
+ *   window alongside a still-active warm-up).
  */
 
 import { summarizeWarmLatencies } from "./warm-stats";
@@ -49,6 +52,11 @@ export interface WarmMeasureConfig {
   validateBody?: (body: Uint8Array) => boolean;
   fetchFn?: (url: string, init: { signal: AbortSignal }) => Promise<Response>;
   now?: () => number;
+  /** Test seam for timer behaviour; defaults to global timers. */
+  timers?: {
+    setTimeout: (fn: () => void, ms: number) => unknown;
+    clearTimeout: (handle: unknown) => void;
+  };
 }
 
 export interface WarmMeasureResult {
@@ -83,6 +91,34 @@ export interface WarmMeasureResult {
   elapsedMs: number;
 }
 
+const MAX_TIMER_MS = 2_147_483_647;
+const WARMUP_SETTLE_GRACE_MS = 250;
+
+/**
+ * Fire `fn` no earlier than the absolute `target` timestamp. A timer that
+ * wakes early (millisecond rounding) is rescheduled for the remaining
+ * time; the timestamp, never the timer, decides expiry. Returns cancel.
+ */
+function scheduleAt(
+  cfg: WarmMeasureConfig,
+  now: () => number,
+  target: number,
+  fn: () => void,
+): () => void {
+  const setT = cfg.timers?.setTimeout ?? ((f: () => void, ms: number) => setTimeout(f, ms));
+  const clearT = cfg.timers?.clearTimeout ?? ((h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>));
+  let handle: unknown;
+  let cancelled = false;
+  const tick = () => {
+    if (cancelled) return;
+    const remaining = target - now();
+    if (remaining <= 0) { fn(); return; }
+    handle = setT(tick, Math.min(remaining, MAX_TIMER_MS));
+  };
+  handle = setT(tick, Math.min(Math.max(0, target - now()), MAX_TIMER_MS));
+  return () => { cancelled = true; clearT(handle); };
+}
+
 type Outcome = { category: TerminalCategory; headersUs: number | null; fullBodyUs: number | null };
 
 async function runOne(
@@ -96,14 +132,17 @@ async function runOne(
   const timeoutAt = start + cfg.requestTimeoutMs;
   const abortAt = Math.min(timeoutAt, windowEnd);
   const deadlineCategory: TerminalCategory = timeoutAt <= windowEnd ? "timeout" : "cancelled";
-  let abortFired = false;
-  const expired = (at: number) => abortFired || at >= abortAt;
+  const expired = (at: number) => at >= abortAt;
   let headersUs: number | null = null;
 
   const operation = (async (): Promise<Outcome> => {
     try {
       const res = await fetchFn(cfg.url, { signal: controller.signal });
       headersUs = (now() - start) * 1000;
+      if (expired(now())) {
+        try { await res.body?.cancel(); } catch { /* best effort */ }
+        return { category: deadlineCategory, headersUs, fullBodyUs: null };
+      }
       const body = new Uint8Array(await res.arrayBuffer());
       const bodyEnd = now();
       if (expired(bodyEnd)) return { category: deadlineCategory, headersUs, fullBodyUs: null };
@@ -115,7 +154,6 @@ async function runOne(
         } catch {
           return { category: "validationError", headersUs, fullBodyUs: null };
         }
-        if (expired(now())) return { category: deadlineCategory, headersUs, fullBodyUs: null };
         if (!valid) return { category: "validationError", headersUs, fullBodyUs: null };
       }
       return { category: "success", headersUs, fullBodyUs: (bodyEnd - start) * 1000 };
@@ -127,24 +165,21 @@ async function runOne(
   // Late settlement after the guard must not surface as unhandled rejection.
   operation.catch(() => {});
 
-  let abortTimer: ReturnType<typeof setTimeout> | undefined;
-  let guardTimer: ReturnType<typeof setTimeout> | undefined;
+  const cancelAbort = scheduleAt(cfg, now, abortAt, () => controller.abort());
+  // Settlement guard at window end: bounds shutdown if fetch ignores
+  // abort. Worker remains occupied until then (concurrency preserved).
+  let cancelGuard: () => void = () => {};
   try {
     return await Promise.race([
       operation,
       new Promise<Outcome>((resolve) => {
-        abortTimer = setTimeout(() => { abortFired = true; controller.abort(); }, Math.max(0, abortAt - start));
-        // Settlement guard at window end: bounds shutdown if fetch ignores
-        // abort. Worker remains occupied until then (concurrency preserved).
-        guardTimer = setTimeout(
-          () => resolve({ category: deadlineCategory, headersUs, fullBodyUs: null }),
-          Math.max(0, windowEnd - start),
-        );
+        cancelGuard = scheduleAt(cfg, now, windowEnd, () =>
+          resolve({ category: deadlineCategory, headersUs, fullBodyUs: null }));
       }),
     ]);
   } finally {
-    clearTimeout(abortTimer);
-    clearTimeout(guardTimer);
+    cancelAbort();
+    cancelGuard();
   }
 }
 
@@ -152,8 +187,10 @@ function validateConfig(cfg: WarmMeasureConfig): void {
   const posInt = (v: number) => Number.isSafeInteger(v) && v > 0;
   const posFinite = (v: number) => Number.isFinite(v) && v > 0;
   if (!posInt(cfg.concurrency)) throw new Error("concurrency must be a positive integer");
-  if (!posFinite(cfg.durationMs)) throw new Error("durationMs must be finite and positive");
-  if (!posFinite(cfg.requestTimeoutMs)) throw new Error("requestTimeoutMs must be finite and positive");
+  if (!posFinite(cfg.durationMs) || cfg.durationMs <= 2) {
+    throw new Error("durationMs must be finite and greater than 2");
+  }
+  if (!posInt(cfg.requestTimeoutMs)) throw new Error("requestTimeoutMs must be a positive integer");
   if (!(Number.isSafeInteger(cfg.warmupRequests) && cfg.warmupRequests >= 0)) {
     throw new Error("warmupRequests must be a non-negative integer");
   }
@@ -164,17 +201,39 @@ export async function measureWarmLoad(cfg: WarmMeasureConfig): Promise<WarmMeasu
   const now = cfg.now ?? (() => performance.now());
   const fetchFn = cfg.fetchFn ?? ((url: string, init: { signal: AbortSignal }) => fetch(url, init));
 
-  // Warm-up: sequential, bodies fully read, counted separately.
+  // Warm-up: sequential, bodies fully read, counted separately. Each
+  // request is bounded by its absolute deadline; one ignoring abort past
+  // the settle grace fails the whole measurement fast.
   const warmup = { scheduled: cfg.warmupRequests, started: 0, success: 0, errors: 0 };
   for (let i = 0; i < cfg.warmupRequests; i++) {
     warmup.started++;
-    try {
-      const res = await fetchFn(cfg.url, { signal: AbortSignal.timeout(cfg.requestTimeoutMs) });
+    const wStart = now();
+    const wDeadline = wStart + cfg.requestTimeoutMs;
+    const controller = new AbortController();
+    const cancelAbort = scheduleAt(cfg, now, wDeadline, () => controller.abort());
+    const operation = (async (): Promise<boolean> => {
+      const res = await fetchFn(cfg.url, { signal: controller.signal });
       const body = new Uint8Array(await res.arrayBuffer());
-      if (res.status === 200 && (!cfg.validateBody || cfg.validateBody(body))) warmup.success++;
-      else warmup.errors++;
-    } catch {
-      warmup.errors++;
+      const bodyEnd = now();
+      if (bodyEnd >= wDeadline) return false;
+      return res.status === 200 && (!cfg.validateBody || cfg.validateBody(body));
+    })();
+    operation.catch(() => {});
+    let cancelGuard: () => void = () => {};
+    try {
+      const settled = await Promise.race([
+        operation.then((ok) => ({ ok }), () => ({ ok: false })),
+        new Promise<null>((resolve) => {
+          cancelGuard = scheduleAt(cfg, now, wDeadline + WARMUP_SETTLE_GRACE_MS, () => resolve(null));
+        }),
+      ]);
+      if (settled === null) {
+        throw new Error("warm-up request did not settle after abort; measurement aborted");
+      }
+      if (settled.ok) warmup.success++; else warmup.errors++;
+    } finally {
+      cancelAbort();
+      cancelGuard();
     }
   }
 

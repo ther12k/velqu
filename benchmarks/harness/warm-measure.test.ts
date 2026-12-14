@@ -181,3 +181,91 @@ test("invalid configuration fails fast", async () => {
   await expect(measureWarmLoad({ ...base, durationMs: Number.NaN, fetchFn: async () => new Response("ok") })).rejects.toThrow();
   await expect(measureWarmLoad({ ...base, warmupRequests: -1, fetchFn: async () => new Response("ok") })).rejects.toThrow();
 });
+
+// --- Astra round-2 regressions: absolute timestamp is sole authority ---
+
+function earlyOnceTimers(maxDelay: number) {
+  let firedEarly = false;
+  return {
+    setTimeout: (fn: () => void, ms: number) => {
+      if (!firedEarly && ms <= maxDelay) {
+        firedEarly = true;
+        return setTimeout(fn, 0); // wakes far before its target
+      }
+      return setTimeout(fn, ms);
+    },
+    clearTimeout: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>),
+  };
+}
+
+test("abort timer firing early does not prematurely timeout", async () => {
+  let abortedAtResolve: boolean | null = null;
+  const r = await measureWarmLoad({
+    ...base, durationMs: 300, requestTimeoutMs: 80,
+    timers: earlyOnceTimers(1_000),
+    fetchFn: async (_url, { signal }) => {
+      await Bun.sleep(30);
+      abortedAtResolve = signal.aborted;
+      return new Response("ok");
+    },
+  });
+  accounting(r);
+  expect(abortedAtResolve).toBe(false);
+  expect(r.terminal.success).toBeGreaterThan(0);
+});
+
+test("settlement guard firing early does not prematurely cancel", async () => {
+  const r = await measureWarmLoad({
+    ...base, durationMs: 100, requestTimeoutMs: 10_000,
+    timers: earlyOnceTimers(1_000),
+    fetchFn: async () => { await Bun.sleep(30); return new Response("ok"); },
+  });
+  accounting(r);
+  expect(r.terminal.success).toBeGreaterThan(0);
+  expect(r.terminal.cancelled).toBeLessThanOrEqual(1);
+});
+
+test("validator crossing deadline does not change category (true/false/throw)", async () => {
+  for (const [validate, category] of [
+    [() => true, "success"],
+    [() => false, "validationError"],
+    [() => { throw new Error("bad"); }, "validationError"],
+  ] as const) {
+    let t = 0;
+    const r = await measureWarmLoad({
+      ...base, durationMs: 1_000, requestTimeoutMs: 50, now: () => t,
+      validateBody: () => { t += 100; return validate(); },
+      fetchFn: async () => { t += 10; return new Response("ok"); },
+    });
+    accounting(r);
+    expect(r.terminal[category]).toBeGreaterThan(0);
+    expect(r.terminal.timeout).toBe(0);
+  }
+});
+
+test("warm-up fetch ignoring abort fails bounded", async () => {
+  const start = performance.now();
+  await expect(measureWarmLoad({
+    ...base, warmupRequests: 1, requestTimeoutMs: 60,
+    fetchFn: async () => new Promise<Response>(() => {}),
+  })).rejects.toThrow(/warm-up/);
+  expect(performance.now() - start).toBeLessThan(2_000);
+});
+
+test("warm-up body ignoring abort fails bounded", async () => {
+  await expect(measureWarmLoad({
+    ...base, warmupRequests: 1, requestTimeoutMs: 60,
+    fetchFn: async () => new Response(new ReadableStream({ start() {} })),
+  })).rejects.toThrow(/warm-up/);
+});
+
+test("warm-up completing after absolute deadline counts as error", async () => {
+  let t = 0;
+  let first = true;
+  const r = await measureWarmLoad({
+    ...base, warmupRequests: 1, requestTimeoutMs: 50, now: () => t,
+    fetchFn: async () => { if (first) { first = false; t += 200; } else t += 10; return new Response("ok"); },
+  });
+  accounting(r);
+  expect(r.warmup).toEqual({ scheduled: 1, started: 1, success: 0, errors: 1 });
+});
