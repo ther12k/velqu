@@ -744,12 +744,21 @@ export function extractApp(entryFile: string): ExtractedApp {
   // itself does not resolve in this program, the import specifier
   // (module "@velqu/core" + imported name) is the identity. Local alias
   // chains (`const makeApp = defineApp`, `const { defineApp: da } = core`,
-  // `core.defineApp`) are followed; cycles fail closed with a diagnostic
-  // instead of recursing forever.
+  // `core.defineApp`) are followed ONLY through provably-fixed `const`
+  // bindings: a `let`/`var` alias can be reassigned before the call, so the
+  // static manifest could differ from the program — that fails closed with
+  // a CompileError, never a silent legacy collect-all. Cycles likewise fail
+  // closed instead of recursing forever.
   const FRAMEWORK_PRIMITIVES = new Set(["route", "definePolicy", "defineModule", "defineApp"]);
   const resolveSymbol = (id: ts.Identifier): ts.Symbol | undefined => {
     let sym = checker.getSymbolAtLocation(id);
-    if (sym && (sym.flags & ts.SymbolFlags.Alias) !== 0) {
+    // A namespace import's aliased symbol is the module SourceFile, which
+    // loses the "@velqu/core" specifier identity isCoreNamespace needs.
+    if (
+      sym &&
+      (sym.flags & ts.SymbolFlags.Alias) !== 0 &&
+      !sym.declarations?.some((d) => ts.isNamespaceImport(d))
+    ) {
       try {
         const aliased = checker.getAliasedSymbol(sym);
         if (aliased && aliased !== sym && aliased.declarations?.length) sym = aliased;
@@ -776,6 +785,14 @@ export function extractApp(entryFile: string): ExtractedApp {
     const spec = node?.moduleSpecifier;
     return spec && ts.isStringLiteral(spec) ? spec.text : undefined;
   };
+  const isConstVariable = (d: ts.VariableDeclaration): boolean =>
+    (d.parent.flags & ts.NodeFlags.Const) !== 0;
+  const mutableAliasError = (what: string, node: ts.Node, file: string): CompileError =>
+    new CompileError(
+      `mutable alias of ${what} is not statically extractable`,
+      nodeLoc(node, file),
+      "bind framework primitives with const (an import alias or plain const alias is fine) so the binding cannot change before the call",
+    );
   const primitiveFromDeclarations = (
     declarations: readonly ts.Declaration[] | undefined,
     file: string,
@@ -807,7 +824,10 @@ export function extractApp(entryFile: string): ExtractedApp {
         }
         if (ts.isVariableDeclaration(d) && d.initializer) {
           const prim = primitiveOfCallee(d.initializer, file, seen);
-          if (prim) return prim;
+          if (prim) {
+            if (!isConstVariable(d)) throw mutableAliasError(prim, d, file);
+            return prim;
+          }
         }
         if (ts.isBindingElement(d)) {
           // const { defineApp: da } = core  (core = @velqu/core namespace)
@@ -820,6 +840,7 @@ export function extractApp(entryFile: string): ExtractedApp {
             varDecl.initializer &&
             isCoreNamespace(varDecl.initializer, file, seen)
           ) {
+            if (!isConstVariable(varDecl)) throw mutableAliasError(imported, varDecl, file);
             return imported;
           }
         }
@@ -841,7 +862,10 @@ export function extractApp(entryFile: string): ExtractedApp {
       if (ts.isVariableDeclaration(d) && d.initializer && !seen.has(d)) {
         seen.add(d);
         try {
-          if (isCoreNamespace(d.initializer, file, seen)) return true;
+          if (isCoreNamespace(d.initializer, file, seen)) {
+            if (!isConstVariable(d)) throw mutableAliasError("the @velqu/core namespace", d, file);
+            return true;
+          }
         } finally {
           seen.delete(d);
         }
@@ -852,15 +876,22 @@ export function extractApp(entryFile: string): ExtractedApp {
   const primitiveOfCallee = (expr: ts.Expression, file: string, seen = new Set<ts.Node>()): string | null => {
     const e = unwrapAssertion(expr);
     if (ts.isIdentifier(e)) {
+      // Raw declarations first: following the alias symbol straight to the
+      // @velqu/core declaration would skip the local binding entirely, so a
+      // mutable destructured/aliased binding must be judged here before
+      // identity resolution jumps over it.
+      const fromRaw = primitiveFromDeclarations(checker.getSymbolAtLocation(e)?.declarations, file, seen);
+      if (fromRaw) return fromRaw;
       return primitiveFromDeclarations(resolveSymbol(e)?.declarations, file, seen);
     }
     if (ts.isPropertyAccessExpression(e)) {
-      // core.defineApp — resolved symbol first, namespace identity as fallback
-      const fromSymbol = primitiveFromDeclarations(checker.getSymbolAtLocation(e.name)?.declarations, file, seen);
-      if (fromSymbol) return fromSymbol;
+      // core.defineApp — namespace binding judged first (a mutable namespace
+      // alias fails closed), resolved symbol as fallback
       if (FRAMEWORK_PRIMITIVES.has(e.name.text) && isCoreNamespace(e.expression, file, seen)) {
         return e.name.text;
       }
+      const fromSymbol = primitiveFromDeclarations(checker.getSymbolAtLocation(e.name)?.declarations, file, seen);
+      if (fromSymbol) return fromSymbol;
     }
     return null;
   };

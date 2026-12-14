@@ -383,6 +383,48 @@ export default app;
     expect(extractApp(alias.entry).routes.map((r) => r.id)).toEqual(["ca.public"]);
   });
 
+  it("mutable alias of defineApp fails closed instead of trusting the initializer", () => {
+    const reassigned = writeProject("mutable-alias-composition", {
+      "src/app.ts": `
+import { defineApp, defineModule, route } from "@velqu/core";
+import { s } from "@velqu/schema";
+let makeApp = defineApp;
+makeApp = ((def: unknown) => def) as typeof defineApp;
+export const pub = route({ ${routeBody("mut.public", "/public")} });
+export const omitted = route({ ${routeBody("mut.omitted", "/admin")} });
+export const app = makeApp({ id: "mut", modules: [defineModule({ id: "m", routes: [pub] })] });
+export default app;
+`,
+    });
+    expect(() => extractApp(reassigned.entry)).toThrow(/mutable alias of defineApp/);
+
+    const destructured = writeProject("mutable-destructure-composition", {
+      "src/app.ts": `
+import * as core from "@velqu/core";
+import { defineModule, route } from "@velqu/core";
+import { s } from "@velqu/schema";
+let { defineApp: makeApp } = core;
+export const pub = route({ ${routeBody("mutd.public", "/public")} });
+export const app = makeApp({ id: "mutd", modules: [defineModule({ id: "m", routes: [pub] })] });
+export default app;
+`,
+    });
+    expect(() => extractApp(destructured.entry)).toThrow(/mutable alias of defineApp/);
+
+    const namespace = writeProject("mutable-namespace-composition", {
+      "src/app.ts": `
+import * as core from "@velqu/core";
+import { route } from "@velqu/core";
+import { s } from "@velqu/schema";
+let c = core;
+export const pub = route({ ${routeBody("mutn.public", "/public")} });
+export const app = c.defineApp({ id: "mutn", modules: [c.defineModule({ id: "m", routes: [pub] })] });
+export default app;
+`,
+    });
+    expect(() => extractApp(namespace.entry)).toThrow(/mutable alias of the @velqu\/core namespace/);
+  });
+
   it("same-named local defineApp/defineModule are NOT composition (legacy collect-all)", () => {
     const { entry } = writeProject("shadowed-composition", {
       "src/app.ts": `
