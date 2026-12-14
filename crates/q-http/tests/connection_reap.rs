@@ -9,6 +9,8 @@
 //! shutdown signal), that serving continues afterwards, and that drain
 //! accounting does not double-count already-reaped connections.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,6 +40,39 @@ async fn one_closed_connection(addr: std::net::SocketAddr) {
         "unexpected response: {}",
         String::from_utf8_lossy(&buf[..buf.len().min(64)])
     );
+}
+
+/// Read one complete HTTP response (headers + content-length body) with a
+/// timeout, leaving any keep-alive connection usable for the next request.
+async fn read_full_response(sock: &mut TcpStream) -> Vec<u8> {
+    let read = async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let (header_len, content_len) = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse::<usize>().expect("content-length parses"))
+                    .unwrap_or(0);
+                break (pos + 4, content_len);
+            }
+            let n = sock.read(&mut chunk).await.expect("read headers");
+            assert!(n > 0, "EOF before full response headers");
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        while buf.len() < header_len + content_len {
+            let n = sock.read(&mut chunk).await.expect("read body");
+            assert!(n > 0, "EOF before full response body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf.truncate(header_len + content_len);
+        buf
+    };
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("full response within timeout")
 }
 
 #[tokio::test]
@@ -137,16 +172,16 @@ async fn keep_alive_connection_counts_once_until_close() {
     sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .expect("write request 1");
-    let mut buf = vec![0u8; 1024];
-    let n = sock.read(&mut buf).await.expect("read response 1");
-    assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
+    let first = read_full_response(&mut sock).await;
+    assert!(first.starts_with(b"HTTP/1.1 200"));
+    assert!(first.ends_with(b"{\"ok\":true}"), "full body received");
     // second request on the SAME connection (keep-alive)
     sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
         .expect("write request 2");
-    let mut tail = Vec::new();
-    sock.read_to_end(&mut tail).await.expect("read to EOF");
-    assert!(tail.starts_with(b"HTTP/1.1 200"));
+    let second = read_full_response(&mut sock).await;
+    assert!(second.starts_with(b"HTTP/1.1 200"));
+    assert!(second.ends_with(b"{\"ok\":true}"), "full body received");
 
     assert_eq!(host.connections_spawned(), 1);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -163,4 +198,93 @@ async fn keep_alive_connection_counts_once_until_close() {
     let drain = serve.await.expect("join serve").expect("serve ok");
     assert_eq!((drain.completed, drain.aborted), (0, 0));
     assert_eq!(drain.reaped_while_serving, 1);
+}
+
+struct SettleGuard(Arc<AtomicUsize>);
+impl Drop for SettleGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn mixed_drain_counts_completed_and_aborted_separately() {
+    // One request completes normally DURING the drain window while a
+    // straggler outlives the budget: completed=1, aborted=1, and each
+    // handler settles (guard drops) exactly once.
+    let host = HttpHost::new(Limits::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let started = Arc::new(AtomicUsize::new(0));
+    let fast_settled = Arc::new(AtomicUsize::new(0));
+    let slow_settled = Arc::new(AtomicUsize::new(0));
+    let handler = {
+        let started = Arc::clone(&started);
+        let fast_settled = Arc::clone(&fast_settled);
+        let slow_settled = Arc::clone(&slow_settled);
+        move |req: q_http::NativeRequest| {
+            let started = Arc::clone(&started);
+            let fast_settled = Arc::clone(&fast_settled);
+            let slow_settled = Arc::clone(&slow_settled);
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                if req.uri.path() == "/fast" {
+                    let _guard = SettleGuard(fast_settled);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                } else {
+                    let _guard = SettleGuard(slow_settled);
+                    std::future::pending::<()>().await;
+                }
+                (Ok(plain_ok()), "drain-test".to_string(), "drain-test")
+            }
+        }
+    };
+
+    let serve_host = host.clone();
+    let serve = tokio::spawn(async move {
+        serve_host
+            .serve(listener, handler, shutdown_rx, Duration::from_secs(2))
+            .await
+    });
+
+    let mut fast = TcpStream::connect(addr).await.expect("connect fast");
+    fast.write_all(b"GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write fast");
+    let mut slow = TcpStream::connect(addr).await.expect("connect slow");
+    slow.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write slow");
+
+    // both handlers in flight, fast still sleeping: shutdown now puts
+    // the fast completion inside the drain window
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while started.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "handlers did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    shutdown_tx.send(true).expect("signal shutdown");
+
+    let fast_resp = read_full_response(&mut fast).await;
+    assert!(fast_resp.starts_with(b"HTTP/1.1 200"));
+
+    let drain = tokio::time::timeout(Duration::from_secs(10), serve)
+        .await
+        .expect("serve returns after drain budget")
+        .expect("join serve")
+        .expect("serve ok");
+    assert_eq!(
+        (drain.completed, drain.aborted),
+        (1, 1),
+        "normal drain completion must not be counted as aborted"
+    );
+    assert_eq!(drain.reaped_while_serving, 0);
+    assert_eq!(fast_settled.load(Ordering::SeqCst), 1, "fast settles once");
+    assert_eq!(slow_settled.load(Ordering::SeqCst), 1, "slow settles once");
+    drop(slow);
 }

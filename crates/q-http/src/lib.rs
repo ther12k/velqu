@@ -345,6 +345,10 @@ impl HttpHost {
     {
         let handler = Arc::new(handler);
         let mut connections = tokio::task::JoinSet::new();
+        // Per-serve reap count for ServeDrain: the shared gauge is
+        // cumulative across serve() calls on a cloned host, so drain
+        // accounting tracks this call's reaps locally.
+        let mut reaped_while_serving: u64 = 0;
         // M3-007-C: hyper's graceful-shutdown watcher. When triggered it
         // closes IDLE keep-alive connections immediately and lets
         // IN-FLIGHT requests finish before their connection closes.
@@ -392,6 +396,7 @@ impl HttpHost {
                 joined = connections.join_next(), if !connections.is_empty() => {
                     if joined.is_some() {
                         self.shared.connections_reaped.fetch_add(1, Ordering::Relaxed);
+                        reaped_while_serving += 1;
                     }
                 }
             }
@@ -401,14 +406,40 @@ impl HttpHost {
         // is allowed to finish; stragglers that outlive the drain
         // budget are force-aborted (M3-007-D).
         let mut completed: usize = 0;
-        {
-            let wait = async {
-                graceful.shutdown().await;
-                while connections.join_next().await.is_some() {
-                    completed += 1;
+        let deadline = tokio::time::Instant::now() + drain_budget;
+        let graceful_wait = graceful.shutdown();
+        tokio::pin!(graceful_wait);
+        let mut graceful_done = false;
+        // Join connection tasks AS they finish during the drain window,
+        // concurrently with the graceful watcher wait. Awaiting the
+        // watchers first left normally-completed tasks unjoined in the
+        // set, so on budget expiry they were miscounted as aborted
+        // alongside the true stragglers.
+        let timed_out = loop {
+            if connections.is_empty() {
+                break false;
+            }
+            tokio::select! {
+                _ = &mut graceful_wait, if !graceful_done => {
+                    graceful_done = true;
                 }
-            };
-            if tokio::time::timeout(drain_budget, wait).await.is_err() {
+                joined = connections.join_next() => {
+                    if joined.is_some() {
+                        completed += 1;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    break true;
+                }
+            }
+        };
+        if timed_out {
+            // Collect any results that became ready at the deadline
+            // before classifying the remainder as stragglers.
+            while connections.try_join_next().is_some() {
+                completed += 1;
+            }
+            if !connections.is_empty() {
                 // M3-007-D: the budget fired with ACTIVE stragglers
                 // still open. Abort them THROUGH their tasks: tokio
                 // drops each connection future, which drops the in-flight
@@ -425,14 +456,14 @@ impl HttpHost {
                 return Ok(ServeDrain {
                     completed,
                     aborted,
-                    reaped_while_serving: self.shared.connections_reaped.load(Ordering::Relaxed),
+                    reaped_while_serving,
                 });
             }
         }
         Ok(ServeDrain {
             completed,
             aborted: 0,
-            reaped_while_serving: self.shared.connections_reaped.load(Ordering::Relaxed),
+            reaped_while_serving,
         })
     }
 
