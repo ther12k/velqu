@@ -39,7 +39,36 @@ def cold_report():
     profile, stages, allocation, counts = profile_summary()
     rows = data["results"]
     raw = rel_raw(rows[0]["raw"])
-    startup_ms = profile.get("ready", {}).get("startupMs", 0)
+    ready = profile.get("ready", {})
+    candidates = {row['candidate'] for row in rows}
+    comparative = len(candidates) > 1
+    failures = sum(row['failures'] for row in rows)
+    if comparative:
+        capture = f"Run `{data['runId']}` compares {', '.join(sorted(candidates))} with "
+        outcome = f"{failures} failures/timeouts"
+        scope = "This comparison covers only the classes and candidates listed above."
+    else:
+        capture = f"Run `{data['runId']}` is a Velqu-only gate run with "
+        outcome = f"{failures or 'zero'} failures/timeouts"
+        scope = "This run is gate evidence for repeatability and correctness, not a fresh competitor cold-start comparison."
+    unit = "cell" if comparative else "class"
+    candidate_column = " Candidate |" if comparative else ""
+    candidate_separator = "---|" if comparative else ""
+    if ready.get("event") == "ready" and stages:
+        startup = (
+            f"The ready-line-bounded capture reports {ready['startupMs']:.1f} ms total: "
+            + ", ".join(f"{stage} {ms:.3f} ms" for stage, ms in stages.items()) + ". "
+        )
+        if allocation.get("status") == "captured":
+            startup += (
+                f"Allocator instrumentation captured {counts['mallocCalls']} mallocs, {counts['callocCalls']} callocs, "
+                f"{counts['reallocCalls']} reallocs, and {counts['freeCalls']} frees. "
+                "These counts describe startup only. "
+            )
+        startup += ("Linux `perf` counters were captured." if profile.get("perfStat") else
+                    f"Linux `perf` counters were not captured ({profile.get('perfUnavailable', 'wall-clock capture')}).")
+    else:
+        startup = "The retained profile has no valid runtime readiness event. It does not establish a startup time or allocator counts."
     lines = [
         "---",
         "type: Evidence Report",
@@ -52,34 +81,29 @@ def cold_report():
         "",
         "## Current gate evidence",
         "",
-        f"Run `{data['runId']}` is a Velqu-only gate run with {data['samplesPer']} fresh-process samples "
-        f"per class ({len(rows)} cells, {len(rows) * data['samplesPer']} rows, zero failures/timeouts). "
+        f"{capture}{data['samplesPer']} fresh-process samples "
+        f"per {unit} ({len(rows)} cells, {len(rows) * data['samplesPer']} rows, {outcome}). "
         f"Raw JSONL: `{raw}`.",
         "",
-        "| Class | Route | p50 total (ms) | p95 total (ms) | p99 total (ms) | failures |",
-        "|---|---|---:|---:|---:|---:|",
+        f"|{candidate_column} Class | Route | p50 total (ms) | p95 total (ms) | p99 total (ms) | failures |",
+        f"|{candidate_separator}---|---|---:|---:|---:|---:|",
     ]
     for row in rows:
         total = row["total"]
+        candidate = f" {row['candidate']} |" if comparative else ""
         lines.append(
-            f"| {row['class']} | {row['routeId']} | {fmt(total['p50'])} | "
+            f"|{candidate} {row['class']} | {row['routeId']} | {fmt(total['p50'])} | "
             f"{fmt(total['p95'])} | {fmt(total['p99'])} | {row['failures']} |"
         )
     lines += [
         "",
-        "This run is gate evidence for repeatability and correctness, not a fresh competitor cold-start comparison.",
+        scope,
         "",
         "## Startup profile",
         "",
         f"The 10,000-route startup profile is recorded at `benchmarks/raw/profiles/startup-10000.json`. "
         f"The generated fixture contains 10,001 routes because it retains the health route plus 10,000 generated routes. "
-        f"The ready-line-bounded capture reports {startup_ms:.1f} ms total: pack.load {stages.get('pack.load', 0):.1f} ms, "
-        f"serialized router load {stages.get('router.build', 0):.1f} ms, engine.spawn {stages.get('engine.spawn', 0):.3f} ms, "
-        f"bundle.load {stages.get('bundle.load', 0):.1f} ms, and listen {stages.get('listen', 0):.3f} ms. "
-        f"Allocator instrumentation captured {counts.get('mallocCalls', 0)} mallocs, {counts.get('callocCalls', 0)} callocs, "
-        f"{counts.get('reallocCalls', 0)} reallocs, and {counts.get('freeCalls', 0)} frees. Linux `perf` counters were "
-        "unavailable because the host sets `perf_event_paranoid=4`; allocator counts are startup instrumentation, "
-        "not a general allocator benchmark.",
+        f"{startup}",
         "",
         "## Historical competitor comparison",
         "",
@@ -100,7 +124,7 @@ def cold_report():
         "",
         "## Scope",
         "",
-        "These numbers describe only this host, pinned versions, release builds, loopback HTTP/1.1, and the frozen fixture workloads. G0 remains IN_PROGRESS while allocation profiling, report parity automation, and the commit-bound release packet are completed.",
+        "These numbers describe only this host, pinned versions, release builds, loopback HTTP/1.1, and the frozen fixture workloads. G0 remains IN_PROGRESS until the current evidence packet is regenerated from the final clean commit.",
         "",
     ]
     return "\n".join(lines)
@@ -164,6 +188,41 @@ def warm_report():
         key = (row["candidate"], row["routeId"], row["concurrency"])
         grouped.setdefault(key, []).append(row)
     errors = sum(row.get("errors", 0) for row in rows)
+    has_mean = data["format"] == "velqu-warm-load-v5-latency-mean"
+    legacy = data["format"] not in (
+        "velqu-warm-load-v4-randomized-repetitions", "velqu-warm-load-v5-latency-mean",
+    )
+    if legacy:
+        host = "13th Gen Intel Core i5-13420H, Linux 7.0.0-28-generic x86_64"
+        scope = "Velqu executes on exactly one QuickJS worker for this milestone; multi-worker scaling is scheduled for M3. "
+        duration_note = (
+            f"Each repetition is a separate {data['durationSec']}s timed cell; the reported medians are not pooled request percentiles."
+        )
+    else:
+        environment = load("benchmarks/manifest.json")["environment"]
+        host = f"{environment['cpu']}, {environment['platform']} (kernel {environment['kernel']})"
+        scope = ""
+        duration_note = "Each repetition is a separate timed cell; the reported medians are not pooled request percentiles."
+    if has_mean:
+        description = (
+            "The mean pools successful request latencies across repetitions; each percentile is the "
+            "median of the corresponding repetition percentiles, excluding repetitions with no successful responses. "
+            + duration_note
+        )
+        measurement = (
+            "Environment: " + host + ". Timed latency ends when fetch returns a 200 response; "
+            "the timed loop does not consume or check response bodies."
+        )
+        mean_header = " successful requests | measured repetitions | pooled mean (μs) |"
+        mean_separator = "---:|---:|---:|"
+    else:
+        description = "The table reports the median across repetitions for each candidate/route/concurrency cell. " + duration_note
+        measurement = f"Environment: {host}. Release builds. Logging disabled across all candidates."
+        mean_header = mean_separator = ""
+    empty_repetitions = sum(r["successfulRequests"] == 0 for r in rows) if has_mean else 0
+    noun = "repetition has" if empty_repetitions == 1 else "repetitions have"
+    warning = ([f"WARNING: {empty_repetitions} {noun} no successful response; "
+                "this run is not valid benchmark evidence.", ""] if empty_repetitions else [])
     lines = [
         "---",
         "type: Evidence Report",
@@ -177,27 +236,45 @@ def warm_report():
         f"Current gate source: `benchmarks/raw/warm/summary.json`; raw JSONL: `{rel_raw(data['raw'])}`. "
         f"The run uses {data['durationSec']}s cells, concurrency {', '.join(map(str, data['concurrencyLevels']))}, "
         f"{data['repetitions']} independent randomized repetitions, {len(rows)} raw cells, and {errors} errors.",
-        "Environment: 13th Gen Intel Core i5-13420H, Linux 7.0.0-28-generic x86_64. Release builds. Logging disabled across all candidates.",
+        measurement,
         "",
+        *warning,
         "## Current repeated-run evidence",
         "",
-        "The table reports the median across repetitions for each candidate/route/concurrency cell. "
-        "The one-second cells are protocol evidence and should not be treated as a replacement for a longer steady-state benchmark.",
+        description,
         "",
-        "| Candidate | Route | c | median p50 (μs) | median p95 (μs) | median p99 (μs) | errors |",
-        "|---|---|---:|---:|---:|---:|---:|",
+        f"| Candidate | Route | c |{mean_header} median p50 (μs) | median p95 (μs) | median p99 (μs) | errors |",
+        f"|---|---|---:|{mean_separator}---:|---:|---:|---:|",
     ]
     for key in sorted(grouped):
         candidate, route, concurrency = key
         group = grouped[key]
+        if has_mean:
+            measured = [r for r in group if r["successfulRequests"] > 0]
+            successes = sum(r["successfulRequests"] for r in measured)
+            mean = f"{sum(r['latencySumUs'] for r in measured) / successes:.1f}" if successes else "n/a"
+            mean_values = f"{successes} | {len(measured)}/{len(group)} | {mean} | "
+        else:
+            measured = group
+            mean_values = ""
+        percentiles = [f"{statistics.median(r[field] for r in measured):.1f}" if measured else "n/a"
+                       for field in ("p50Us", "p95Us", "p99Us")]
         lines.append(
-            f"| {candidate} | {route} | {concurrency} | "
-            f"{statistics.median(r['p50Us'] for r in group):.1f} | "
-            f"{statistics.median(r['p95Us'] for r in group):.1f} | "
-            f"{statistics.median(r['p99Us'] for r in group):.1f} | "
-            f"{sum(r['errors'] for r in group)} |"
+            f"| {candidate} | {route} | {concurrency} | {mean_values}"
+            f"{' | '.join(percentiles)} | {sum(r['errors'] for r in group)} |"
         )
+    spreads = [
+        min(r["rps"] for r in group) / statistics.median(r["rps"] for r in group)
+        for group in grouped.values() if group
+    ]
     lines += [
+        "",
+        "## Host stability",
+        "",
+        f"Across the {len(spreads)} cells, the slowest of {data['repetitions']} repetitions fell below 80% of its cell's "
+        f"median throughput in {sum(s < 0.8 for s in spreads)} cells and below 95% in {sum(s < 0.95 for s in spreads)} cells. "
+        "A wide spread indicates interference on the host during that cell; medians limit the effect of a single slow "
+        "repetition but do not remove it.",
         "",
         "## Historical 10-second comparison",
         "",
@@ -212,8 +289,8 @@ def warm_report():
         "",
         "## Architecture and scope",
         "",
-        "Velqu executes on exactly one QuickJS worker for this milestone; multi-worker scaling is scheduled for M3. "
-        "The repeated run reported zero errors across all cells. These measurements describe only this host, pinned versions, release builds, loopback HTTP/1.1, and the frozen fixture workloads. "
+        f"{scope}The repeated run reported {errors or 'zero'} errors across all cells. "
+        "These measurements describe only this host, pinned versions, release builds, loopback HTTP/1.1, and the frozen fixture workloads. "
         "G0 remains IN_PROGRESS until the current evidence packet is regenerated from the final clean commit.",
         "",
     ]
