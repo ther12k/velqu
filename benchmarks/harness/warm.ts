@@ -1,12 +1,13 @@
 /**
  * Warm-load benchmark harness (benchmark-methodology.md §Warm-load protocol).
  *
- * Runs throughput & latency measurements across all 4 candidates with fixed
+ * Runs throughput & latency measurements across five candidates with fixed
  * concurrency (c=1, c=10, c=50) after a warm-up phase.
  * Produces benchmarks/raw/warm/summary.json and raw JSONL records.
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
+import { summarizeWarmLatencies } from "./warm-stats";
 
 const ROOT = import.meta.dir + "/../..";
 
@@ -78,7 +79,7 @@ async function runWarmLoad(
   route: { id: string; path: string },
   concurrency: number,
   durationSec: number,
-): Promise<{ rps: number; p50Us: number; p95Us: number; p99Us: number; errors: number; rssKb: number; totalRequests: number }> {
+): Promise<ReturnType<typeof summarizeWarmLatencies> & { rps: number; errors: number; rssKb: number; totalRequests: number }> {
   const port = freePort();
   const { cmd, args, env, cwd } = cand.spawn(port);
   const proc = Bun.spawn([cmd, ...args], { env: { ...process.env, ...env }, cwd, stdout: "ignore", stderr: "ignore" });
@@ -86,15 +87,20 @@ async function runWarmLoad(
   try {
     // Wait ready
     const deadline = performance.now() + 10_000;
-    while (performance.now() < deadline) {
+    let ready = false;
+    while (performance.now() < deadline && proc.exitCode === null) {
       try {
         const c = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {}, open() {} } });
         c.end?.();
         c.terminate?.();
+        ready = true;
         break;
       } catch {
         await Bun.sleep(5);
       }
+    }
+    if (!ready) {
+      throw new Error(`${cand.id} did not become ready for ${route.id} (exit=${proc.exitCode ?? "running"})`);
     }
 
     const url = `http://127.0.0.1:${port}${route.path}`;
@@ -132,8 +138,7 @@ async function runWarmLoad(
     const totalElapsedSec = (performance.now() - t0) / 1000;
     const rps = Math.round(completed / totalElapsedSec);
 
-    latenciesUs.sort((a, b) => a - b);
-    const p = (q: number) => Math.round((latenciesUs[Math.min(latenciesUs.length - 1, Math.round(q * (latenciesUs.length - 1)))] ?? 0) * 10) / 10;
+    const { meanUs, latencySumUs, successfulRequests, p50Us, p95Us, p99Us } = summarizeWarmLatencies(latenciesUs);
 
     let rssKb = 0;
     try {
@@ -146,12 +151,15 @@ async function runWarmLoad(
 
     return {
       rps,
-      p50Us: p(0.5),
-      p95Us: p(0.95),
-      p99Us: p(0.99),
+      p50Us,
+      p95Us,
+      p99Us,
       errors,
       rssKb,
       totalRequests: completed,
+      meanUs,
+      latencySumUs,
+      successfulRequests,
     };
   } catch (e) {
     proc.kill();
@@ -175,29 +183,37 @@ async function main() {
   const outDir = `${ROOT}/benchmarks/raw/warm`;
   mkdirSync(outDir, { recursive: true });
 
-  const durationSec = parseInt(process.env.WARM_DURATION ?? "10", 10);
-  const repetitions = parseInt(process.env.WARM_REPETITIONS ?? "5", 10);
-  const concurrencyLevels = (process.env.WARM_CONCURRENCY ?? "1,10,50")
-    .split(",")
-    .map((c) => parseInt(c.trim(), 10));
+  const durationSec = Number(process.env.WARM_DURATION ?? "10");
+  const repetitions = Number(process.env.WARM_REPETITIONS ?? "5");
+  const concurrencyLevels = (process.env.WARM_CONCURRENCY ?? "1,10,50").split(",").map(Number);
+  const positiveInteger = (value: number) => Number.isSafeInteger(value) && value > 0;
+  if (!positiveInteger(durationSec) || !positiveInteger(repetitions)
+      || !concurrencyLevels.every(positiveInteger) || new Set(concurrencyLevels).size !== concurrencyLevels.length) {
+    throw new Error("Warm duration, repetitions, and distinct concurrency levels must be positive integers");
+  }
   const runId = process.env.WARM_RUN_ID ?? `warm-${Date.now()}`;
-  let seed = Number(process.env.WARM_SEED ?? Date.now()) >>> 0;
+  const seed = Number(process.env.WARM_SEED ?? Date.now()) >>> 0;
+  let nextSeed = seed;
 
   // M24 A/B (matched endpoints): optionally restrict the candidate set so a
   // velqu-vs-velqu revision comparison runs the identical cell protocol on
   // both endpoints without spending cells on baselines. The full default
   // (all candidates) is unchanged when the variable is not set.
   const candidateFilter = process.env.WARM_CANDIDATES?.split(",").map((c) => c.trim());
+  const candidates = CANDIDATES.filter((c) => !candidateFilter || candidateFilter.includes(c.id));
+  if (candidateFilter && candidates.length !== candidateFilter.length) {
+    throw new Error("WARM_CANDIDATES must contain distinct, known candidate IDs");
+  }
 
   console.log(`Warm-load benchmark (repetitions=${repetitions}, duration=${durationSec}s, concurrency=[${concurrencyLevels.join(", ")}], seed=${seed})`);
   const results: Array<Record<string, unknown>> = [];
   let executionOrder = 0;
 
   for (let repetition = 1; repetition <= repetitions; repetition++) {
-    const jobs = CANDIDATES.filter((c) => !candidateFilter || candidateFilter.includes(c.id)).flatMap((cand) => ROUTES.flatMap((route) =>
+    const jobs = candidates.flatMap((cand) => ROUTES.flatMap((route) =>
       concurrencyLevels.map((concurrency) => ({ cand, route, concurrency }))));
-    const shuffled = shuffle(jobs, seed);
-    seed = shuffled.seed;
+    const shuffled = shuffle(jobs, nextSeed);
+    nextSeed = shuffled.seed;
     console.log(`  repetition ${repetition}/${repetitions}: randomized ${shuffled.items.length} cells`);
     for (const { cand, route, concurrency } of shuffled.items) {
       console.log(`  measuring ${cand.id} on ${route.id} c=${concurrency}...`);
@@ -221,13 +237,15 @@ async function main() {
   const rawRelative = `benchmarks/raw/warm/${runId}.jsonl`;
   writeFileSync(rawPath, results.map((row) => JSON.stringify(row)).join("\n") + "\n");
   const summary = {
-    format: "velqu-warm-load-v3-randomized-repetitions",
+    format: "velqu-warm-load-v5-latency-mean",
     generatedAt: new Date().toISOString(),
     runId,
     seed,
     repetitions,
     randomizedCandidateOrder: true,
     durationSec,
+    candidateIds: candidates.map((candidate) => candidate.id),
+    routeIds: ROUTES.map((route) => route.id),
     concurrencyLevels,
     raw: rawRelative,
     results,
