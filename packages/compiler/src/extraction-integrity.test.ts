@@ -339,3 +339,104 @@ export const two = route({ ${routeBody("legacy.two", "/two")} });
     expect(app.routes.map((r) => r.id).sort()).toEqual(["legacy.one", "legacy.two"]);
   });
 });
+
+describe("framework primitive identity (#1421.4)", () => {
+  it("aliased defineApp/defineModule imports still apply membership — omitted route stays out", () => {
+    const { entry } = writeProject("aliased-composition", {
+      "src/app.ts": `
+import { defineApp as makeApp, defineModule as mod, route } from "@velqu/core";
+import { s } from "@velqu/schema";
+export const pub = route({ ${routeBody("alias.public", "/public")} });
+export const omittedAdmin = route({ ${routeBody("alias.omitted", "/admin")} });
+export const app = makeApp({ id: "alias", modules: [mod({ id: "m", routes: [pub] })] });
+export default app;
+`,
+    });
+    expect(extractApp(entry).routes.map((r) => r.id)).toEqual(["alias.public"]);
+  });
+
+  it("namespace import and plain const alias of defineApp apply membership", () => {
+    const ns = writeProject("namespace-composition", {
+      "src/app.ts": `
+import * as core from "@velqu/core";
+import { route } from "@velqu/core";
+import { s } from "@velqu/schema";
+export const pub = route({ ${routeBody("ns.public", "/public")} });
+export const omitted = route({ ${routeBody("ns.omitted", "/admin")} });
+export const app = core.defineApp({ id: "ns", modules: [core.defineModule({ id: "m", routes: [pub] })] });
+export default app;
+`,
+    });
+    expect(extractApp(ns.entry).routes.map((r) => r.id)).toEqual(["ns.public"]);
+
+    const alias = writeProject("const-alias-composition", {
+      "src/app.ts": `
+import { defineApp, defineModule, route } from "@velqu/core";
+import { s } from "@velqu/schema";
+const makeApp = defineApp;
+export const pub = route({ ${routeBody("ca.public", "/public")} });
+export const omitted = route({ ${routeBody("ca.omitted", "/admin")} });
+export const app = makeApp({ id: "ca", modules: [defineModule({ id: "m", routes: [pub] })] });
+export default app;
+`,
+    });
+    expect(extractApp(alias.entry).routes.map((r) => r.id)).toEqual(["ca.public"]);
+  });
+
+  it("same-named local defineApp/defineModule are NOT composition (legacy collect-all)", () => {
+    const { entry } = writeProject("shadowed-composition", {
+      "src/app.ts": `
+import { route } from "@velqu/core";
+import { s } from "@velqu/schema";
+function defineModule(def: unknown) { return def; }
+function defineApp(def: unknown) { return def; }
+export const one = route({ ${routeBody("shadow.one", "/one")} });
+export const two = route({ ${routeBody("shadow.two", "/two")} });
+export const app = defineApp({ id: "shadow", modules: [defineModule({ id: "m", routes: [one] })] });
+export default app;
+`,
+    });
+    expect(extractApp(entry).routes.map((r) => r.id).sort()).toEqual(["shadow.one", "shadow.two"]);
+  });
+
+  it("a same-named local route() is not a framework route declaration", () => {
+    const { entry } = writeProject("shadowed-route", {
+      "src/app.ts": `
+import { route as frameworkRoute } from "@velqu/core";
+import { s } from "@velqu/schema";
+function route(def: unknown) { return def; }
+export const fake = route({ ${routeBody("shadow.fake", "/fake")} });
+export const real = frameworkRoute({ ${routeBody("shadow.real", "/real")} });
+`,
+    });
+    expect(extractApp(entry).routes.map((r) => r.id)).toEqual(["shadow.real"]);
+  });
+
+  it("defineApp used as a value fails closed instead of silent legacy membership", () => {
+    const { entry } = writeProject("value-composition", {
+      "src/app.ts": `
+import { defineApp, route } from "@velqu/core";
+import { s } from "@velqu/schema";
+export const pub = route({ ${routeBody("value.public", "/public")} });
+const factories = [defineApp];
+export default factories;
+`,
+    });
+    expect(() => extractApp(entry)).toThrow(/defineApp must be called directly/);
+  });
+
+  it("cyclic route-array spreads fail with a CompileError, not a stack overflow", () => {
+    const { entry } = writeProject("cyclic-routes", {
+      "src/app.ts": `
+import { defineApp, defineModule, route } from "@velqu/core";
+import { s } from "@velqu/schema";
+export const pub = route({ ${routeBody("cycle.public", "/public")} });
+export const a: unknown[] = [pub, ...b];
+export const b: unknown[] = [...a];
+export const app = defineApp({ id: "cycle", modules: [defineModule({ id: "m", routes: [...a] })] });
+export default app;
+`,
+    });
+    expect(() => extractApp(entry)).toThrow(/cyclic route-array alias/);
+  });
+});

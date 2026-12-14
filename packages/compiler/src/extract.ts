@@ -94,11 +94,6 @@ function nodeLoc(node: ts.Node, file: string): { file: string; line: number; col
   return { file, line: line + 1, column: character + 1 };
 }
 
-const isCallTo = (node: ts.Node, names: string[]): node is ts.CallExpression =>
-  ts.isCallExpression(node) &&
-  !!node.expression.getText &&
-  names.includes(node.expression.getText().replace(/^.*\./, ""));
-
 /** Whether a statement-level declaration carries the `export` modifier. */
 function hasExportModifier(node: ts.Node): boolean {
   const mods = (node as { modifiers?: readonly ts.Modifier[] }).modifiers;
@@ -741,18 +736,150 @@ export function extractApp(entryFile: string): ExtractedApp {
   const moduleDefs = new Map<ts.Node, ModuleDef>();
   const appCalls: { call: ts.CallExpression; file: string }[] = [];
 
+  // Framework primitives are recognized by TypeScript SYMBOL identity, never
+  // by callee spelling (#1421): `import { defineApp as makeApp }` IS app
+  // composition (membership applies), while a local function that happens to
+  // be named defineApp/route is NOT. Identity resolves through import
+  // aliases and re-exports to the @velqu/core declaration; when the package
+  // itself does not resolve in this program, the import specifier
+  // (module "@velqu/core" + imported name) is the identity. Local alias
+  // chains (`const makeApp = defineApp`, `const { defineApp: da } = core`,
+  // `core.defineApp`) are followed; cycles fail closed with a diagnostic
+  // instead of recursing forever.
+  const FRAMEWORK_PRIMITIVES = new Set(["route", "definePolicy", "defineModule", "defineApp"]);
+  const resolveSymbol = (id: ts.Identifier): ts.Symbol | undefined => {
+    let sym = checker.getSymbolAtLocation(id);
+    if (sym && (sym.flags & ts.SymbolFlags.Alias) !== 0) {
+      try {
+        const aliased = checker.getAliasedSymbol(sym);
+        if (aliased && aliased !== sym && aliased.declarations?.length) sym = aliased;
+      } catch {
+        // unresolved import — keep the alias symbol; its import-specifier
+        // declaration still carries module + imported-name identity
+      }
+    }
+    return sym;
+  };
+  const isFrameworkCoreFile = (fileName: string): boolean => {
+    const f = fileName.replace(/\\/g, "/");
+    return (
+      f.includes("/node_modules/@velqu/core/") ||
+      /(^|\/)packages\/core\/(src|dist)\/index\.(ts|d\.ts|js)$/.test(f)
+    );
+  };
+  const importModuleOf = (decl: ts.Declaration): string | undefined => {
+    // ImportSpecifier → NamedImports → ImportClause → ImportDeclaration
+    // NamespaceImport → ImportClause → ImportDeclaration
+    // ExportSpecifier → NamedExports → ExportDeclaration
+    let node: ts.Node | undefined = decl.parent;
+    while (node && !ts.isImportDeclaration(node) && !ts.isExportDeclaration(node)) node = node.parent;
+    const spec = node?.moduleSpecifier;
+    return spec && ts.isStringLiteral(spec) ? spec.text : undefined;
+  };
+  const primitiveFromDeclarations = (
+    declarations: readonly ts.Declaration[] | undefined,
+    file: string,
+    seen: Set<ts.Node>,
+  ): string | null => {
+    for (const d of declarations ?? []) {
+      if (seen.has(d)) {
+        throw new CompileError(
+          "cyclic alias of a framework primitive is not statically extractable",
+          nodeLoc(d, file),
+          "call route/definePolicy/defineModule/defineApp imported from @velqu/core directly (a plain import alias is fine)",
+        );
+      }
+      seen.add(d);
+      try {
+        if (ts.isImportSpecifier(d) || ts.isExportSpecifier(d)) {
+          const imported = (d.propertyName ?? d.name).text;
+          if (importModuleOf(d) === "@velqu/core" && FRAMEWORK_PRIMITIVES.has(imported)) return imported;
+          continue;
+        }
+        if (
+          (ts.isFunctionDeclaration(d) || ts.isVariableDeclaration(d)) &&
+          d.name &&
+          ts.isIdentifier(d.name) &&
+          FRAMEWORK_PRIMITIVES.has(d.name.text) &&
+          isFrameworkCoreFile(d.getSourceFile().fileName)
+        ) {
+          return d.name.text;
+        }
+        if (ts.isVariableDeclaration(d) && d.initializer) {
+          const prim = primitiveOfCallee(d.initializer, file, seen);
+          if (prim) return prim;
+        }
+        if (ts.isBindingElement(d)) {
+          // const { defineApp: da } = core  (core = @velqu/core namespace)
+          const imported = d.propertyName && ts.isIdentifier(d.propertyName) ? d.propertyName.text : null;
+          const varDecl = d.parent.parent;
+          if (
+            imported &&
+            FRAMEWORK_PRIMITIVES.has(imported) &&
+            ts.isVariableDeclaration(varDecl) &&
+            varDecl.initializer &&
+            isCoreNamespace(varDecl.initializer, file, seen)
+          ) {
+            return imported;
+          }
+        }
+        if (ts.isExportAssignment(d)) {
+          const prim = primitiveOfCallee(d.expression, file, seen);
+          if (prim) return prim;
+        }
+      } finally {
+        seen.delete(d);
+      }
+    }
+    return null;
+  };
+  const isCoreNamespace = (expr: ts.Expression, file: string, seen: Set<ts.Node>): boolean => {
+    const e = unwrapAssertion(expr);
+    if (!ts.isIdentifier(e)) return false;
+    for (const d of resolveSymbol(e)?.declarations ?? []) {
+      if (ts.isNamespaceImport(d) && importModuleOf(d) === "@velqu/core") return true;
+      if (ts.isVariableDeclaration(d) && d.initializer && !seen.has(d)) {
+        seen.add(d);
+        try {
+          if (isCoreNamespace(d.initializer, file, seen)) return true;
+        } finally {
+          seen.delete(d);
+        }
+      }
+    }
+    return false;
+  };
+  const primitiveOfCallee = (expr: ts.Expression, file: string, seen = new Set<ts.Node>()): string | null => {
+    const e = unwrapAssertion(expr);
+    if (ts.isIdentifier(e)) {
+      return primitiveFromDeclarations(resolveSymbol(e)?.declarations, file, seen);
+    }
+    if (ts.isPropertyAccessExpression(e)) {
+      // core.defineApp — resolved symbol first, namespace identity as fallback
+      const fromSymbol = primitiveFromDeclarations(checker.getSymbolAtLocation(e.name)?.declarations, file, seen);
+      if (fromSymbol) return fromSymbol;
+      if (FRAMEWORK_PRIMITIVES.has(e.name.text) && isCoreNamespace(e.expression, file, seen)) {
+        return e.name.text;
+      }
+    }
+    return null;
+  };
+  const isFrameworkCall = (node: ts.Node, name: string, file: string): node is ts.CallExpression =>
+    ts.isCallExpression(node) && primitiveOfCallee(node.expression, file) === name;
+
   const visit = (n: ts.Node, sf: ts.SourceFile): void => {
     // const X = route({...})
     if (ts.isVariableStatement(n)) {
       for (const decl of n.declarationList.declarations) {
         const init = decl.initializer;
         if (!init || !ts.isIdentifier(decl.name)) continue;
-        if (isCallTo(init, ["route"])) {
+        const prim = ts.isCallExpression(init) ? primitiveOfCallee(init.expression, sf.fileName) : null;
+        if (prim === "route" && ts.isCallExpression(init)) {
           const moduleId = sf.fileName.split("/").slice(-2, -1)[0] ?? "app";
           const info = routeFromCall(init, sf.fileName, moduleId, decl.name.text, hasExportModifier(n), policyRefs);
           routes.push(info);
           routeByDecl.set(decl, info);
-        } else if (isCallTo(init, ["definePolicy"])) {
+        } else if (prim === "definePolicy" && ts.isCallExpression(init)) {
           const arg = init.arguments[0];
           if (!arg || !ts.isObjectLiteralExpression(arg)) {
             throw new CompileError("definePolicy expects an object literal", nodeLoc(init, sf.fileName));
@@ -778,11 +905,11 @@ export function extractApp(entryFile: string): ExtractedApp {
           };
           policies.push(policy);
           policyByDecl.set(decl, policy);
-        } else if (isCallTo(init, ["defineModule"])) {
+        } else if (prim === "defineModule" && ts.isCallExpression(init)) {
           const def = moduleDefFromCall(init, sf.fileName, decl.name.text);
           moduleDefs.set(decl, { ...def, file: sf.fileName });
           modules.push(def.id);
-        } else if (isCallTo(init, ["defineApp"])) {
+        } else if (prim === "defineApp" && ts.isCallExpression(init)) {
           const arg = init.arguments[0];
           if (arg && ts.isObjectLiteralExpression(arg)) {
             const idProp = arg.properties.find((p) => ts.isPropertyAssignment(p) && propKey(p, sf.fileName) === "id");
@@ -795,7 +922,7 @@ export function extractApp(entryFile: string): ExtractedApp {
       }
     }
     // default export route({...}) — e.g. `export default route({...})`
-    if (ts.isExportAssignment(n) && ts.isCallExpression(n.expression) && isCallTo(n.expression, ["route"])) {
+    if (ts.isExportAssignment(n) && ts.isCallExpression(n.expression) && isFrameworkCall(n.expression, "route", sf.fileName)) {
       const moduleId = sf.fileName.split("/").slice(-2, -1)[0] ?? "app";
       const info = routeFromCall(n.expression, sf.fileName, moduleId, `__default_${sf.fileName.replace(/\W/g, "_")}`, true, policyRefs);
       info.bindingName = "__default_export";
@@ -803,7 +930,7 @@ export function extractApp(entryFile: string): ExtractedApp {
       routeByDecl.set(n, info);
     }
     // default export of an array of routes — `export default [a, b] as const`
-    if (ts.isExportAssignment(n) && !(ts.isCallExpression(n.expression) && isCallTo(n.expression, ["route"]))) {
+    if (ts.isExportAssignment(n) && !(ts.isCallExpression(n.expression) && isFrameworkCall(n.expression, "route", sf.fileName))) {
       const arr = arrayLiteralOf(n.expression);
       if (arr) arrayByDecl.set(n, arr.elements);
     }
@@ -821,9 +948,9 @@ export function extractApp(entryFile: string): ExtractedApp {
     // default export, or inline inside defineApp modules arrays. These feed
     // app-graph membership (#1421); parse errors fail closed here.
     if (ts.isCallExpression(n)) {
-      // callee-name check, not isCallTo: isCallTo's type predicate would
-      // narrow n to never in the else-branch
-      const callee = n.expression.getText().replace(/^.*\./, "");
+      // symbol identity, not callee spelling: aliased imports count as
+      // composition, same-named local functions do not
+      const callee = primitiveOfCallee(n.expression, sf.fileName);
       if (callee === "defineModule") {
         const parent = n.parent;
         const fallbackId =
@@ -839,6 +966,41 @@ export function extractApp(entryFile: string): ExtractedApp {
         rejectSpreads(arg, sf.fileName, "defineApp()");
         appCalls.push({ call: n, file: sf.fileName });
       }
+    }
+    // Composition primitives used as VALUES (passed, stored, returned,
+    // computed-member called) cannot be statically extracted — fail closed
+    // with a diagnostic instead of silently falling back to legacy
+    // collect-all membership. Direct calls and plain alias declarations
+    // (`const makeApp = defineApp`) are the extractable forms.
+    const compositionValueUse = (expr: ts.Expression): void => {
+      const prim = primitiveOfCallee(expr, sf.fileName);
+      if (prim === "defineApp" || prim === "defineModule") {
+        throw new CompileError(
+          `${prim} must be called directly for static extraction; using it as a value is not statically extractable`,
+          nodeLoc(expr, sf.fileName),
+          `call ${prim}({...}) directly (an import alias or plain const alias is fine) so app-graph membership stays static`,
+        );
+      }
+    };
+    if (ts.isIdentifier(n)) {
+      const p = n.parent;
+      const namePosition =
+        (p && "name" in p && (p as { name?: ts.Node }).name === n && !ts.isShorthandPropertyAssignment(p)) ||
+        (p && ts.isPropertyAccessExpression(p) && p.name === n) ||
+        (p && ts.isBindingElement(p) && (p.name === n || p.propertyName === n)) ||
+        (p && (ts.isImportSpecifier(p) || ts.isExportSpecifier(p) || ts.isQualifiedName(p))) ||
+        (p && ts.isTypeQueryNode(p)) ||
+        (p && ts.isTypeReferenceNode(p));
+      const extractableUse =
+        (p && ts.isCallExpression(p) && p.expression === n) ||
+        (p && ts.isVariableDeclaration(p) && p.initializer === n);
+      if (!namePosition && !extractableUse) compositionValueUse(n);
+    } else if (ts.isPropertyAccessExpression(n)) {
+      const p = n.parent;
+      const extractableUse =
+        (p && ts.isCallExpression(p) && p.expression === n) ||
+        (p && ts.isVariableDeclaration(p) && p.initializer === n);
+      if (!extractableUse) compositionValueUse(n);
     }
     n.forEachChild((c) => visit(c, sf));
   };
@@ -866,19 +1028,6 @@ export function extractApp(entryFile: string): ExtractedApp {
   // that exact symbol. The old binding-NAME map collided when different
   // modules exported same-named policies, silently binding routes to the
   // wrong policy/header/handler.
-  const resolveSymbol = (id: ts.Identifier): ts.Symbol | undefined => {
-    let sym = checker.getSymbolAtLocation(id);
-    if (sym && (sym.flags & ts.SymbolFlags.Alias) !== 0) {
-      try {
-        const aliased = checker.getAliasedSymbol(sym);
-        if (aliased && aliased !== sym) sym = aliased;
-      } catch {
-        // unresolved import — keep the alias symbol; the declaration scan
-        // below finds no policy and fails closed
-      }
-    }
-    return sym;
-  };
   const policyForDeclarations = (declarations: readonly ts.Declaration[] | undefined): PolicyInfo | undefined => {
     for (const d of declarations ?? []) {
       if (policyByDecl.has(d)) return policyByDecl.get(d);
@@ -897,25 +1046,37 @@ export function extractApp(entryFile: string): ExtractedApp {
   // symbol identity to a route declaration, an exported array of routes, or
   // a default export of either.
   type RouteBinding = { kind: "route"; route: RouteInfo } | { kind: "array"; elements: readonly ts.Expression[] };
-  const routeBindingFor = (id: ts.Identifier): RouteBinding | null => {
+  const routeBindingFor = (id: ts.Identifier, seen = new Set<ts.Node>()): RouteBinding | null => {
     for (const d of resolveSymbol(id)?.declarations ?? []) {
-      const b = bindingFromDecl(d);
+      const b = bindingFromDecl(d, seen);
       if (b) return b;
     }
     return null;
   };
-  const bindingFromExpr = (e: ts.Expression): RouteBinding | null => {
+  const bindingFromExpr = (e: ts.Expression, seen: Set<ts.Node>): RouteBinding | null => {
     const expr = unwrapAssertion(e);
     if (ts.isArrayLiteralExpression(expr)) return { kind: "array", elements: expr.elements };
-    if (ts.isIdentifier(expr)) return routeBindingFor(expr);
+    if (ts.isIdentifier(expr)) return routeBindingFor(expr, seen);
     return null;
   };
-  const bindingFromDecl = (d: ts.Node): RouteBinding | null => {
+  const bindingFromDecl = (d: ts.Node, seen: Set<ts.Node>): RouteBinding | null => {
     if (routeByDecl.has(d)) return { kind: "route", route: routeByDecl.get(d)! };
     if (arrayByDecl.has(d)) return { kind: "array", elements: arrayByDecl.get(d)! };
-    if (ts.isExportAssignment(d)) return bindingFromExpr(d.expression);
-    if (ts.isVariableDeclaration(d) && d.initializer) return bindingFromExpr(d.initializer);
-    return null;
+    if (seen.has(d)) {
+      throw new CompileError(
+        "cyclic route-array alias is not statically extractable",
+        nodeLoc(d, d.getSourceFile().fileName),
+        "route arrays must resolve to route bindings without alias cycles",
+      );
+    }
+    seen.add(d);
+    try {
+      if (ts.isExportAssignment(d)) return bindingFromExpr(d.expression, seen);
+      if (ts.isVariableDeclaration(d) && d.initializer) return bindingFromExpr(d.initializer, seen);
+      return null;
+    } finally {
+      seen.delete(d);
+    }
   };
 
   for (const r of routes) {
@@ -980,6 +1141,22 @@ export function extractApp(entryFile: string): ExtractedApp {
     const includeRoute = (r: RouteInfo): void => {
       included.add(r);
     };
+    const resolvingArrays = new Set<readonly ts.Expression[]>();
+    const resolveArrayElements = (elements: readonly ts.Expression[], where: string, at: ts.Node): void => {
+      if (resolvingArrays.has(elements)) {
+        throw new CompileError(
+          "cyclic route-array alias is not statically extractable",
+          nodeLoc(at, appCall.file),
+          "route arrays must resolve to route bindings without spread cycles",
+        );
+      }
+      resolvingArrays.add(elements);
+      try {
+        for (const inner of elements) resolveRouteElements(inner, where);
+      } finally {
+        resolvingArrays.delete(elements);
+      }
+    };
     const resolveRouteElements = (el: ts.Expression, where: string): void => {
       if (ts.isSpreadElement(el)) {
         const target = unwrapAssertion(el.expression);
@@ -998,7 +1175,7 @@ export function extractApp(entryFile: string): ExtractedApp {
           );
         }
         if (binding.kind === "route") includeRoute(binding.route);
-        else for (const inner of binding.elements) resolveRouteElements(inner, where);
+        else resolveArrayElements(binding.elements, where, el);
         return;
       }
       const expr = unwrapAssertion(el);
@@ -1009,7 +1186,7 @@ export function extractApp(entryFile: string): ExtractedApp {
           return;
         }
         if (binding?.kind === "array") {
-          for (const inner of binding.elements) resolveRouteElements(inner, where);
+          resolveArrayElements(binding.elements, where, el);
           return;
         }
         throw new CompileError(
@@ -1055,7 +1232,7 @@ export function extractApp(entryFile: string): ExtractedApp {
             nodeLoc(el, appCall.file),
           );
         }
-      } else if (ts.isCallExpression(expr) && isCallTo(expr, ["defineModule"])) {
+      } else if (ts.isCallExpression(expr) && isFrameworkCall(expr, "defineModule", appCall.file)) {
         def = moduleDefs.get(expr);
         if (!def) {
           throw new CompileError("inline defineModule could not be parsed", nodeLoc(el, appCall.file));
