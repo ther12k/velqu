@@ -2,7 +2,9 @@
 
 Status: D3 APPROVED by Rizky 2026-12-15. Revised after Astra reviews
 (round 1 correctness 87/readiness 78 B1–B5/P1.1–P1.8; round 2
-correctness 93/readiness 87, residual R1–R3 + P1-A–P1-F closed below).
+correctness 93/readiness 87, residual R1–R3 + P1-A–P1-F; round 3
+correctness 96/readiness 92, residual R2 aggregate physical capacity
+bound + R3 scope-matched revalidation closed below).
 Local drafting only; based on PR #1436 head `a7c15f45` (pre-P0-merge
 master — rebase onto current master `232cf5eb` or later and revalidate
 gap analysis before implementation). No behavior in this document is
@@ -212,6 +214,46 @@ cancelled-but-running host calls cannot be overcommitted by new
 admissions. Retired generations keep accounting until
 `physical_execution_live == 0`.
 
+Aggregate physical capacity bound (round-3 R2): accounting alone is
+not a bound. Across **all** generations — current, recovering,
+retired, and stuck — the fleet enforces one hard aggregate cap:
+
+```text
+aggregate_physical_live =
+  Σ physical_execution_live over every generation not yet at zero
+  (detached_work_live is a subset, never double-counted, never free)
+aggregate_physical_bound =
+  nominal_fleet_slot_capacity + detached_allowance
+  detached_allowance default = one worker's slot capacity
+  (configurable, validated ≥ 0; hard cap, not a target)
+invariant: aggregate_physical_live ≤ aggregate_physical_bound
+```
+
+- **Admission** additionally requires
+  `aggregate_physical_live < aggregate_physical_bound`; detached work
+  from retired generations therefore blocks new admissions at the cap
+  even when an eligible worker shows logical capacity. Rejection is
+  typed `saturated` with reason detail `physical-capacity`.
+- **Replacement** reserves its physical footprint (thread + runtime +
+  its slot capacity) against the same bound before build starts. If
+  the reservation would exceed the bound — typically because a stuck
+  predecessor still holds detached work — replacement is **rejected /
+  deferred**: the slot stays `Quarantined`, no partial build, no
+  reclamation of predecessor resources, operator metric
+  `replacement_deferred_physical_capacity` increments, and retry is
+  allowed only after predecessor `physical_execution_live` falls
+  enough to fit the reservation (checked on accounting change, plus
+  restart-budget backoff; deferred attempts do not consume restart
+  budget). Healthy workers keep serving meanwhile (D3 isolation).
+- Host-call concurrency is a sub-bound of the same aggregate: a
+  detached host call holds its unit until it returns, so replacement
+  generations cannot multiply host-call parallelism past the cap.
+- The bound is never raised implicitly by replacement, recovery, or
+  config reload at runtime; raising it is an explicit operator config
+  change, and lowering it below current live accounting only blocks
+  new admission/replacement until live falls under it (no forced
+  reclaim).
+
 Escalation: drain window (default 10s, configurable) → interrupt
 budget (default 2s) → logical settlement completes, generation marked
 `stuck` with operator signal + metric; process-level termination is
@@ -232,8 +274,27 @@ suppressed as untrusted (R1: committed terminal outcome unchanged,
 delivery recorded `suppressed_untrusted`, never resurrected by
 revalidation); worker recovery
 does **not** clear the latch or reopen admission. Reopening requires
-explicit trusted revalidation (artifact/registry identity re-verified
-against the frozen pack) or process restart — never automatic.
+explicit trusted revalidation **matched to the failure scope**
+(round-3 R3) or process restart — never automatic. The latch record
+stores cause scope + evidence at latch time; a revalidation request
+must present proof for that exact scope, and scope-mismatched proof
+is rejected with the latch unchanged. Artifact/registry verification
+proves only artifact/registry integrity — it is **insufficient** for
+ownership, host, or unknown-scope causes:
+
+| Cause scope | Proof required to reopen |
+|---|---|
+| Frozen pack / artifact identity mismatch | Artifact identity re-verified against frozen pack, every generation replaced + self-check on the verified artifact |
+| Shared schema/contract registry corruption | Registry rebuilt from frozen source, checksum + cross-worker consistency verified, generations replaced + self-check |
+| Ownership-tracking contract violation | In-process revalidation **cannot** clear: root cause identified and fixed, process restart on fixed build, ownership invariant audit + self-test pass. Artifact check alone never opens |
+| Host bug affecting all workers | Restart on patched host/build with version attestation + regression self-check; same host/build cannot clear |
+| Unknown integrity scope | Fail-closed: no in-process reopen. Restart only after scope is proven worker-local or cause eliminated; if still unknown, latch persists across restart attempts until proven |
+
+Reopen is one atomic linearization against admission (no admission
+binds against a half-cleared latch), requires operator authorization,
+and emits latch duration + proof scope for audit. If proof for the
+cause scope cannot be produced, the fleet stays fail-closed —
+availability never substitutes for integrity proof.
 Results already published before detection cannot be retracted; that
 boundary is documented behavior, and the latch timestamp + affected
 invocation count are emitted for operator reconciliation.
@@ -323,6 +384,9 @@ rejections by reason, drain completed/aborted, stuck generations,
 shared-integrity latch state + timestamp, circuit-breaker state per route,
 logical_pending, logical_slots_live, physical_execution_live,
 detached_work_live, generations_retired_live, generations_stuck,
+aggregate_physical_live, aggregate_physical_bound,
+aggregate_physical_headroom, replacement_deferred_physical_capacity,
+shared-integrity latch cause scope + revalidation proof scope/result,
 delivery delivered vs suppressed_untrusted counts
 ```
 
@@ -401,6 +465,15 @@ their implementation phase, not deferred to the end.
 | Restart reset while healthy-saturated | new `restart_budget_healthy_saturated_reset` | P1 |
 | Timeout count with intervening exception | new `timeout_with_intervening_exception` | P1 |
 | Selection exhaustion rejection reason truthful | new `admission_selection_exhaustion` | P1 |
+| Aggregate physical live never exceeds bound across generations | new `aggregate_physical_capacity_bound` | P0 |
+| Replacement rejected/deferred at bound, resumes after predecessor releases | new `replacement_rejected_at_physical_bound` | P0 |
+| Detached work blocks admission at aggregate cap | new `detached_work_blocks_admission_at_cap` | P0 |
+| Deferred replacement does not consume restart budget | new `deferred_replacement_budget_untouched` | P1 |
+| Artifact proof does not clear ownership latch | new `ownership_latch_not_cleared_by_artifact_check` | P0 |
+| Unknown scope: no in-process reopen, fail-closed | new `unknown_scope_revalidation_fail_closed` | P0 |
+| Host-bug latch requires patched restart attestation | new `host_bug_latch_requires_patched_restart` | P0 |
+| Scope-matched artifact revalidation reopens atomically | new `artifact_revalidation_reopens_fleet` | P0 |
+| Scope-mismatched revalidation rejected, latch unchanged | new `revalidation_scope_mismatch_rejected` | P0 |
 
 Temporal tests use an injectable monotonic clock (thresholds, backoff,
 drain, breaker) — no real-time waits.
