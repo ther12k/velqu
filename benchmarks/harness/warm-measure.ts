@@ -168,13 +168,18 @@ async function runOne(
   const cancelAbort = scheduleAt(cfg, now, abortAt, () => controller.abort());
   // Settlement guard at window end: bounds shutdown if fetch ignores
   // abort. Worker remains occupied until then (concurrency preserved).
+  // The guard aborts directly before resolving: if it wins the race
+  // against a lagging abort timer, the finally-block must not cancel
+  // the only abort and leave the request physically active.
   let cancelGuard: () => void = () => {};
   try {
     return await Promise.race([
       operation,
       new Promise<Outcome>((resolve) => {
-        cancelGuard = scheduleAt(cfg, now, windowEnd, () =>
-          resolve({ category: deadlineCategory, headersUs, fullBodyUs: null }));
+        cancelGuard = scheduleAt(cfg, now, windowEnd, () => {
+          controller.abort();
+          resolve({ category: deadlineCategory, headersUs, fullBodyUs: null });
+        });
       }),
     ]);
   } finally {
@@ -224,7 +229,12 @@ export async function measureWarmLoad(cfg: WarmMeasureConfig): Promise<WarmMeasu
       const settled = await Promise.race([
         operation.then((ok) => ({ ok }), () => ({ ok: false })),
         new Promise<null>((resolve) => {
-          cancelGuard = scheduleAt(cfg, now, wDeadline + WARMUP_SETTLE_GRACE_MS, () => resolve(null));
+          // Abort directly before resolving, same guard-first race as
+          // runOne: finally must not cancel the only abort.
+          cancelGuard = scheduleAt(cfg, now, wDeadline + WARMUP_SETTLE_GRACE_MS, () => {
+            controller.abort();
+            resolve(null);
+          });
         }),
       ]);
       if (settled === null) {

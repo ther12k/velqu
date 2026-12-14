@@ -269,3 +269,52 @@ test("warm-up completing after absolute deadline counts as error", async () => {
   accounting(r);
   expect(r.warmup).toEqual({ scheduled: 1, started: 1, success: 0, errors: 1 });
 });
+
+// --- Astra 9.3 regression: guard-first ordering must still abort ---
+
+/** Delay only the first scheduled timer (the abort timer), so the
+ * settlement guard fires first and wins the race. */
+function delayFirstTimers(extraMs: number) {
+  let first = true;
+  return {
+    setTimeout: (fn: () => void, ms: number) => {
+      if (first) { first = false; return setTimeout(fn, ms + extraMs); }
+      return setTimeout(fn, ms);
+    },
+    clearTimeout: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>),
+  };
+}
+
+test("guard winning before abort timer still aborts the request", async () => {
+  let signal: AbortSignal | null = null;
+  const r = await measureWarmLoad({
+    ...base, durationMs: 100, requestTimeoutMs: 10_000,
+    timers: delayFirstTimers(5_000),
+    fetchFn: async (_url, init) => {
+      signal = init.signal;
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    },
+  });
+  accounting(r);
+  expect(r.terminal.cancelled).toBe(1);
+  // Guard resolved first; finally cancelled the lagging abort timer,
+  // so the signal is aborted only if the guard aborted directly.
+  expect(signal!.aborted).toBe(true);
+});
+
+test("warm-up guard winning before abort timer still aborts", async () => {
+  let signal: AbortSignal | null = null;
+  await expect(measureWarmLoad({
+    ...base, warmupRequests: 1, requestTimeoutMs: 60,
+    timers: delayFirstTimers(5_000),
+    fetchFn: async (_url, init) => {
+      signal = init.signal;
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    },
+  })).rejects.toThrow(/warm-up/);
+  expect(signal!.aborted).toBe(true);
+});
