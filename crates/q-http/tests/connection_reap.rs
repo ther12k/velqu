@@ -1,0 +1,290 @@
+//! #1422 — completed connection tasks must be reaped DURING serving.
+//!
+//! The accept loop historically joined the connection JoinSet only after
+//! shutdown, so every finished connection's task entry stayed retained
+//! until process exit — unbounded growth under cumulative connection
+//! churn, independent of `max_queue`. This suite drives sequential
+//! short-lived connections and asserts the reaped counter catches up to
+//! the spawned counter WHILE the server is still serving (before any
+//! shutdown signal), that serving continues afterwards, and that drain
+//! accounting does not double-count already-reaped connections.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+use q_http::{HttpHost, Limits, PlainResponse};
+
+fn plain_ok() -> PlainResponse {
+    PlainResponse {
+        status: 200,
+        headers: vec![],
+        body: b"{\"ok\":true}".to_vec(),
+        head_only: false,
+    }
+}
+
+async fn one_closed_connection(addr: std::net::SocketAddr) {
+    let mut sock = TcpStream::connect(addr).await.expect("connect");
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write request");
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await.expect("read to EOF");
+    assert!(
+        buf.starts_with(b"HTTP/1.1 200"),
+        "unexpected response: {}",
+        String::from_utf8_lossy(&buf[..buf.len().min(64)])
+    );
+}
+
+/// Read one complete HTTP response (headers + content-length body) with a
+/// timeout, leaving any keep-alive connection usable for the next request.
+async fn read_full_response(sock: &mut TcpStream) -> Vec<u8> {
+    let read = async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let (header_len, content_len) = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse::<usize>().expect("content-length parses"))
+                    .unwrap_or(0);
+                break (pos + 4, content_len);
+            }
+            let n = sock.read(&mut chunk).await.expect("read headers");
+            assert!(n > 0, "EOF before full response headers");
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        while buf.len() < header_len + content_len {
+            let n = sock.read(&mut chunk).await.expect("read body");
+            assert!(n > 0, "EOF before full response body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf.truncate(header_len + content_len);
+        buf
+    };
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("full response within timeout")
+}
+
+#[tokio::test]
+async fn completed_connections_are_reaped_while_serving() {
+    let host = HttpHost::new(Limits::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let serve_host = host.clone();
+    let serve = tokio::spawn(async move {
+        serve_host
+            .serve(
+                listener,
+                |_req| async move { (Ok(plain_ok()), "reap-test".to_string(), "reap-test") },
+                shutdown_rx,
+                Duration::from_secs(10),
+            )
+            .await
+    });
+
+    // sequential connection churn: each connection completes and closes
+    // before the next opens — the exact shape that accumulated retained
+    // task entries before the fix
+    const N: u64 = 64;
+    for _ in 0..N {
+        one_closed_connection(addr).await;
+    }
+    assert_eq!(
+        host.connections_spawned(),
+        N,
+        "every accept spawns one task"
+    );
+
+    // reaping must happen while still serving — before any shutdown
+    // signal. Poll with a generous bound so a loaded runner cannot flake;
+    // the assertion is about WHICH PHASE reaps, not raw speed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while host.connections_reaped() < N {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "only {} of {} connections reaped while serving (retention bug)",
+            host.connections_reaped(),
+            N
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // the server is still healthy after churn: one more connection works
+    one_closed_connection(addr).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while host.connections_reaped() < N + 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "post-churn connection was not reaped while serving"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // shutdown accounting: all N+1 connections were reaped during serving,
+    // so the drain reports zero completions and zero aborts — the reaped
+    // gauge and ServeDrain never double-count the same connection.
+    shutdown_tx.send(true).expect("signal shutdown");
+    let drain = serve.await.expect("join serve").expect("serve ok");
+    assert_eq!(
+        (drain.completed, drain.aborted),
+        (0, 0),
+        "already-reaped connections must not appear in drain accounting"
+    );
+    assert_eq!(drain.reaped_while_serving, N + 1);
+    assert_eq!(host.connections_spawned(), N + 1);
+    assert_eq!(host.connections_reaped(), N + 1);
+}
+
+#[tokio::test]
+async fn keep_alive_connection_counts_once_until_close() {
+    // a keep-alive connection stays in the live set while open and is
+    // reaped exactly once after the peer closes it
+    let host = HttpHost::new(Limits::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let serve_host = host.clone();
+    let serve = tokio::spawn(async move {
+        serve_host
+            .serve(
+                listener,
+                |_req| async move { (Ok(plain_ok()), "reap-test".to_string(), "reap-test") },
+                shutdown_rx,
+                Duration::from_secs(10),
+            )
+            .await
+    });
+
+    let mut sock = TcpStream::connect(addr).await.expect("connect");
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("write request 1");
+    let first = read_full_response(&mut sock).await;
+    assert!(first.starts_with(b"HTTP/1.1 200"));
+    assert!(first.ends_with(b"{\"ok\":true}"), "full body received");
+    // second request on the SAME connection (keep-alive)
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write request 2");
+    let second = read_full_response(&mut sock).await;
+    assert!(second.starts_with(b"HTTP/1.1 200"));
+    assert!(second.ends_with(b"{\"ok\":true}"), "full body received");
+
+    assert_eq!(host.connections_spawned(), 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while host.connections_reaped() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "closed keep-alive connection was not reaped while serving"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(host.connections_reaped(), 1);
+
+    shutdown_tx.send(true).expect("signal shutdown");
+    let drain = serve.await.expect("join serve").expect("serve ok");
+    assert_eq!((drain.completed, drain.aborted), (0, 0));
+    assert_eq!(drain.reaped_while_serving, 1);
+}
+
+struct SettleGuard(Arc<AtomicUsize>);
+impl Drop for SettleGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn mixed_drain_counts_completed_and_aborted_separately() {
+    // One request completes normally DURING the drain window while a
+    // straggler outlives the budget: completed=1, aborted=1, and each
+    // handler settles (guard drops) exactly once.
+    let host = HttpHost::new(Limits::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let started = Arc::new(AtomicUsize::new(0));
+    let fast_settled = Arc::new(AtomicUsize::new(0));
+    let slow_settled = Arc::new(AtomicUsize::new(0));
+    let handler = {
+        let started = Arc::clone(&started);
+        let fast_settled = Arc::clone(&fast_settled);
+        let slow_settled = Arc::clone(&slow_settled);
+        move |req: q_http::NativeRequest| {
+            let started = Arc::clone(&started);
+            let fast_settled = Arc::clone(&fast_settled);
+            let slow_settled = Arc::clone(&slow_settled);
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                if req.uri.path() == "/fast" {
+                    let _guard = SettleGuard(fast_settled);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                } else {
+                    let _guard = SettleGuard(slow_settled);
+                    std::future::pending::<()>().await;
+                }
+                (Ok(plain_ok()), "drain-test".to_string(), "drain-test")
+            }
+        }
+    };
+
+    let serve_host = host.clone();
+    let serve = tokio::spawn(async move {
+        serve_host
+            .serve(listener, handler, shutdown_rx, Duration::from_secs(2))
+            .await
+    });
+
+    let mut fast = TcpStream::connect(addr).await.expect("connect fast");
+    fast.write_all(b"GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write fast");
+    let mut slow = TcpStream::connect(addr).await.expect("connect slow");
+    slow.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write slow");
+
+    // both handlers in flight, fast still sleeping: shutdown now puts
+    // the fast completion inside the drain window
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while started.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "handlers did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    shutdown_tx.send(true).expect("signal shutdown");
+
+    let fast_resp = read_full_response(&mut fast).await;
+    assert!(fast_resp.starts_with(b"HTTP/1.1 200"));
+
+    let drain = tokio::time::timeout(Duration::from_secs(10), serve)
+        .await
+        .expect("serve returns after drain budget")
+        .expect("join serve")
+        .expect("serve ok");
+    assert_eq!(
+        (drain.completed, drain.aborted),
+        (1, 1),
+        "normal drain completion must not be counted as aborted"
+    );
+    assert_eq!(drain.reaped_while_serving, 0);
+    assert_eq!(fast_settled.load(Ordering::SeqCst), 1, "fast settles once");
+    assert_eq!(slow_settled.load(Ordering::SeqCst), 1, "slow settles once");
+    drop(slow);
+}
