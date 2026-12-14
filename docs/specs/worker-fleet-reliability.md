@@ -1,7 +1,8 @@
 # Worker fleet reliability spec (Packet 2, #1423 → PR #1436)
 
-Status: D3 APPROVED by Rizky 2026-12-15. Revised after Astra final review
-(correctness 87, readiness 78; blockers B1–B5, findings P1.1–P1.8).
+Status: D3 APPROVED by Rizky 2026-12-15. Revised after Astra reviews
+(round 1 correctness 87/readiness 78 B1–B5/P1.1–P1.8; round 2
+correctness 93/readiness 87, residual R1–R3 + P1-A–P1-F closed below).
 Local drafting only; based on PR #1436 head `a7c15f45` (pre-P0-merge
 master — rebase onto current master `232cf5eb` or later and revalidate
 gap analysis before implementation). No behavior in this document is
@@ -39,12 +40,17 @@ worker (duplicate side effects, poison-pill cascade).
 - Healthy worker: state `Ready` or `Saturated`.
 - Admission-eligible worker: state `Ready` (healthy and below saturation
   high watermark). `Saturated` is healthy but not admission-eligible.
-- Shared-integrity failure: pack/artifact mismatch detected at runtime,
-  schema/contract registry corruption, ownership-tracking contract
-  violation, or a host bug affecting all workers identically. A single
-  worker's poison, OOM, deadline, or handler fault is not shared. It is
-  a **latched fleet-level fault** (B5), not an aggregation of worker
-  health; see fault containment below.
+- Shared-integrity failure (R3): classification is by **integrity
+  scope**, never by where first detected. Fleet latch: frozen
+  pack/canonical artifact identity mismatch, shared schema/contract
+  registry corruption, ownership-tracking contract violation, host bug
+  affecting all workers identically, or integrity fault whose scope
+  cannot be proven worker-local (fail closed until trusted
+  revalidation). Worker quarantine only: worker-local runtime
+  corruption while canonical artifact identity is verified intact.
+  A single worker's poison, OOM, deadline, or handler fault is not
+  shared. It is a **latched fleet-level fault** (B5), not an
+  aggregation of worker health; see fault containment below.
 
 ```text
 fleet_ready       = !draining && !shared_integrity_latched
@@ -100,6 +106,14 @@ acceptable if the invariant is provable by the race tests below.
 
 - Selection considers only eligible workers; round-robin cursor advances
   over the eligible set, never blindly over all workers.
+- Admission coordinator scans and reserves against one consistent
+  snapshot (P1-D): every rejection has a valid linearization point in
+  that snapshot, so the reported reason is always supported by it.
+  Bounded re-selection under churn must never report `saturated` or
+  `no-eligible-worker` contradicted by the final snapshot; if attempts
+  exhaust while the snapshot still shows eligible capacity, the
+  coordinator re-scans once under snapshot consistency before rejecting
+  with the reason that snapshot proves.
 - If quarantine/drain/shared-integrity linearizes first, admission must
   not bind (re-select over remaining eligible, bounded attempts = fleet
   size; then bounded rejection). If admission linearizes first, the job
@@ -132,9 +146,24 @@ in the readiness body still show quarantined workers.
 - Cancellation vs completion (P1.7): precedence applies only **before**
   the terminal CAS. Exactly one terminal outcome linearizes; it is then
   immutable — cancellation cannot overturn a linearized success, and a
-  late completion cannot overturn a linearized cancellation. Slot
-  release happens exactly once, by the terminal transition owner, bound
-  to the origin generation (B4).
+  late completion cannot overturn a linearized cancellation.
+- Three distinct points (R1): **execution completion** (handler
+  returned), **terminal settlement** (terminal CAS commits the logical
+  outcome), **result publication** (response bytes committed to the
+  client). Publication has its own linearization point against the
+  shared-integrity latch: if publication linearizes first, the result
+  is delivered and cannot be retracted; if the latch linearizes first,
+  an unpublished result is suppressed and the client receives typed
+  shared-integrity failure. Suppression never rewrites the committed
+  terminal outcome: settlement stays as linearized (e.g. `Success`),
+  delivery is recorded independently (`delivered` vs
+  `suppressed_untrusted`), and metrics count both. A suppressed result
+  is never resurrected by later revalidation; the invocation is over,
+  the client must issue a new request.
+- Logical slot release (R2): terminal settlement releases **logical**
+  ownership exactly once, by the terminal transition owner, bound to
+  the origin generation (B4). It does not release physical execution
+  ownership (below).
 
 ## Precedence
 
@@ -162,6 +191,27 @@ Three distinct guarantees; never conflate them:
    exits. Resources still used by a live generation are never
    reclaimed, freed, or reused.
 
+Physical resource accounting (R2), tracked separately per generation:
+
+```text
+logical_pending        admitted, not terminally settled
+logical_slots_live     logical slot ownership not yet released
+physical_execution_live  handler/host work actually running
+detached_work_live     physical work whose invocation already settled
+                       logically (cancel/timeout/drain) but not returned
+```
+
+Terminal settlement releases logical ownership only. Physical resources
+(memory, host-call concurrency, thread) stay owned by the origin
+generation until execution truly returns; replacement never erases a
+predecessor's live accounting. A generation with
+`detached_work_live > 0` is not admission-eligible unless a separate
+explicit detached-work bound proves safe capacity remains; default:
+detached work counts against the same capacity as live execution, so
+cancelled-but-running host calls cannot be overcommitted by new
+admissions. Retired generations keep accounting until
+`physical_execution_live == 0`.
+
 Escalation: drain window (default 10s, configurable) → interrupt
 budget (default 2s) → logical settlement completes, generation marked
 `stuck` with operator signal + metric; process-level termination is
@@ -177,7 +227,10 @@ as aborted).
 
 On latch: new admission rejected (`shared-integrity`); queued
 invocations settle typed failure; in-flight aborted/interrupted per B3;
-results not yet published are suppressed as untrusted; worker recovery
+results whose publication has not linearized before the latch are
+suppressed as untrusted (R1: committed terminal outcome unchanged,
+delivery recorded `suppressed_untrusted`, never resurrected by
+revalidation); worker recovery
 does **not** clear the latch or reopen admission. Reopening requires
 explicit trusted revalidation (artifact/registry identity re-verified
 against the frozen pack) or process restart — never automatic.
@@ -193,29 +246,47 @@ Application failure is not automatically infrastructure failure.
 |---|---|
 | Application exception / validation failure | request failure only; never counts toward quarantine |
 | Handler timeout | request failure + health evaluation (below) |
-| Engine invariant violation, poison flag, OOM, artifact mismatch in worker | immediate quarantine, immediate-teardown severity |
+| Engine invariant violation, poison flag, OOM | immediate quarantine, immediate-teardown severity |
+| Worker-local corruption, canonical artifact verified intact | immediate quarantine (R3) |
+| Canonical artifact mismatch / shared registry corruption / unknown integrity scope | fleet latch (R3) |
 | Repeated handler timeout | quarantine (graceful severity) only at threshold |
 | Shared-integrity class | fleet latch (B5) |
 
-Repeated-timeout threshold (P1.1 default): **5 consecutive handler
-timeouts on one generation within 60s with no intervening success** →
-quarantine. Counter resets on any success on that generation or window
-expiry. Deterministic exceptions on every worker therefore cannot
-exhaust the fleet.
+Repeated-timeout threshold (P1.1/P1-C default): **5 handler timeouts
+on one generation within 60s with no intervening success** → quarantine
+(not 5 strictly consecutive outcomes: an intervening application
+exception neither resets nor increments; ordering is by terminal
+linearization on that generation). Counter resets on any success on
+that generation or window expiry. Deterministic exceptions on every
+worker therefore cannot exhaust the fleet.
 
-Severity (P1.8): graceful = threshold quarantine, saturation,
-recoverable engine error with invariants verified intact (in-flight may
-finish to deadline). Immediate teardown = poison/invariant/OOM/
-integrity/stuck-interrupt (abort + suppress unpublished results).
+Severity (P1.8, P1-E): graceful = threshold quarantine, recoverable
+engine error with invariants verified intact (in-flight may finish to
+deadline). Immediate teardown = poison/invariant/OOM/integrity/
+stuck-interrupt (abort + suppress unpublished results). Saturation is
+a healthy load state, never a fault severity.
 
-Poison-pill: no automatic cross-worker retry by default (D3). Internal
-no-retry does not stop client resubmission (P1.2): a per-route +
-fault-signature circuit breaker bounds external cascade — default
-**20 same-signature failures in 60s → circuit open 30s** (typed 503,
-`Retry-After`), then one half-open probe; probe success closes, failure
-reopens for 30s. Circuit state never quarantines workers. If a retry
-class is ever enabled: hard cap ≤1, only provably-not-started or
-declared-idempotent work, fleet breaker after K quarantines in window T.
+Poison-pill (P1-A): no automatic cross-worker retry by default (D3).
+Internal no-retry does not stop client resubmission (P1.2), and a
+20/60s breaker cannot protect a small fleet: 4 workers can be
+quarantined by 4 poison requests before it opens. Therefore:
+- **Pre-execution matching key**: circuit matches before handler runs
+  on `(route, request fingerprint class)` — route + declared
+  idempotency/tenant key class where available, else route + payload
+  shape hash; fault signature learned post-execution is bound to that
+  key for subsequent requests. Unmatchable requests are not claimed
+  protected.
+- **Quarantine-inducing failures** (immediate-quarantine class) use a
+  fleet-scaled threshold: circuit opens after
+  `max(2, ceil(eligible_workers / 2))` same-key quarantine events in
+  60s; application failures keep 20/60s and never quarantine.
+- Open circuit: typed 503 + `Retry-After` for 30s, one half-open
+  probe; success closes, failure reopens 30s. Circuit state never
+  quarantines workers. Honest bound: this limits cascade rate and
+  stops repeat poison after the threshold; first-hit quarantine of
+  individual workers is contained by per-worker isolation, not
+  prevented. If a retry class is ever enabled: hard cap ≤1, only
+  provably-not-started or declared-idempotent work.
 
 ## Recovery and restart budget (P1.3, P1.4)
 
@@ -224,12 +295,15 @@ state — state loss is documented), `Quarantined → Recovering → Ready`
 with self-check in Recovering. Recovery of one worker never blocks
 admission to healthy workers; shutdown abandons recovery.
 
-Restart budget defaults: per worker slot **5 replacements per 10
-minutes**, backoff 1s/2s/4s/8s/16s capped 30s with jitter; fleet cap
-**20 replacements per 10 minutes**. Budget resets after a generation
-stays `Ready` continuously for 10 minutes. Exhaustion: slot stays
-`Quarantined`, operator signal raised, no rebuild loop; manual/operator
-reset only.
+Restart budget defaults (P1-B): per worker slot **5 replacements per
+rolling 10 minutes**, backoff 1s/2s/4s/8s/16s capped 30s with jitter;
+fleet cap **20 replacements per rolling 10 minutes**. Stability reset:
+budget counter resets after a generation stays continuously **Healthy
+(`Ready` or `Saturated` — saturation is not health failure)** for 10
+minutes. Exhaustion latches: once exhausted, slot stays `Quarantined`
+with operator signal and no rebuild loop even after the rolling window
+passes; only manual/operator reset clears latched exhaustion.
+Rolling-window expiry alone never unlatches.
 
 ## Metrics (eligible-capacity truth)
 
@@ -246,8 +320,14 @@ slots_available_for_admission   (= capacity_eligible - live_eligible)
 queue_pending per worker, quarantine events by severity/class,
 recovery attempts/failures, restart budget remaining,
 rejections by reason, drain completed/aborted, stuck generations,
-shared-integrity latch state + timestamp, circuit-breaker state per route
+shared-integrity latch state + timestamp, circuit-breaker state per route,
+logical_pending, logical_slots_live, physical_execution_live,
+detached_work_live, generations_retired_live, generations_stuck,
+delivery delivered vs suppressed_untrusted counts
 ```
+
+Retired-generation capacity never enters admission denominators (P1-F);
+its physical consumption is reported separately until it reaches zero.
 
 Nominal capacity is never presented as admission-available capacity.
 Readiness: `fleet_ready` per B1 formula; body reports healthy/eligible/
@@ -308,10 +388,27 @@ their implementation phase, not deferred to the end.
 | Recovery + shutdown: shutdown dominates | new `recovery_shutdown_dominance` | P1 |
 | Per-worker state divergence documented + probed | extend service:4 conformance | P1 |
 | Graceful drain in-flight completes | existing runtime_conformance drain test | — |
+| Terminal success before latch stays committed | new `terminal_success_before_integrity_latch` | P0 |
+| Latch before publication suppresses, outcome unchanged | new `integrity_latch_before_result_publication` | P0 |
+| Suppressed result not resurrected by revalidation | new `suppressed_result_after_revalidation` | P0 |
+| Cancelled host calls still consume capacity | new `cancelled_host_call_capacity_accounting` | P0 |
+| Detached generation resources fenced | new `detached_generation_resource_fencing` | P0 |
+| Replacement with stuck predecessor bounded | new `replacement_with_stuck_predecessor` | P0 |
+| Canonical artifact mismatch latches fleet | new `canonical_artifact_mismatch_fleet_latch` | P0 |
+| Worker-local integrity fault isolated | new `worker_local_integrity_fault_isolation` | P0 |
+| Unknown integrity scope fails closed | new `unknown_integrity_scope_fail_closed` | P0 |
+| Poison breaker protects small fleet | new `poison_breaker_small_fleet` | P1 |
+| Restart reset while healthy-saturated | new `restart_budget_healthy_saturated_reset` | P1 |
+| Timeout count with intervening exception | new `timeout_with_intervening_exception` | P1 |
+| Selection exhaustion rejection reason truthful | new `admission_selection_exhaustion` | P1 |
+
+Temporal tests use an injectable monotonic clock (thresholds, backoff,
+drain, breaker) — no real-time waits.
 
 ## Implementation order
 
-0. D3 approved (2026-12-15); this revision closes B1–B5/P1; rebase
+0. D3 approved (2026-12-15); revisions close B1–B5/P1 and R1–R3/P1-A–F;
+   rebase
    #1436 onto current master, revalidate gaps, baseline conformance+CI.
 1. State machine + generation identity + fleet gates + terminal CAS +
    exactly-once slot ownership + consistent accounting primitives.
