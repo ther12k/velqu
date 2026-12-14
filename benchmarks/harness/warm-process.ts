@@ -67,3 +67,42 @@ export async function terminateProcess(
   try { proc.unref?.(); } catch { /* best effort */ }
   return done(false, null, true);
 }
+
+export interface CellOutcome {
+  valid?: boolean;
+  teardown?: TeardownResult;
+}
+
+export interface CellRunResult<R> {
+  rows: R[];
+  /** True when a teardown failure stopped the run before all jobs ran. */
+  stoppedEarly: boolean;
+  /** Index of the job whose teardown failed, or null. */
+  stopIndex: number | null;
+}
+
+/**
+ * Run benchmark cells sequentially, stopping the whole run after a cell
+ * whose candidate survived bounded teardown (still alive after SIGKILL
+ * grace). Isolation is unrecovered at that point — a leaked candidate may
+ * still hold CPU/port/memory — so no later candidate may start and later
+ * cells must not be measured as if isolated. `onRow` is awaited for every
+ * row (including the failed one) before the stop decision, so partial
+ * evidence is persisted before the run stops.
+ */
+export async function runCellsUntilTeardownFailure<J, R extends CellOutcome>(
+  jobs: readonly J[],
+  run: (job: J, index: number) => Promise<R>,
+  onRow?: (row: R, index: number) => void | Promise<void>,
+): Promise<CellRunResult<R>> {
+  const rows: R[] = [];
+  for (let index = 0; index < jobs.length; index++) {
+    const row = await run(jobs[index], index);
+    rows.push(row);
+    await onRow?.(row, index);
+    if (row.teardown && !row.teardown.exited) {
+      return { rows, stoppedEarly: true, stopIndex: index };
+    }
+  }
+  return { rows, stoppedEarly: false, stopIndex: null };
+}

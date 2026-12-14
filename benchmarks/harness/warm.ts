@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, cpus, hostname, release, type as osType, version as osVersion } from "node:os";
 import { measureWarmLoad, WARM_METHODOLOGY_VERSION, type WarmMeasureResult } from "./warm-measure";
-import { terminateProcess, type TeardownResult } from "./warm-process";
+import { runCellsUntilTeardownFailure, terminateProcess, type TeardownResult } from "./warm-process";
 import { WARM_ROUTES, type WarmRoute } from "./warm-routes";
 
 const ROOT = import.meta.dir + "/../..";
@@ -21,6 +21,10 @@ interface Candidate {
   buildMode: string;
   /** Artifact whose digest binds the measured candidate identity. */
   artifact: string;
+  /** QPack pack loaded by the candidate, digested separately from the executable. */
+  pack?: string;
+  /** Lockfiles pinning the candidate baseline, digested separately. */
+  lockfiles: string[];
   spawn: (port: number) => { cmd: string; args: string[]; env: Record<string, string>; cwd?: string };
 }
 
@@ -29,6 +33,8 @@ const CANDIDATES: Candidate[] = [
     id: "velqu",
     buildMode: "release",
     artifact: "target/release/velqu-runtime",
+    pack: "examples/proof/dist/app.qpack",
+    lockfiles: ["Cargo.lock", "bun.lock"],
     spawn: (port) => ({
       cmd: `${ROOT}/target/release/velqu-runtime`,
       args: ["--pack", `${ROOT}/examples/proof/dist/app.qpack`, "--port", String(port), "--log", "off"],
@@ -39,6 +45,7 @@ const CANDIDATES: Candidate[] = [
     id: "raw-rust",
     buildMode: "release",
     artifact: "baselines/raw-rust/target/release/velqu-baseline-raw-rust",
+    lockfiles: ["baselines/raw-rust/Cargo.lock"],
     spawn: (port) => ({
       cmd: `${ROOT}/baselines/raw-rust/target/release/velqu-baseline-raw-rust`,
       args: [],
@@ -49,6 +56,7 @@ const CANDIDATES: Candidate[] = [
     id: "raw-bun",
     buildMode: "bun-runtime",
     artifact: "baselines/raw-bun/server.ts",
+    lockfiles: ["bun.lock"],
     spawn: (port) => ({
       cmd: "bun",
       args: [`${ROOT}/baselines/raw-bun/server.ts`],
@@ -59,6 +67,7 @@ const CANDIDATES: Candidate[] = [
     id: "elysia2",
     buildMode: "bun-runtime",
     artifact: "baselines/elysia2/server.ts",
+    lockfiles: ["baselines/elysia2/bun.lock"],
     spawn: (port) => ({
       cmd: "bun",
       args: [`server.ts`],
@@ -70,6 +79,7 @@ const CANDIDATES: Candidate[] = [
     id: "lugas",
     buildMode: "bun-runtime",
     artifact: "baselines/lugas/server.ts",
+    lockfiles: ["baselines/lugas/bun.lock"],
     spawn: (port) => ({
       cmd: "bun",
       args: [`${ROOT}/baselines/lugas/server.ts`],
@@ -87,6 +97,21 @@ function freePort(): number {
   return port;
 }
 
+/** Zeroed measurement for a cell that failed before/without a window. */
+function emptyMeasured(durationSec: number): WarmMeasureResult {
+  return {
+    methodologyVersion: WARM_METHODOLOGY_VERSION,
+    scheduled: 0, started: 0, outstanding: 0,
+    terminal: { success: 0, httpError: 0, transportError: 0, validationError: 0, timeout: 0, cancelled: 0 },
+    terminalTotal: 0, goodputRps: 0, attemptRps: 0, completionRps: 0, rps: 0,
+    errors: 0, totalRequests: 0, successfulRequests: 0,
+    meanUs: null, latencySumUs: 0, p50Us: null, p95Us: null, p99Us: null,
+    headersMeanUs: null, headersP50Us: null, headersP95Us: null, headersP99Us: null,
+    warmup: { scheduled: 0, started: 0, success: 0, errors: 0 },
+    windowMs: durationSec * 1000, elapsedMs: 0,
+  };
+}
+
 async function runWarmLoad(
   cand: Candidate,
   route: WarmRoute,
@@ -95,7 +120,7 @@ async function runWarmLoad(
   requestTimeoutMs: number,
   warmupRequests: number,
   teardownGraceMs: number,
-): Promise<WarmMeasureResult & { rssKb: number; teardown: TeardownResult; valid: boolean; failure?: string }> {
+): Promise<WarmMeasureResult & { rssKb: number; teardown: TeardownResult; valid: boolean; failure?: string; error?: string }> {
   const port = freePort();
   const { cmd, args, env, cwd } = cand.spawn(port);
   const proc = Bun.spawn([cmd, ...args], { env: { ...process.env, ...env }, cwd, stdout: "ignore", stderr: "ignore" });
@@ -146,7 +171,14 @@ async function runWarmLoad(
   } catch (e) {
     const teardown = await terminateProcess(proc, { graceMs: teardownGraceMs });
     if (!teardown.exited) {
-      throw new Error(`${e instanceof Error ? e.message : String(e)}; teardown also failed after SIGKILL grace`);
+      // Candidate still alive after SIGKILL grace: return the failed row
+      // (partial evidence, zero invented measurements) so the caller can
+      // persist it and stop the run instead of losing it to a throw.
+      return {
+        ...emptyMeasured(durationSec), rssKb: 0, teardown, valid: false,
+        failure: "teardown-failed",
+        error: `${e instanceof Error ? e.message : String(e)}; teardown also failed after SIGKILL grace`,
+      };
     }
     throw e;
   }
@@ -173,40 +205,57 @@ function git(args: string[]): string | null {
 }
 
 /**
- * Verified candidate revision: WARM_SUBJECT_SHA, when set, must name a
+ * Candidate revision reference: WARM_SUBJECT_SHA, when set, must name a
  * commit that exists in this repository (fail closed otherwise); without
- * it the candidate revision is the verified checkout HEAD. The artifact
- * digest separately binds the exact binary/source that was measured.
+ * it the candidate revision is the checkout HEAD. `revisionRefExists`
+ * means only that the ref resolves in this repository — it does NOT prove
+ * the measured artifact was built from that revision. The artifact, pack,
+ * and lockfile digests separately bind what was actually measured.
  */
-function verifiedRevision(): { candidateRevision: string | null; revisionVerified: boolean; revisionSource: string; harnessRevision: string | null; worktreeClean: boolean | null } {
+function verifiedRevision(): { candidateRevision: string | null; revisionRefExists: boolean; revisionSource: string; harnessRevision: string | null; worktreeClean: boolean | null } {
   const harnessRevision = git(["rev-parse", "HEAD"]);
   const status = git(["status", "--porcelain"]);
   const subjectSha = process.env.WARM_SUBJECT_SHA?.trim() || null;
   if (subjectSha) {
     const resolved = git(["rev-parse", "--verify", `${subjectSha}^{commit}`]);
     if (!resolved) {
-      throw new Error(`WARM_SUBJECT_SHA=${subjectSha} does not name a commit in this repository; refusing unverified candidate revision`);
+      throw new Error(`WARM_SUBJECT_SHA=${subjectSha} does not name a commit in this repository; refusing candidate revision whose ref does not exist`);
     }
-    return { candidateRevision: resolved, revisionVerified: true, revisionSource: "WARM_SUBJECT_SHA", harnessRevision, worktreeClean: status === null ? null : status === "" };
+    return { candidateRevision: resolved, revisionRefExists: true, revisionSource: "WARM_SUBJECT_SHA", harnessRevision, worktreeClean: status === null ? null : status === "" };
   }
   return {
     candidateRevision: harnessRevision,
-    revisionVerified: harnessRevision !== null,
+    revisionRefExists: harnessRevision !== null,
     revisionSource: harnessRevision ? "checkout-HEAD" : "unavailable",
     harnessRevision,
     worktreeClean: status === null ? null : status === "",
   };
 }
 
+function fileDigest(relativePath: string): { sha256: string | null; bytes: number | null } {
+  const path = `${ROOT}/${relativePath}`;
+  if (!existsSync(path)) return { sha256: null, bytes: null };
+  return {
+    sha256: createHash("sha256").update(readFileSync(path)).digest("hex"),
+    bytes: statSync(path).size,
+  };
+}
+
 function candidateMetadata(cand: Candidate) {
-  const artifactPath = `${ROOT}/${cand.artifact}`;
-  const present = existsSync(artifactPath);
+  const artifact = fileDigest(cand.artifact);
+  const pack = cand.pack ? fileDigest(cand.pack) : { sha256: null, bytes: null };
   return {
     id: cand.id,
     buildMode: cand.buildMode,
     artifact: cand.artifact,
-    artifactSha256: present ? createHash("sha256").update(readFileSync(artifactPath)).digest("hex") : null,
-    artifactBytes: present ? statSync(artifactPath).size : null,
+    artifactSha256: artifact.sha256,
+    artifactBytes: artifact.bytes,
+    // QPack pack identity, separate from the executable digest.
+    pack: cand.pack ?? null,
+    packSha256: pack.sha256,
+    packBytes: pack.bytes,
+    // Baseline lockfile identities, separate from the executable digest.
+    lockfiles: cand.lockfiles.map((path) => ({ path, ...fileDigest(path) })),
   };
 }
 
@@ -247,71 +296,105 @@ async function main() {
   console.log(`Warm-load benchmark (repetitions=${repetitions}, duration=${durationSec}s, concurrency=[${concurrencyLevels.join(", ")}], seed=${seed})`);
   const results: Array<Record<string, unknown>> = [];
   let executionOrder = 0;
+  const plannedCells = repetitions * candidates.length * ROUTES.length * concurrencyLevels.length;
+  let stoppedEarly = false;
+  let stopReason: string | null = null;
 
-  for (let repetition = 1; repetition <= repetitions; repetition++) {
+  const rawPath = `${outDir}/${runId}.jsonl`;
+  const rawRelative = `benchmarks/raw/warm/${runId}.jsonl`;
+  // Persist after every cell so partial evidence (including a failed
+  // teardown row) is on disk before the run stops or crashes.
+  const persist = () => {
+    writeFileSync(rawPath, results.map((row) => JSON.stringify(row)).join("\n") + (results.length ? "\n" : ""));
+    const summary = {
+      format: "velqu-warm-load-v6-goodput-accounting",
+      methodologyVersion: WARM_METHODOLOGY_VERSION,
+      config: { durationSec, repetitions, concurrencyLevels, requestTimeoutMs, warmupRequests, teardownGraceMs },
+      environment: {
+        bunVersion: Bun.version, platform: process.platform, arch: process.arch,
+        hostname: hostname(),
+        cpuModel: cpus()[0]?.model ?? null,
+        logicalCores: availableParallelism(),
+        osType: osType(), osRelease: release(), osVersion: osVersion(),
+        subjectSha: process.env.WARM_SUBJECT_SHA?.trim() || null,
+        // revisionRefExists: the ref resolves in this repo only; it does
+        // not prove the artifact was built from that revision.
+        revisionSemantics: "ref-exists-only",
+        ...revision,
+      },
+      candidates: candidates.map((cand) => candidateMeta.get(cand.id)),
+      validCells: results.filter((row) => row.valid === true).length,
+      failedCells: results.filter((row) => row.valid !== true).length,
+      plannedCells,
+      completedCells: results.length,
+      partial: results.length < plannedCells,
+      stoppedEarly,
+      stopReason,
+      generatedAt: new Date().toISOString(),
+      runId,
+      seed,
+      repetitions,
+      randomizedCandidateOrder: true,
+      durationSec,
+      candidateIds: candidates.map((candidate) => candidate.id),
+      routeIds: ROUTES.map((route) => route.id),
+      concurrencyLevels,
+      raw: rawRelative,
+      results,
+    };
+    writeFileSync(`${outDir}/summary.json`, JSON.stringify(summary, null, 2));
+  };
+
+  for (let repetition = 1; repetition <= repetitions && !stoppedEarly; repetition++) {
     const jobs = candidates.flatMap((cand) => ROUTES.flatMap((route) =>
       concurrencyLevels.map((concurrency) => ({ cand, route, concurrency }))));
     const shuffled = shuffle(jobs, nextSeed);
     nextSeed = shuffled.seed;
     console.log(`  repetition ${repetition}/${repetitions}: randomized ${shuffled.items.length} cells`);
-    for (const { cand, route, concurrency } of shuffled.items) {
-      console.log(`  measuring ${cand.id} on ${route.id} c=${concurrency}...`);
-      const res = await runWarmLoad(cand, route, concurrency, durationSec, requestTimeoutMs, warmupRequests, teardownGraceMs);
-      results.push({
-        runId,
-        repetition,
-        executionOrder: executionOrder++,
-        candidate: cand.id,
-        buildMode: cand.buildMode,
-        artifactSha256: candidateMeta.get(cand.id)?.artifactSha256 ?? null,
-        candidateRevision: revision.candidateRevision,
-        revisionVerified: revision.revisionVerified,
-        routeId: route.id,
-        path: route.path,
-        expectedStatus: route.expectedStatus,
-        expectedBody: route.expectedBody,
-        concurrency,
-        durationSec,
-        ...res,
-      });
-      console.log(`    ${cand.id.padEnd(9)} ${route.id} c=${String(concurrency).padEnd(3)}: ${res.rps} req/s, p50=${res.p50Us}us, p95=${res.p95Us}us, p99=${res.p99Us}us, errors=${res.errors}`);
+    const outcome = await runCellsUntilTeardownFailure(
+      shuffled.items,
+      async ({ cand, route, concurrency }) => {
+        console.log(`  measuring ${cand.id} on ${route.id} c=${concurrency}...`);
+        const res = await runWarmLoad(cand, route, concurrency, durationSec, requestTimeoutMs, warmupRequests, teardownGraceMs);
+        console.log(`    ${cand.id.padEnd(9)} ${route.id} c=${String(concurrency).padEnd(3)}: ${res.rps} req/s, p50=${res.p50Us}us, p95=${res.p95Us}us, p99=${res.p99Us}us, errors=${res.errors}`);
+        return { cand, route, concurrency, res, valid: res.valid, teardown: res.teardown };
+      },
+      ({ cand, route, concurrency, res }) => {
+        const meta = candidateMeta.get(cand.id);
+        results.push({
+          runId,
+          repetition,
+          executionOrder: executionOrder++,
+          candidate: cand.id,
+          buildMode: cand.buildMode,
+          artifactSha256: meta?.artifactSha256 ?? null,
+          packSha256: meta?.packSha256 ?? null,
+          lockfiles: meta?.lockfiles ?? [],
+          candidateRevision: revision.candidateRevision,
+          revisionRefExists: revision.revisionRefExists,
+          routeId: route.id,
+          path: route.path,
+          expectedStatus: route.expectedStatus,
+          expectedBody: route.expectedBody,
+          concurrency,
+          durationSec,
+          ...res,
+        });
+        persist();
+      },
+    );
+    const last = outcome.rows[outcome.rows.length - 1];
+    if (outcome.stoppedEarly && last) {
+      stoppedEarly = true;
+      stopReason = "teardown-failed";
+      persist();
+      console.error(`  STOP: ${last.cand.id} still alive after SIGKILL grace; isolation unrecovered, no further candidate will start. Partial evidence saved (${results.length}/${plannedCells} cells).`);
     }
   }
 
-  const rawPath = `${outDir}/${runId}.jsonl`;
-  const rawRelative = `benchmarks/raw/warm/${runId}.jsonl`;
-  writeFileSync(rawPath, results.map((row) => JSON.stringify(row)).join("\n") + "\n");
-  const summary = {
-    format: "velqu-warm-load-v6-goodput-accounting",
-    methodologyVersion: WARM_METHODOLOGY_VERSION,
-    config: { durationSec, repetitions, concurrencyLevels, requestTimeoutMs, warmupRequests, teardownGraceMs },
-    environment: {
-      bunVersion: Bun.version, platform: process.platform, arch: process.arch,
-      hostname: hostname(),
-      cpuModel: cpus()[0]?.model ?? null,
-      logicalCores: availableParallelism(),
-      osType: osType(), osRelease: release(), osVersion: osVersion(),
-      subjectSha: process.env.WARM_SUBJECT_SHA?.trim() || null,
-      ...revision,
-    },
-    candidates: candidates.map((cand) => candidateMeta.get(cand.id)),
-    validCells: results.filter((row) => row.valid === true).length,
-    failedCells: results.filter((row) => row.valid !== true).length,
-    generatedAt: new Date().toISOString(),
-    runId,
-    seed,
-    repetitions,
-    randomizedCandidateOrder: true,
-    durationSec,
-    candidateIds: candidates.map((candidate) => candidate.id),
-    routeIds: ROUTES.map((route) => route.id),
-    concurrencyLevels,
-    raw: rawRelative,
-    results,
-  };
-
-  writeFileSync(`${outDir}/summary.json`, JSON.stringify(summary, null, 2));
+  persist();
   console.log(`wrote ${rawPath}\nwrote ${outDir}/summary.json`);
+  if (stoppedEarly) process.exitCode = 1;
 }
 
 await main();

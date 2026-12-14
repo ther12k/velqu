@@ -3,7 +3,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { measureWarmLoad } from "./warm-measure";
-import { terminateProcess, type TerminableProcess } from "./warm-process";
+import { runCellsUntilTeardownFailure, terminateProcess, type TeardownResult, type TerminableProcess } from "./warm-process";
 import { WARM_ROUTES } from "./warm-routes";
 
 test("retains all-error cells without inventing latency statistics", async () => {
@@ -47,12 +47,19 @@ test("retains all-error cells without inventing latency statistics", async () =>
     expect(summary.environment.logicalCores).toBeGreaterThan(0);
     expect(summary.environment.osType.length).toBeGreaterThan(0);
     expect(summary.environment.osRelease.length).toBeGreaterThan(0);
-    // Temp root is not a git checkout: revision is honestly unverified.
+    // Temp root is not a git checkout: the revision ref does not exist
+    // there. revisionRefExists is ref-resolution only, never proof the
+    // artifact was built from that revision.
     expect(summary.environment.candidateRevision).toBeNull();
-    expect(summary.environment.revisionVerified).toBe(false);
+    expect(summary.environment.revisionRefExists).toBe(false);
+    expect(summary.environment.revisionSemantics).toBe("ref-exists-only");
+    expect(summary).toMatchObject({ plannedCells: 4, completedCells: 4, partial: false, stoppedEarly: false, stopReason: null });
     expect(summary.candidates).toHaveLength(1);
-    expect(summary.candidates[0]).toMatchObject({ id: "raw-bun", buildMode: "bun-runtime" });
+    expect(summary.candidates[0]).toMatchObject({ id: "raw-bun", buildMode: "bun-runtime", pack: null, packSha256: null });
     expect(summary.candidates[0].artifactSha256).toMatch(/^[0-9a-f]{64}$/);
+    // Baseline lockfile digest is recorded separately from the artifact;
+    // absent in the temp root, so honestly null rather than invented.
+    expect(summary.candidates[0].lockfiles).toEqual([{ path: "bun.lock", sha256: null, bytes: null }]);
     expect(summary.validCells).toBe(4);
     expect(summary.failedCells).toBe(0);
     expect(rows).toHaveLength(4);
@@ -67,7 +74,8 @@ test("retains all-error cells without inventing latency statistics", async () =>
       expect(row.terminal.httpError + row.terminal.cancelled).toBe(row.totalRequests);
       expect(row.terminal.cancelled).toBeLessThanOrEqual(row.concurrency);
       expect(row.started).toBe(row.terminalTotal);
-      expect(row).toMatchObject({ buildMode: "bun-runtime", expectedStatus: 200, valid: true });
+      expect(row).toMatchObject({ buildMode: "bun-runtime", expectedStatus: 200, valid: true, packSha256: null, revisionRefExists: false });
+      expect(row.lockfiles).toEqual([{ path: "bun.lock", sha256: null, bytes: null }]);
       expect(row.teardown.exited).toBe(true);
       expect(row.expectedBody.length).toBeGreaterThan(0);
     }
@@ -201,3 +209,44 @@ test("wrong payload + SIGTERM-ignoring candidate: measured failure rows, bounded
     rmSync(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("orchestration stops the run after teardown failure: next candidate never starts, failed row saved first", async () => {
+  const teardown = (exited: boolean): TeardownResult => ({
+    exited, signal: exited ? "SIGTERM" : null, escalated: !exited, durationMs: 1, exitCode: exited ? 0 : null,
+  });
+  const started: string[] = [];
+  const saved: string[] = [];
+  const jobs = ["cand-a", "cand-b", "cand-c"];
+  const outcome = await runCellsUntilTeardownFailure(
+    jobs,
+    async (id) => {
+      started.push(id);
+      // cand-b survives SIGKILL grace: isolation unrecovered.
+      return { candidate: id, valid: id !== "cand-b", teardown: teardown(id !== "cand-b") };
+    },
+    (row) => { saved.push(row.candidate); },
+  );
+  // cand-c must not start; the failed cand-b row was persisted (onRow)
+  // before the stop, so partial evidence includes it.
+  expect(started).toEqual(["cand-a", "cand-b"]);
+  expect(saved).toEqual(["cand-a", "cand-b"]);
+  expect(outcome.stoppedEarly).toBe(true);
+  expect(outcome.stopIndex).toBe(1);
+  expect(outcome.rows).toHaveLength(2);
+  expect(outcome.rows[1]).toMatchObject({ candidate: "cand-b", valid: false });
+  expect(outcome.rows[1].teardown.exited).toBe(false);
+});
+
+test("orchestration runs every cell when all teardowns exit", async () => {
+  const started: string[] = [];
+  const outcome = await runCellsUntilTeardownFailure(
+    ["cand-a", "cand-b"],
+    async (id) => {
+      started.push(id);
+      return { candidate: id, valid: true, teardown: { exited: true, signal: "SIGTERM" as const, escalated: false, durationMs: 1, exitCode: 0 } };
+    },
+  );
+  expect(started).toEqual(["cand-a", "cand-b"]);
+  expect(outcome).toMatchObject({ stoppedEarly: false, stopIndex: null });
+  expect(outcome.rows).toHaveLength(2);
+});
