@@ -15,17 +15,22 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
-/// M3-007-C/D: how in-flight completion ended after the shutdown
-/// signal. `completed` counts connections that reached a terminal state
-/// within the drain budget; `aborted` counts stragglers FORCE-ABORTED
-/// at budget expiry (M3-007-D): their tasks are aborted, which drops
-/// the in-flight handler futures — running each `CancelOnDrop` guard,
-/// settling the ownership binding and delivering `Engine::cancel`
-/// exactly once — so no invocation and no native task is orphaned.
+/// M3-007-C/D + #1422: how serving ended and how connection tasks were
+/// accounted. `completed` counts connections that reached a terminal state
+/// during the drain budget window; `aborted` counts stragglers FORCE-ABORTED
+/// at budget expiry (M3-007-D): their tasks are aborted, which drops the
+/// in-flight handler futures — running each `CancelOnDrop` guard, settling
+/// the ownership binding and delivering `Engine::cancel` exactly once — so
+/// no invocation and no native task is orphaned. `reaped_while_serving`
+/// counts connection tasks reaped (#1422) while the server was still
+/// serving, BEFORE the shutdown signal — finished connections no longer
+/// linger in the task set until drain. Every admitted connection is
+/// accounted exactly once across the three counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ServeDrain {
     pub completed: usize,
     pub aborted: usize,
+    pub reaped_while_serving: u64,
 }
 
 /// Admission/body limits (RUN-005). Defaults per docs/specs/pack-format-v1.md.
@@ -255,6 +260,12 @@ struct Shared {
     queue: Arc<tokio::sync::Semaphore>,
     request_clock: AtomicU64,
     start_unix_ms: u64,
+    /// #1422 anti-retention gauges: connections admitted into the serve
+    /// task set, and connection tasks reaped (joined) DURING serving. The
+    /// difference is the live+unreaped task count; it must not grow with
+    /// cumulative connection churn.
+    connections_spawned: AtomicU64,
+    connections_reaped: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -271,12 +282,29 @@ impl HttpHost {
                 queue: Arc::new(tokio::sync::Semaphore::new(limits.max_queue.max(1))),
                 request_clock: AtomicU64::new(1),
                 start_unix_ms: now_unix_ms(),
+                connections_spawned: AtomicU64::new(0),
+                connections_reaped: AtomicU64::new(0),
             }),
         }
     }
 
     pub fn limits(&self) -> Limits {
         self.shared.limits
+    }
+
+    /// Cumulative accepted connections spawned into the serve task set
+    /// (#1422 observability).
+    pub fn connections_spawned(&self) -> u64 {
+        self.shared.connections_spawned.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative connection tasks reaped (joined) WHILE SERVING — before
+    /// any shutdown signal. Reaping during serving is what keeps retained
+    /// task state bounded under connection churn (#1422); connections that
+    /// finish during the drain wait are counted in `ServeDrain.completed`
+    /// instead, so the two counters never double-count.
+    pub fn connections_reaped(&self) -> u64 {
+        self.shared.connections_reaped.load(Ordering::Relaxed)
     }
 
     /// Returns the connection peer supplied by the accept loop. This API
@@ -291,10 +319,19 @@ impl HttpHost {
     /// M3-007-C: connection tasks are tracked; after the accept loop
     /// stops, in-flight work is ALLOWED to complete — the drain wait is
     /// bounded by `drain_budget` (ADR-0031 posture). Connections that
-    /// finish are counted; on budget expiry the stragglers are detached
-    /// (still running; process exit reclaims them) and counted, so the
-    /// caller can report both honestly. M3-007-D replaces the detach
-    /// with explicit abort-through-ownership and forced-abort reporting.
+    /// finish are counted; on budget expiry the stragglers are force-
+    /// aborted and counted (M3-007-D), so the caller can report both
+    /// honestly.
+    ///
+    /// #1422: completed connection tasks are reaped (joined) WHILE
+    /// SERVING, not only after shutdown. Tokio's `JoinSet` retains a task
+    /// entry for every spawned task until it is joined — spawning does not
+    /// reap — so joining only in the drain phase let finished-task entries
+    /// accumulate without bound under cumulative connection churn,
+    /// independent of `max_queue`. The serving-phase reap keeps retained
+    /// task state at the live-connection count; reaped-during-serving
+    /// connections are NOT part of `ServeDrain.completed` (drain-phase
+    /// accounting only).
     pub async fn serve<H, F>(
         self,
         listener: TcpListener,
@@ -308,6 +345,10 @@ impl HttpHost {
     {
         let handler = Arc::new(handler);
         let mut connections = tokio::task::JoinSet::new();
+        // Per-serve reap count for ServeDrain: the shared gauge is
+        // cumulative across serve() calls on a cloned host, so drain
+        // accounting tracks this call's reaps locally.
+        let mut reaped_while_serving: u64 = 0;
         // M3-007-C: hyper's graceful-shutdown watcher. When triggered it
         // closes IDLE keep-alive connections immediately and lets
         // IN-FLIGHT requests finish before their connection closes.
@@ -325,6 +366,7 @@ impl HttpHost {
                     let host = self.clone();
                     let handler = Arc::clone(&handler);
                     let watcher = graceful.watcher();
+                    self.shared.connections_spawned.fetch_add(1, Ordering::Relaxed);
                     connections.spawn(async move {
                         let io = TokioIo::new(stream);
                         let service = ReqService {
@@ -346,6 +388,17 @@ impl HttpHost {
                         }
                     });
                 }
+                // #1422: reap finished connection tasks during serving so
+                // completed entries cannot accumulate until shutdown. The
+                // branch is disabled while the set is empty; join_next is
+                // cancel-safe, and serving-phase reaps go to the gauge,
+                // never into drain accounting.
+                joined = connections.join_next(), if !connections.is_empty() => {
+                    if joined.is_some() {
+                        self.shared.connections_reaped.fetch_add(1, Ordering::Relaxed);
+                        reaped_while_serving += 1;
+                    }
+                }
             }
         }
         // M3-007-C/D: allow bounded in-flight completion. Idle
@@ -353,14 +406,40 @@ impl HttpHost {
         // is allowed to finish; stragglers that outlive the drain
         // budget are force-aborted (M3-007-D).
         let mut completed: usize = 0;
-        {
-            let wait = async {
-                graceful.shutdown().await;
-                while connections.join_next().await.is_some() {
-                    completed += 1;
+        let deadline = tokio::time::Instant::now() + drain_budget;
+        let graceful_wait = graceful.shutdown();
+        tokio::pin!(graceful_wait);
+        let mut graceful_done = false;
+        // Join connection tasks AS they finish during the drain window,
+        // concurrently with the graceful watcher wait. Awaiting the
+        // watchers first left normally-completed tasks unjoined in the
+        // set, so on budget expiry they were miscounted as aborted
+        // alongside the true stragglers.
+        let timed_out = loop {
+            if connections.is_empty() {
+                break false;
+            }
+            tokio::select! {
+                _ = &mut graceful_wait, if !graceful_done => {
+                    graceful_done = true;
                 }
-            };
-            if tokio::time::timeout(drain_budget, wait).await.is_err() {
+                joined = connections.join_next() => {
+                    if joined.is_some() {
+                        completed += 1;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    break true;
+                }
+            }
+        };
+        if timed_out {
+            // Collect any results that became ready at the deadline
+            // before classifying the remainder as stragglers.
+            while connections.try_join_next().is_some() {
+                completed += 1;
+            }
+            if !connections.is_empty() {
                 // M3-007-D: the budget fired with ACTIVE stragglers
                 // still open. Abort them THROUGH their tasks: tokio
                 // drops each connection future, which drops the in-flight
@@ -374,12 +453,17 @@ impl HttpHost {
                 // Reap without counting: aborted stragglers are reported
                 // as aborted, never as completed.
                 while connections.join_next().await.is_some() {}
-                return Ok(ServeDrain { completed, aborted });
+                return Ok(ServeDrain {
+                    completed,
+                    aborted,
+                    reaped_while_serving,
+                });
             }
         }
         Ok(ServeDrain {
             completed,
             aborted: 0,
+            reaped_while_serving,
         })
     }
 
