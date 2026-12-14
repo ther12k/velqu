@@ -4,8 +4,9 @@ Status: D3 APPROVED by Rizky 2026-12-15. Revised after Astra reviews
 (round 1 correctness 87/readiness 78 B1–B5/P1.1–P1.8; round 2
 correctness 93/readiness 87, residual R1–R3 + P1-A–P1-F; round 3
 correctness 96/readiness 92; round 4 correctness 97/readiness 94,
-residual P0 R2 reserved-ledger invariant closed below; R3
-scope-matched revalidation closed in round 3).
+residual P0 R2 reserved-ledger invariant closed below; round 5
+correctness 98/readiness 96, residual P0 runtime bound reduction
+closed below; R3 scope-matched revalidation closed in round 3).
 Local drafting only; based on PR #1436 head `a7c15f45` (pre-P0-merge
 master — rebase onto current master `232cf5eb` or later and revalidate
 gap analysis before implementation). No behavior in this document is
@@ -295,9 +296,25 @@ invariant (round-4 R2, at every linearization point):
   generations cannot multiply host-call parallelism past the cap.
 - The bound is never raised implicitly by replacement, recovery, or
   config reload at runtime; raising it is an explicit operator config
-  change, and lowering it below current live accounting only blocks
-  new admission/replacement until live falls under it (no forced
-  reclaim).
+  change. **Runtime bound reduction (round-5 P0):** a reduction is
+  **rejected or deferred** — never activated — while
+  `new_bound < aggregate_physical_live + aggregate_physical_reserved`;
+  activating it would break the invariant at that instant, and
+  "only blocks new admission" does not excuse a committed total above
+  the bound. The reduction may activate only once
+  `new_bound ≥ live + reserved`. Validation and activation are one
+  atomic step against the ledger (same synchronization as admission /
+  replacement reservation): no admission, replacement reservation, or
+  reserved→live conversion may linearize between checking
+  `new_bound ≥ live + reserved` and installing `new_bound`, and a
+  reduction racing a reservation for the last unit has exactly one
+  winner — either the reservation commits under the old bound and the
+  reduction defers, or the reduction activates first and the
+  reservation is judged against the new bound. A deferred reduction
+  is re-evaluated on ledger change (release/conversion), keeps the
+  old bound in force meanwhile, and surfaces an operator signal +
+  metric (`physical_bound_reduction_deferred`); it never forces
+  reclaim, cancellation, or eviction of live/reserved units to fit.
 
 Escalation: drain window (default 10s, configurable) → interrupt
 budget (default 2s) → logical settlement completes, generation marked
@@ -432,6 +449,7 @@ detached_work_live, generations_retired_live, generations_stuck,
 aggregate_physical_live, aggregate_physical_reserved,
 aggregate_physical_committed (= live + reserved), aggregate_physical_bound,
 aggregate_physical_headroom (= bound - committed), replacement_deferred_physical_capacity,
+physical_bound_reduction_deferred,
 shared-integrity latch cause scope + revalidation proof scope/result,
 delivery delivered vs suppressed_untrusted counts
 ```
@@ -517,6 +535,7 @@ their implementation phase, not deferred to the end.
 | Cancel before execution releases reservation exactly once | new `cancel_before_execution_releases_reservation` | P0 |
 | Admission vs replacement race last unit: one ledger winner | new `admission_replacement_last_unit_race` | P0 |
 | Replacement rejected/deferred at bound, resumes after predecessor releases | new `replacement_rejected_at_physical_bound` | P0 |
+| Bound reduction below live+reserved rejected/deferred, activates atomically once committed fits, race with reservation has one winner | new `physical_bound_reduction_with_outstanding_reservations` | P0 |
 | Detached work blocks admission at aggregate cap | new `detached_work_blocks_admission_at_cap` | P0 |
 | Deferred replacement does not consume restart budget | new `deferred_replacement_budget_untouched` | P1 |
 | Artifact proof does not clear ownership latch | new `ownership_latch_not_cleared_by_artifact_check` | P0 |
