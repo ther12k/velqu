@@ -9,10 +9,19 @@
  *   and accepted by the validator), never failed attempts.
  * - Latency percentiles describe full-body latency of successes;
  *   time-to-headers is reported separately and is not labelled TTFB.
- * - Each request has a per-request deadline enforced with AbortController
- *   cancellation. Requests still in flight at the measurement-window end
- *   are cancelled (category `cancelled`, distinct from `timeout`) so the
- *   window is a hard bound and late completions cannot leak into rates.
+ * - Each request has a per-request deadline. The AbortController timer is
+ *   only the cancellation mechanism; accounting uses the absolute deadline
+ *   timestamp, so a body completing after the deadline/window end is
+ *   timeout/cancelled even if the timer callback has not run yet.
+ *   Requests in flight at window end are `cancelled` (distinct from
+ *   `timeout`); a settlement guard at window end bounds shutdown even if
+ *   fetch ignores abort (late completion is ignored, never double-counted;
+ *   the worker stays occupied until then, so physical concurrency is not
+ *   exceeded). No hard real-time guarantee if the event loop is blocked.
+ * - Full-body latency ends when the body is fully read, before validation;
+ *   validator time/exceptions never change latency or transport category.
+ * - completionRps counts every terminal settlement (incl. cancelled), so
+ *   it equals attemptRps once outstanding reaches zero; goodput is primary.
  * - Warm-up runs before the window and is counted separately.
  */
 
@@ -74,43 +83,84 @@ export interface WarmMeasureResult {
   elapsedMs: number;
 }
 
-type AbortReason = "timeout" | "cancelled" | null;
+type Outcome = { category: TerminalCategory; headersUs: number | null; fullBodyUs: number | null };
 
 async function runOne(
-  cfg: Required<Pick<WarmMeasureConfig, "url" | "requestTimeoutMs">> & WarmMeasureConfig,
+  cfg: WarmMeasureConfig,
   windowEnd: number,
   now: () => number,
-): Promise<{ category: TerminalCategory; headersUs: number | null; fullBodyUs: number | null }> {
+): Promise<Outcome> {
   const fetchFn = cfg.fetchFn ?? ((url: string, init: { signal: AbortSignal }) => fetch(url, init));
   const start = now();
   const controller = new AbortController();
-  let reason: AbortReason = null;
   const timeoutAt = start + cfg.requestTimeoutMs;
   const abortAt = Math.min(timeoutAt, windowEnd);
-  const timer = setTimeout(() => {
-    reason = timeoutAt <= windowEnd ? "timeout" : "cancelled";
-    controller.abort();
-  }, Math.max(0, abortAt - start));
+  const deadlineCategory: TerminalCategory = timeoutAt <= windowEnd ? "timeout" : "cancelled";
+  let abortFired = false;
+  const expired = (at: number) => abortFired || at >= abortAt;
   let headersUs: number | null = null;
-  try {
-    const res = await fetchFn(cfg.url, { signal: controller.signal });
-    headersUs = (now() - start) * 1000;
-    const body = new Uint8Array(await res.arrayBuffer());
-    if (reason !== null) return { category: reason, headersUs, fullBodyUs: null };
-    if (res.status !== 200) return { category: "httpError", headersUs, fullBodyUs: null };
-    if (cfg.validateBody && !cfg.validateBody(body)) {
-      return { category: "validationError", headersUs, fullBodyUs: null };
+
+  const operation = (async (): Promise<Outcome> => {
+    try {
+      const res = await fetchFn(cfg.url, { signal: controller.signal });
+      headersUs = (now() - start) * 1000;
+      const body = new Uint8Array(await res.arrayBuffer());
+      const bodyEnd = now();
+      if (expired(bodyEnd)) return { category: deadlineCategory, headersUs, fullBodyUs: null };
+      if (res.status !== 200) return { category: "httpError", headersUs, fullBodyUs: null };
+      if (cfg.validateBody) {
+        let valid: boolean;
+        try {
+          valid = cfg.validateBody(body);
+        } catch {
+          return { category: "validationError", headersUs, fullBodyUs: null };
+        }
+        if (expired(now())) return { category: deadlineCategory, headersUs, fullBodyUs: null };
+        if (!valid) return { category: "validationError", headersUs, fullBodyUs: null };
+      }
+      return { category: "success", headersUs, fullBodyUs: (bodyEnd - start) * 1000 };
+    } catch {
+      if (expired(now())) return { category: deadlineCategory, headersUs, fullBodyUs: null };
+      return { category: "transportError", headersUs, fullBodyUs: null };
     }
-    return { category: "success", headersUs, fullBodyUs: (now() - start) * 1000 };
-  } catch {
-    if (reason !== null) return { category: reason, headersUs, fullBodyUs: null };
-    return { category: "transportError", headersUs, fullBodyUs: null };
+  })();
+  // Late settlement after the guard must not surface as unhandled rejection.
+  operation.catch(() => {});
+
+  let abortTimer: ReturnType<typeof setTimeout> | undefined;
+  let guardTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<Outcome>((resolve) => {
+        abortTimer = setTimeout(() => { abortFired = true; controller.abort(); }, Math.max(0, abortAt - start));
+        // Settlement guard at window end: bounds shutdown if fetch ignores
+        // abort. Worker remains occupied until then (concurrency preserved).
+        guardTimer = setTimeout(
+          () => resolve({ category: deadlineCategory, headersUs, fullBodyUs: null }),
+          Math.max(0, windowEnd - start),
+        );
+      }),
+    ]);
   } finally {
-    clearTimeout(timer);
+    clearTimeout(abortTimer);
+    clearTimeout(guardTimer);
+  }
+}
+
+function validateConfig(cfg: WarmMeasureConfig): void {
+  const posInt = (v: number) => Number.isSafeInteger(v) && v > 0;
+  const posFinite = (v: number) => Number.isFinite(v) && v > 0;
+  if (!posInt(cfg.concurrency)) throw new Error("concurrency must be a positive integer");
+  if (!posFinite(cfg.durationMs)) throw new Error("durationMs must be finite and positive");
+  if (!posFinite(cfg.requestTimeoutMs)) throw new Error("requestTimeoutMs must be finite and positive");
+  if (!(Number.isSafeInteger(cfg.warmupRequests) && cfg.warmupRequests >= 0)) {
+    throw new Error("warmupRequests must be a non-negative integer");
   }
 }
 
 export async function measureWarmLoad(cfg: WarmMeasureConfig): Promise<WarmMeasureResult> {
+  validateConfig(cfg);
   const now = cfg.now ?? (() => performance.now());
   const fetchFn = cfg.fetchFn ?? ((url: string, init: { signal: AbortSignal }) => fetch(url, init));
 

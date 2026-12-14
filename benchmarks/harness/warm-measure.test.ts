@@ -20,9 +20,10 @@ function accounting(r: Awaited<ReturnType<typeof measureWarmLoad>>) {
 test("100% success: goodput equals attempts, full-body latency recorded", async () => {
   const r = await measureWarmLoad({ ...base, fetchFn: async () => new Response("ok") });
   accounting(r);
-  expect(r.terminal.success).toBe(r.started);
-  expect(r.errors).toBe(0);
-  expect(r.goodputRps).toBe(r.attemptRps);
+  // Strict window bound: at most the final in-flight request is cancelled.
+  expect(r.terminal.success).toBeGreaterThanOrEqual(r.started - 1);
+  expect(r.terminal.cancelled).toBeLessThanOrEqual(1);
+  expect(r.errors).toBe(r.terminal.cancelled);
   expect(r.p50Us).not.toBeNull();
   expect(r.headersP50Us).not.toBeNull();
   expect(r.methodologyVersion).toBe("warm-v6-goodput-accounting");
@@ -46,7 +47,8 @@ test("transport error is its own category", async () => {
     fetchFn: async () => { throw new Error("connection refused"); },
   });
   accounting(r);
-  expect(r.terminal.transportError).toBe(r.started);
+  expect(r.terminal.transportError).toBeGreaterThanOrEqual(r.started - 1);
+  expect(r.terminal.cancelled).toBeLessThanOrEqual(1);
   expect(r.goodputRps).toBe(0);
   expect(r.p50Us).toBeNull();
 });
@@ -91,7 +93,8 @@ test("invalid body is validationError, not success", async () => {
     fetchFn: async () => new Response("garbage"),
   });
   accounting(r);
-  expect(r.terminal.validationError).toBe(r.started);
+  expect(r.terminal.validationError).toBeGreaterThanOrEqual(r.started - 1);
+  expect(r.terminal.cancelled).toBeLessThanOrEqual(1);
   expect(r.goodputRps).toBe(0);
 });
 
@@ -115,5 +118,66 @@ test("warm-up counted separately and excluded from rates", async () => {
   });
   accounting(r);
   expect(r.warmup).toEqual({ scheduled: 5, started: 5, success: 5, errors: 0 });
-  expect(r.terminal.success).toBe(r.started);
+  expect(r.terminal.success).toBeGreaterThanOrEqual(r.started - 1);
+});
+
+test("body completing after deadline is timeout even if timer callback lags (fake clock)", async () => {
+  let t = 0;
+  const r = await measureWarmLoad({
+    ...base, durationMs: 120, requestTimeoutMs: 50, now: () => t,
+    fetchFn: async () => { t += 200; return new Response("ok"); },
+  });
+  accounting(r);
+  expect(r.started).toBe(1);
+  expect(r.terminal.timeout).toBe(1);
+  expect(r.terminal.success).toBe(0);
+});
+
+test("body completing after window end is cancelled even if timer callback lags (fake clock)", async () => {
+  let t = 0;
+  const r = await measureWarmLoad({
+    ...base, durationMs: 120, requestTimeoutMs: 10_000, now: () => t,
+    fetchFn: async () => { t += 200; return new Response("ok"); },
+  });
+  accounting(r);
+  expect(r.terminal.cancelled).toBe(1);
+  expect(r.terminal.success).toBe(0);
+});
+
+test("validator exception is validationError, not transportError", async () => {
+  const r = await measureWarmLoad({
+    ...base,
+    validateBody: (body) => JSON.parse(new TextDecoder().decode(body)).ok === true,
+    fetchFn: async () => new Response("not json"),
+  });
+  accounting(r);
+  expect(r.terminal.validationError).toBeGreaterThanOrEqual(r.started - 1);
+  expect(r.terminal.transportError).toBe(0);
+});
+
+test("slow validator does not inflate full-body latency", async () => {
+  const r = await measureWarmLoad({
+    ...base, durationMs: 200,
+    validateBody: () => { const end = performance.now() + 30; while (performance.now() < end) {} return true; },
+    fetchFn: async () => new Response("ok"),
+  });
+  accounting(r);
+  expect(r.terminal.success).toBeGreaterThan(0);
+  expect(r.p50Us!).toBeLessThan(20_000);
+});
+
+test("fetch ignoring abort is bounded by window-end settlement guard", async () => {
+  const r = await measureWarmLoad({
+    ...base, durationMs: 150, requestTimeoutMs: 10_000,
+    fetchFn: async () => new Promise<Response>(() => {}),
+  });
+  accounting(r);
+  expect(r.terminal.cancelled).toBe(1);
+  expect(r.elapsedMs).toBeLessThan(1_000);
+});
+
+test("invalid configuration fails fast", async () => {
+  await expect(measureWarmLoad({ ...base, concurrency: 0, fetchFn: async () => new Response("ok") })).rejects.toThrow();
+  await expect(measureWarmLoad({ ...base, durationMs: Number.NaN, fetchFn: async () => new Response("ok") })).rejects.toThrow();
+  await expect(measureWarmLoad({ ...base, warmupRequests: -1, fetchFn: async () => new Response("ok") })).rejects.toThrow();
 });
