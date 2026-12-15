@@ -51,6 +51,10 @@ http-body-util = { workspace = true }
 # the pinned outbound connector; version pinned by the workspace lockfile.
 tower-service = "0.3"
 
+[target.'cfg(unix)'.dependencies]
+# Dedicated OS signal thread (sigwait) independent of the Tokio pool.
+libc = "0.2"
+
 [dev-dependencies]
 q-capabilities = { workspace = true }
 q-engine = { workspace = true }

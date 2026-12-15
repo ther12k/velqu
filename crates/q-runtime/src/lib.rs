@@ -338,7 +338,7 @@ pub fn exit_for_incomplete_shutdown(outcome: ShutdownOutcome) -> ! {
 /// boundary and async cancellation would never be requested
 /// (pre-armed interrupt reaches only synchronous JS). The same
 /// applies to the startup `ready` line, which is emitted after
-/// the signal task is registered: a blocking write there would
+/// the signal thread is registered: a blocking write there would
 /// stall the main future before it ever reaches `serve`, so the
 /// published shutdown plan would never be acted on and no
 /// watchdog would exist yet. Spawn failure drops the line;
@@ -360,24 +360,71 @@ where
         .is_ok()
 }
 
-/// Register SIGTERM/SIGINT streams. Creation installs the OS
-/// signal handler synchronously (tokio signal driver), so the
-/// caller must run this BEFORE publishing `ready` or spawning
-/// the watcher task — otherwise a signal in that window keeps
-/// its default disposition and kills the process undrained.
-/// Must be called inside the tokio runtime.
+/// Block SIGTERM/SIGINT in the calling thread. `run` calls this
+/// before creating the Tokio runtime or any worker, so every
+/// thread spawned afterwards inherits the blocked mask and the
+/// signals can only be consumed by the dedicated `sigwait`
+/// thread below — never by a Tokio task (a starved pool would
+/// never schedule it, and the watchdog would never arm) and
+/// never by the default disposition (undrained kill). A signal
+/// arriving during startup stays pending and is consumed as
+/// soon as the signal thread waits.
 #[cfg(unix)]
-fn register_shutdown_signals() -> (tokio::signal::unix::Signal, tokio::signal::unix::Signal) {
-    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("SIGTERM handler");
-    let int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-        .expect("SIGINT handler");
-    (term, int)
+pub fn block_shutdown_signals() {
+    // SAFETY: sigset_t is plain data; pthread_sigmask with a
+    // valid set and null oldset is thread-safe.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        assert_eq!(rc, 0, "pthread_sigmask(SIG_BLOCK) failed: {rc}");
+    }
+}
+
+/// Spawn the dedicated OS signal thread: `sigwait` for
+/// SIGTERM/SIGINT (blocked everywhere by
+/// [`block_shutdown_signals`]), then run `on_signal` on that
+/// thread. Independent of the Tokio pool by construction — a
+/// fully starved runtime cannot delay signal handling or the
+/// watchdog arming `on_signal` performs first. Returns `false`
+/// if the thread could not spawn; the caller must fail startup
+/// rather than serve with no bounded-shutdown path.
+#[cfg(unix)]
+pub fn spawn_shutdown_signal_thread<F>(on_signal: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("velqu-signal".into())
+        .spawn(move || {
+            // SAFETY: same sigset construction as
+            // block_shutdown_signals; sigwait on blocked signals
+            // is the documented synchronous consumption path.
+            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::sigaddset(&mut set, libc::SIGINT);
+            }
+            let mut sig: libc::c_int = 0;
+            let rc = unsafe { libc::sigwait(&set, &mut sig) };
+            if rc == 0 {
+                on_signal();
+            }
+        })
+        .is_ok()
 }
 
 /// Run the server to completion; returns the process exit code.
 #[allow(clippy::needless_return)]
 pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
+    // Block shutdown signals before ANY thread (Tokio workers,
+    // engine workers) exists, so they all inherit the mask and
+    // only the dedicated sigwait thread consumes SIGTERM/SIGINT.
+    #[cfg(unix)]
+    block_shutdown_signals();
     let t0 = Instant::now();
     let mut stages: Vec<(String, f64)> = Vec::new();
 
@@ -672,7 +719,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         stages.push(("listen".into(), t.elapsed().as_secs_f64() * 1000.0));
 
         let host = HttpHost::new(limits);
-        // Spec B3: ONE trusted shutdown plan. The signal task
+        // Spec B3: ONE trusted shutdown plan. The signal thread
         // captures a single start instant and publishes the plan;
         // the coordinator deadlines, the T+drain interrupt request,
         // the host's hard T+drain+interrupt abort deadline, and the
@@ -683,7 +730,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             tokio::sync::watch::channel(None::<q_capabilities::ShutdownPlan>);
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None::<Instant>);
 
-        // Health + drain gate exist BEFORE the signal task so the
+        // Health + drain gate exist BEFORE the signal thread so the
         // signal handler itself can linearize drain (coordinator
         // latch + gate flip) BEFORE notifying the HTTP host.
         // Otherwise the host stops accepting while keep-alive
@@ -697,35 +744,34 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         ));
         let drain_gate = Arc::new(q_capabilities::DrainGate::new());
 
-        // SIGTERM/SIGINT → graceful shutdown (RUN-008).
-        // Register the signal streams SYNCHRONOUSLY here, before
-        // spawning the watcher and before the ready line below:
-        // tokio installs the OS handler at stream creation, so a
-        // signal arriving after this point is captured for the
-        // bounded drain. Registering inside the spawned task
-        // left a window where `ready` was published but SIGTERM
-        // still had its default disposition and killed the
-        // process with no drain at all.
-        #[cfg(unix)]
-        let (mut term_signal, mut int_signal) = register_shutdown_signals();
+        // SIGTERM/SIGINT → graceful shutdown (RUN-008), handled
+        // on a dedicated OS thread (sigwait; signals were blocked
+        // in run() before any worker existed), spawned
+        // SYNCHRONOUSLY here before the ready line. A Tokio task
+        // was not enough: a pool starved before SIGTERM would
+        // never schedule it, so the watchdog never armed and the
+        // bound it claims never existed.
         let sig_plan_tx = _plan_tx.clone();
         let sig_tx = _shutdown_tx.clone();
         let sig_health = Arc::clone(&health);
         let sig_drain_gate = Arc::clone(&drain_gate);
-        tokio::spawn(async move {
-            #[cfg(unix)]
-            {
-                tokio::select! {
-                    _ = term_signal.recv() => {}
-                    _ = int_signal.recv() => {}
-                }
-            }
+        let on_signal = move || {
             let plan = q_capabilities::ShutdownPlan::start_now(drain_config);
+            // Arm the process watchdog FIRST, before any lock:
+            // begin_drain takes the coordinator mutex, which a
+            // stuck cleanup path may hold — the watchdog must
+            // already exist before this thread can block on it.
+            // If every Tokio worker then sticks before the force
+            // boundary, the host abort timer and reap cap never
+            // run, but this OS thread still exits the process
+            // incomplete at the total cleanup bound. Normal
+            // completion exits first.
+            let _ = arm_shutdown_watchdog(plan);
             // Linearize drain BEFORE any shutdown notification:
             // coordinator admission/readiness and the drain gate
-            // refuse new work from this instant, in this task, not
-            // whenever the drain driver is next scheduled. Only
-            // then publish the plan and notify the HTTP host.
+            // refuse new work from this instant, in this thread,
+            // not whenever the drain driver is next scheduled.
+            // Only then publish the plan and notify the HTTP host.
             sig_health.begin_drain(plan);
             sig_drain_gate.begin();
             // Pre-arm the worker interrupt deadline NOW, at signal
@@ -737,16 +783,19 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // no new work admits after drain begins, so the armed
             // deadline cannot hit post-drain work.
             sig_health.request_worker_interrupt(plan.interrupt_at());
-            // Pre-arm the process watchdog NOW, before publishing
-            // the plan to the host: if every Tokio worker then
-            // sticks before the force boundary, the host abort
-            // timer and reap cap never run, but this OS thread
-            // still exits the process incomplete at the total
-            // cleanup bound. Normal completion exits first.
-            let _ = arm_shutdown_watchdog(plan);
             let _ = sig_plan_tx.send(Some(plan));
             let _ = sig_tx.send(Some(plan.force_at()));
-        });
+        };
+        #[cfg(unix)]
+        if !spawn_shutdown_signal_thread(on_signal) {
+            eprintln!(
+                "{}",
+                serde_json::json!({"level":"error","event":"startup.rejected","stage":"signal.thread","error":"could not spawn shutdown signal thread"})
+            );
+            return 2;
+        }
+        #[cfg(not(unix))]
+        tokio::spawn(async move { on_signal() });
 
         let mode = match source {
             PackSource::Path(_) => "shared",
@@ -778,7 +827,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 .collect::<Vec<_>>(),
             "bundleEvalMs": load_stats.eval_ms,
         });
-        // Detached, never a blocking println!: the signal task is
+        // Detached, never a blocking println!: the signal thread is
         // already registered above, so an undrained stdout pipe
         // must not stall this future before it reaches serve() —
         // the shutdown plan would be published but never acted
@@ -860,7 +909,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // M3-007-A + #1423: fleet size passed to invocation ownership
             // so each invocation binds to its owning worker index.
             ownership: q_capabilities::InvocationOwnership::with_workers(startup_workers, 65_536),
-            // M3-007-B: starts Serving; flipped once by the signal task below.
+            // M3-007-B: starts Serving; flipped once by the signal thread below.
             drain_gate,
             // M3-008-C: per-reason load-shed counters, rendered in the
             // shutdown report.
@@ -905,7 +954,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     return;
                 }
             };
-            // Idempotent: the signal task already linearized
+            // Idempotent: the signal thread already linearized
             // drain before notifying the host; this driver only
             // walks the plan boundaries and logs drain.begin once.
             drain_state.health.begin_drain(plan);
@@ -1421,20 +1470,5 @@ mod detached_log_tests {
             super::SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE,
             Duration::from_secs(13)
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn shutdown_signals_register_synchronously_without_spawn() {
-        // Registration must complete on the caller's thread,
-        // before `ready` is published — not whenever a spawned
-        // watcher task happens to be scheduled. Creating the
-        // streams here (no spawn, no await of recv) is the
-        // ordering `run` relies on.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (_term, _int) = rt.block_on(async { super::register_shutdown_signals() });
     }
 }

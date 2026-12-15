@@ -553,3 +553,80 @@ fn prearmed_watchdog_exits_starved_process_bounded() {
         started.elapsed()
     );
 }
+
+const STARVED_SIGNAL_CHILD_ENV: &str = "VELQU_SHUTDOWN_STARVED_SIGNAL_CHILD";
+
+/// Regression (Dot P2, #1453): the watchdog must arm even when
+/// the Tokio pool is starved BEFORE SIGTERM arrives and the
+/// drain lock is contended. Child mirrors production ordering:
+/// block signals, spawn the dedicated sigwait thread whose
+/// callback arms the watchdog FIRST and then blocks forever
+/// (contended coordinator lock), and block the main thread
+/// (starved runtime — nothing else can run). Parent sends
+/// SIGTERM and asserts bounded exit EXIT_SHUTDOWN_INCOMPLETE:
+/// proof the signal was consumed and the watchdog armed without
+/// any Tokio task being scheduled.
+#[cfg(unix)]
+#[test]
+fn signal_thread_arms_watchdog_under_starvation() {
+    if std::env::var_os(STARVED_SIGNAL_CHILD_ENV).is_some() {
+        velqu_runtime::block_shutdown_signals();
+        let spawned = velqu_runtime::spawn_shutdown_signal_thread(|| {
+            // Backdated plan compresses force+13s to ~300ms,
+            // same trick as the pre-armed watchdog test.
+            let plan = q_capabilities::ShutdownPlan::new(
+                Instant::now() - Duration::from_millis(12_700),
+                q_capabilities::DrainConfig::new(0, 0),
+            );
+            assert!(velqu_runtime::arm_shutdown_watchdog(plan));
+            // Contended drain lock: never returns.
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        assert!(spawned, "signal thread spawns");
+        // Starved runtime: main thread never runs shutdown work.
+        std::thread::sleep(Duration::from_secs(30));
+        std::process::exit(0);
+    }
+    let exe = std::env::current_exe().expect("current exe");
+    let started = Instant::now();
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "signal_thread_arms_watchdog_under_starvation",
+            "--nocapture",
+        ])
+        .env(STARVED_SIGNAL_CHILD_ENV, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+    // Let the child block signals + spawn the sigwait thread.
+    std::thread::sleep(Duration::from_millis(500));
+    // SAFETY: child pid from a live Child handle.
+    let rc = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert_eq!(rc, 0, "SIGTERM delivered");
+    let bound = Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => break status,
+            None => {
+                if started.elapsed() > bound {
+                    let _ = child.kill();
+                    panic!(
+                        "starved-signal child exceeded {bound:?} — \
+                         watchdog did not arm/fire without Tokio"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    assert_eq!(
+        status.code(),
+        Some(EXIT_SHUTDOWN_INCOMPLETE),
+        "watchdog exit is incomplete, never 0 or signal-killed"
+    );
+    assert!(started.elapsed() < bound);
+}
