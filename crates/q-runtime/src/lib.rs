@@ -900,15 +900,23 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 .request_worker_interrupt(plan.interrupt_at());
             // Async-pending work: cancel through ownership. Never
             // block on an engine mutex — try_lock, retrying missed
-            // cancels until the force boundary.
+            // cancels until the force boundary. Delivery is claimed
+            // exactly once per invocation (ownership claim gate
+            // shared with the connection-drop guard and the
+            // outer-timeout notify): claim only once the engine
+            // lock is held, so a missed lock never consumes the
+            // claim, and an already-claimed invocation is not
+            // re-cancelled when its guard later drops.
             let mut missed: Vec<(u64, usize)> = Vec::new();
             let mut cancel_requested: u64 = 0;
             for (id, worker) in drain_state.ownership.snapshot() {
                 match drain_state.engines.get(worker) {
                     Some(engine) => match engine.try_lock() {
                         Ok(mut eng) => {
-                            eng.cancel(id);
-                            cancel_requested += 1;
+                            if drain_state.ownership.claim_cancel_on(id, worker) {
+                                eng.cancel(id);
+                                cancel_requested += 1;
+                            }
                         }
                         Err(_) => missed.push((id, worker)),
                     },
@@ -924,8 +932,10 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                         .and_then(|engine| engine.try_lock().ok())
                     {
                         Some(mut eng) => {
-                            eng.cancel(*id);
-                            cancel_requested += 1;
+                            if drain_state.ownership.claim_cancel_on(*id, *worker) {
+                                eng.cancel(*id);
+                                cancel_requested += 1;
+                            }
                             false
                         }
                         None => true,
@@ -980,7 +990,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         let (
             drain_completed,
             drain_reaped,
-            mut drain_aborted,
+            drain_aborted,
             connection_cleanup_complete,
             connection_cleanup_unfinished,
             connection_cleanup_failed,
@@ -998,11 +1008,16 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         // M3-007-D: defensive ownership sweep. Every aborted connection's
         // CancelOnDrop guard already settled its binding during the
         // abort; anything still live here would be a leaked cancel path.
-        // Settle it and count it as a forced abort — the report never
-        // hides an invocation and never shows a phantom orphan.
+        // Settle it and count it SEPARATELY as swept invocations:
+        // `drain.aborted` counts aborted CONNECTIONS, and adding
+        // invocation bindings into it mixes units and can
+        // double-count one straggler (connection + its invocation).
+        // The report never hides an invocation and never shows a
+        // phantom orphan.
+        let mut swept_invocations: u64 = 0;
         for (id, _worker) in state.ownership.snapshot() {
             state.ownership.settle(id);
-            drain_aborted += 1;
+            swept_invocations += 1;
         }
         // Phase 3: final coordinator poll. If work is still
         // logically pending (stuck handler whose connection is
@@ -1017,8 +1032,10 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 tokio::time::sleep_until(tokio::time::Instant::from_std(plan.force_at())).await;
             }
         }
-        let coordinator_drain = state.health.poll_drain();
-        let integrity_latch = state.health.integrity_latch();
+        // Force-settle at the plan boundary before teardown; the
+        // REPORTED drain facts are re-polled after teardown (see
+        // snapshotBoundary), so this snapshot is not emitted.
+        let _pre_teardown_drain = state.health.poll_drain();
 
         // M28-009-C: quiescence includes the outbound pool. Drain the
         // shared fetch pool within the shutdown budget (ADR-0031
@@ -1134,6 +1151,16 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // every admission reached a terminal transition.
             let ownership = state.ownership.stats();
             let teardown_complete = incomplete_workers.is_empty();
+            // Sampling boundary for the coordinator drain facts in
+            // the report below: re-poll AFTER engine teardown, so
+            // physicalLive / stuckGenerations / logicalPending
+            // reflect worker acks that landed during teardown
+            // instead of the pre-teardown snapshot. The report
+            // names this boundary explicitly
+            // (`drain.snapshotBoundary`); `shutdown.complete`
+            // never presents pre-teardown numbers as final.
+            let report_drain = state.health.poll_drain();
+            let integrity_latch = state.health.integrity_latch();
             // Bounded shutdown covers EVERY incomplete kind:
             // logical settlement, engine teardown, and connection
             // cleanup are separate facts, and any one unfinished
@@ -1143,7 +1170,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // exit-0 predicate directly, not inferred from the
             // other facts.
             let outcome = ShutdownOutcome {
-                logical_pending: coordinator_drain.logical_pending,
+                logical_pending: report_drain.logical_pending,
                 engine_complete: teardown_complete,
                 connection_cleanup_complete,
                 connection_cleanup_unfinished,
@@ -1172,15 +1199,20 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     "completed": drain_completed,
                     "aborted": drain_aborted,
                     "reapedWhileServing": drain_reaped,
+                    // Invocation bindings settled by the defensive
+                    // sweep — a different unit from aborted
+                    // connections above, never added into it.
+                    "sweptInvocations": swept_invocations,
                     // Packet 2 Phase 3 coordinator accounting:
                     // logical settlement vs physical charge are
                     // separate facts (spec B3).
-                    "coordinatorPhase": coordinator_drain.phase.as_str(),
-                    "logicalPending": coordinator_drain.logical_pending,
-                    "physicalLive": coordinator_drain.physical_live,
-                    "coordinatorCompleted": coordinator_drain.completed,
-                    "coordinatorAborted": coordinator_drain.aborted,
-                    "stuckGenerations": coordinator_drain.stuck_generations,
+                    "snapshotBoundary": "after-engine-teardown",
+                    "coordinatorPhase": report_drain.phase.as_str(),
+                    "logicalPending": report_drain.logical_pending,
+                    "physicalLive": report_drain.physical_live,
+                    "coordinatorCompleted": report_drain.completed,
+                    "coordinatorAborted": report_drain.aborted,
+                    "stuckGenerations": report_drain.stuck_generations,
                 },
                 "sharedIntegrity": integrity_latch.as_ref().map(|latch| serde_json::json!({
                     "epoch": latch.epoch,

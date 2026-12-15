@@ -299,7 +299,22 @@ delivery, so a blocked stdout may truncate the report while the
 exit code stays truthful. The bounded worker join likewise
 carries its completion timestamp and fails closed when it cannot
 prove completion by the teardown deadline (including an
-already-expired deadline). Detector/operator wiring for the
+already-expired deadline). Coordinator drain classification runs
+on a nanosecond clock derived from the plan's single start
+instant, so flooring the plan start to whole milliseconds can
+never arm interrupt marking before the precise interrupt
+`Instant` the worker/HTTP paths use (snapshot fields report ms).
+Cancel delivery is claimed exactly once per invocation through
+the ownership registry — shutdown driver, connection-drop guard,
+and outer-timeout notify share one claim gate, so no
+interleaving delivers cancel twice. Report units stay separate:
+`drain.aborted` counts aborted connections, defensive-sweep
+invocation bindings are reported as `drain.sweptInvocations`
+(never folded into the connection count), and coordinator drain
+facts in `shutdown.complete` are sampled after engine teardown
+(`drain.snapshotBoundary: "after-engine-teardown"`), so worker
+acks landing during teardown are reflected instead of a stale
+pre-teardown snapshot. Detector/operator wiring for the
 shared-integrity latch remains unimplemented; no
 production-readiness claim follows from this contract.
 

@@ -944,9 +944,14 @@ struct LatchRecord {
 }
 
 struct DrainRecord {
-    started_at_ms: u64,
-    drain_deadline_ms: u64,
-    logical_deadline_ms: u64,
+    // Nanosecond deadlines: the coordinator classification
+    // boundary must never precede the plan's precise interrupt /
+    // force `Instant` (millisecond flooring of the plan start
+    // armed interrupt marking up to <1ms early). Snapshot fields
+    // report these floored to ms; classification uses ns.
+    started_at_ns: u64,
+    drain_deadline_ns: u64,
+    logical_deadline_ns: u64,
     phase: DrainPhase,
     interrupt_armed: bool,
     completed: u64,
@@ -1050,11 +1055,21 @@ impl CoordinatorInner {
         u64::try_from(instant.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX)
     }
 
+    fn now_ns(&self) -> u64 {
+        self.ns_at(std::time::Instant::now())
+    }
+
+    /// Nanosecond clock for drain classification: no flooring
+    /// below the plan's precise boundary instants.
+    fn ns_at(&self, instant: std::time::Instant) -> u64 {
+        u64::try_from(instant.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX)
+    }
+
     /// Drain expiry under the coordinator mutex (caller holds it):
     /// interrupt arming + marking at drain expiry, forced logical
     /// settlement at drain + interrupt expiry.
-    fn poll_drain_locked(&mut self, now_ms: u64) -> DrainSnapshot {
-        self.advance_drain_locked(now_ms);
+    fn poll_drain_locked(&mut self, now_ns: u64) -> DrainSnapshot {
+        self.advance_drain_locked(now_ns);
         self.drain_snapshot()
     }
 
@@ -1063,12 +1078,12 @@ impl CoordinatorInner {
     /// scans records for stuck generations, and doing that per
     /// settlement during the interrupt budget is O(N^2) under
     /// the coordinator mutex.
-    fn advance_drain_locked(&mut self, now_ms: u64) {
+    fn advance_drain_locked(&mut self, now_ns: u64) {
         let (drain_deadline, logical_deadline, settled, armed) = match &self.drain {
             None => return,
             Some(d) => (
-                d.drain_deadline_ms,
-                d.logical_deadline_ms,
+                d.drain_deadline_ns,
+                d.logical_deadline_ns,
                 d.phase == DrainPhase::LogicalSettled,
                 d.interrupt_armed,
             ),
@@ -1076,7 +1091,7 @@ impl CoordinatorInner {
         if settled {
             return;
         }
-        if now_ms >= drain_deadline && !armed {
+        if now_ns >= drain_deadline && !armed {
             // Interrupt boundary crossed: every still-unsettled
             // invocation gets worker interruption requested by the
             // shutdown driver; mark it here, under the same lock,
@@ -1095,7 +1110,7 @@ impl CoordinatorInner {
                 d.interrupt_armed = true;
             }
         }
-        if now_ms >= logical_deadline {
+        if now_ns >= logical_deadline {
             let stuck: Vec<u64> = self
                 .records
                 .iter()
@@ -1134,9 +1149,12 @@ impl CoordinatorInner {
         };
         DrainSnapshot {
             phase: self.drain.as_ref().map_or(DrainPhase::Serving, |d| d.phase),
-            started_at_ms: self.drain.as_ref().map(|d| d.started_at_ms),
-            drain_deadline_ms: self.drain.as_ref().map(|d| d.drain_deadline_ms),
-            logical_deadline_ms: self.drain.as_ref().map(|d| d.logical_deadline_ms),
+            started_at_ms: self.drain.as_ref().map(|d| d.started_at_ns / 1_000_000),
+            drain_deadline_ms: self.drain.as_ref().map(|d| d.drain_deadline_ns / 1_000_000),
+            logical_deadline_ms: self
+                .drain
+                .as_ref()
+                .map(|d| d.logical_deadline_ns / 1_000_000),
             logical_pending: self.logical_pending(),
             physical_live: self.live,
             completed: self.drain.as_ref().map_or(0, |d| d.completed),
@@ -1150,7 +1168,7 @@ impl CoordinatorInner {
     /// shutdown signal. Shutdown dominates every non-Stopped
     /// worker (recovery abandoned). With nothing pending, logical
     /// drain is already settled.
-    fn begin_drain_locked(&mut self, now_ms: u64) -> DrainSnapshot {
+    fn begin_drain_locked(&mut self, now_ns: u64) -> DrainSnapshot {
         if self.drain.is_some() {
             return self.drain_snapshot();
         }
@@ -1158,9 +1176,11 @@ impl CoordinatorInner {
             record.pending_at_drain = record.terminal.is_none();
         }
         self.drain = Some(DrainRecord {
-            started_at_ms: now_ms,
-            drain_deadline_ms: now_ms.saturating_add(self.drain_config.drain_window_ms),
-            logical_deadline_ms: now_ms.saturating_add(self.drain_config.total_ms()),
+            started_at_ns: now_ns,
+            drain_deadline_ns: now_ns
+                .saturating_add(self.drain_config.drain_window_ms.saturating_mul(1_000_000)),
+            logical_deadline_ns: now_ns
+                .saturating_add(self.drain_config.total_ms().saturating_mul(1_000_000)),
             phase: DrainPhase::Draining,
             interrupt_armed: false,
             completed: 0,
@@ -1432,7 +1452,7 @@ impl AdmissionCoordinator {
             // Shutdown is fleet-wide (spec precedence): it begins
             // the bounded drain for every worker, never just one
             // slot, and never extends an existing deadline.
-            let now = g.now_ms();
+            let now = g.now_ns();
             g.begin_drain_locked(now);
         }
         match g.slots.get(idx) {
@@ -1484,15 +1504,18 @@ impl AdmissionCoordinator {
     /// `begin_drain` anchored at an explicit monotonic instant.
     pub fn begin_drain_at_instant(&self, started_at: std::time::Instant) -> DrainSnapshot {
         let mut g = self.inner.lock().unwrap();
-        let now_ms = g.ms_at(started_at);
-        g.begin_drain_locked(now_ms)
+        let now_ns = g.ns_at(started_at);
+        g.begin_drain_locked(now_ns)
     }
 
     /// `begin_drain` on an injectable monotonic millisecond
     /// clock (deterministic temporal tests, spec acceptance
     /// matrix).
     pub fn begin_drain_at(&self, now_ms: u64) -> DrainSnapshot {
-        self.inner.lock().unwrap().begin_drain_locked(now_ms)
+        self.inner
+            .lock()
+            .unwrap()
+            .begin_drain_locked(now_ms.saturating_mul(1_000_000))
     }
 
     /// Advance the drain state machine to `now_ms`: arm the
@@ -1507,13 +1530,13 @@ impl AdmissionCoordinator {
     /// work stay charged until their worker terminal ack.
     pub fn poll_drain_at(&self, now_ms: u64) -> DrainSnapshot {
         let mut g = self.inner.lock().unwrap();
-        g.poll_drain_locked(now_ms)
+        g.poll_drain_locked(now_ms.saturating_mul(1_000_000))
     }
 
     pub fn poll_drain_at_instant(&self, now: std::time::Instant) -> DrainSnapshot {
         let mut g = self.inner.lock().unwrap();
-        let now_ms = g.ms_at(now);
-        g.poll_drain_locked(now_ms)
+        let now_ns = g.ns_at(now);
+        g.poll_drain_locked(now_ns)
     }
 
     pub fn poll_drain(&self) -> DrainSnapshot {
@@ -1758,7 +1781,7 @@ impl AdmissionCoordinator {
         outcome: TerminalOutcome,
     ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
         let mut g = self.inner.lock().unwrap();
-        let now = g.now_ms();
+        let now = g.now_ns();
         g.advance_drain_locked(now);
         g.settle_record_locked(admission_id, outcome, SettleKind::Completed)
     }
@@ -1774,7 +1797,7 @@ impl AdmissionCoordinator {
         outcome: TerminalOutcome,
     ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
         let mut g = self.inner.lock().unwrap();
-        let now = g.now_ms();
+        let now = g.now_ns();
         g.advance_drain_locked(now);
         g.settle_record_locked(admission_id, outcome, SettleKind::Aborted)
     }
@@ -1791,7 +1814,7 @@ impl AdmissionCoordinator {
         now_ms: u64,
     ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
         let mut g = self.inner.lock().unwrap();
-        g.advance_drain_locked(now_ms);
+        g.advance_drain_locked(now_ms.saturating_mul(1_000_000));
         g.settle_record_locked(admission_id, outcome, SettleKind::Completed)
     }
 
@@ -1804,7 +1827,7 @@ impl AdmissionCoordinator {
         // Expiry linearizes before publication too: a result
         // settled/published after the logical deadline without
         // an intervening poll is drain-aborted, never delivered.
-        let now = g.now_ms();
+        let now = g.now_ns();
         g.advance_drain_locked(now);
         let latched = g.latched();
         let mut count_delivered = false;
@@ -1892,7 +1915,7 @@ impl AdmissionCoordinator {
             }
         }
         if draining {
-            let now = g.now_ms();
+            let now = g.now_ns();
             g.begin_drain_locked(now);
         }
     }
@@ -3619,6 +3642,12 @@ mod tests {
         // even after revalidation reopens admission.
         let c = AdmissionCoordinator::new(1, 10);
         let queued = c.admit(1).unwrap();
+        // Second queued admission: deliberately NOT started until
+        // after revalidation reopens admission. Its first-ever
+        // start must still fail — the latch-settled outcome, not
+        // an earlier start rejection unwinding the reservation,
+        // is what fences it.
+        let queued_untouched = c.admit(2).unwrap();
         let latch = c.latch_shared_integrity_at(IntegrityCauseScope::ArtifactIdentity, "pack", 0);
         assert_eq!(
             queued.snapshot().unwrap().terminal,
@@ -3646,6 +3675,13 @@ mod tests {
         // The reservation was unwound by the first start rejection;
         // a second start attempt still cannot dispatch it.
         assert!(queued.start().is_err());
+        // First-ever start AFTER reopen: still fenced by the
+        // latch-committed terminal outcome.
+        assert_eq!(
+            queued_untouched.start(),
+            Err(AdmissionRejection::SharedIntegrity),
+            "first start after reopen must not dispatch latch-settled work"
+        );
         assert_eq!(c.ledger().live, 0, "never dispatched");
         assert_eq!(c.ledger().committed(), 0);
     }
@@ -3678,10 +3714,12 @@ mod tests {
             snap.logical_deadline_ms.unwrap() - snap.started_at_ms.unwrap(),
             12_000
         );
-        // Just before the interrupt boundary: still draining,
-        // not interrupt-marked.
+        // One microsecond before the precise interrupt boundary:
+        // still draining, not interrupt-marked. Coordinator
+        // classification is nanosecond-based, so flooring the
+        // plan start to whole milliseconds cannot arm it early.
         let snap =
-            c.poll_drain_at_instant(plan.interrupt_at() - std::time::Duration::from_millis(1));
+            c.poll_drain_at_instant(plan.interrupt_at() - std::time::Duration::from_micros(1));
         assert_eq!(snap.phase, DrainPhase::Draining);
         assert!(!a.snapshot().unwrap().interrupt_requested);
         // At the boundary the phase arms and the stuck invocation

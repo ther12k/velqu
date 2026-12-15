@@ -73,6 +73,12 @@ pub enum SettleError {
 struct OwnershipRecord {
     owner: InvocationOwner,
     settlement: TerminalSettlement,
+    /// Cancel delivery claimed exactly once across every path
+    /// that can request it (shutdown driver, connection-drop
+    /// guard, outer-timeout notify): the first claim wins and
+    /// delivers; later paths observe the claim and must not
+    /// re-deliver cancel to the engine.
+    cancel_claimed: bool,
 }
 
 struct OwnershipInner {
@@ -180,6 +186,7 @@ impl InvocationOwnership {
             OwnershipRecord {
                 owner,
                 settlement: TerminalSettlement::new(),
+                cancel_claimed: false,
             },
         );
         g.registered = g.registered.saturating_add(1);
@@ -259,6 +266,57 @@ impl InvocationOwnership {
         let _ = record.settlement.try_settle(TerminalOutcome::Failure);
         g.settled = g.settled.saturating_add(1);
         Some(record.owner.identity.worker_index)
+    }
+
+    /// Claim the single cancel delivery for `id`: `Some(worker)`
+    /// for the first claim on a live binding, `None` if cancel
+    /// was already claimed or the binding is settled/unknown.
+    /// Callers deliver cancel only on `Some` — this is the
+    /// exactly-once gate shared by the shutdown driver, the
+    /// connection-drop guard, and the outer-timeout notify, so
+    /// no interleaving delivers cancel twice. A claim consumed
+    /// by a path that then loses the terminal settlement race
+    /// is harmless: the outcome already linearized and no
+    /// cancel is owed.
+    pub fn claim_cancel(&self, id: u64) -> Option<usize> {
+        let mut g = self.inner.lock().unwrap();
+        let record = g.owners.get_mut(&id)?;
+        if record.cancel_claimed {
+            return None;
+        }
+        record.cancel_claimed = true;
+        Some(record.owner.identity.worker_index)
+    }
+
+    /// `claim_cancel` fenced to the expected owning worker: a
+    /// snapshot taken before an id was settled and re-tracked to
+    /// a different worker must not consume the new binding's
+    /// claim. Mismatch returns `None` and leaves the claim live.
+    pub fn claim_cancel_on(&self, id: u64, worker: usize) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.owners.get_mut(&id) {
+            Some(record)
+                if record.owner.identity.worker_index == worker && !record.cancel_claimed =>
+            {
+                record.cancel_claimed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Generation-fenced `claim_cancel`: only the recorded owner
+    /// may claim; a stale generation gets `None` and the live
+    /// binding's claim survives for its real owner.
+    pub fn claim_cancel_as(&self, owner: InvocationOwner) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.owners.get_mut(&owner.invocation_id) {
+            Some(record) if record.owner == owner && !record.cancel_claimed => {
+                record.cancel_claimed = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Live (tracked, unsettled) invocations.
@@ -480,6 +538,28 @@ mod tests {
         assert_eq!(results.iter().find_map(|r| *r), Some(1));
         assert_eq!(reg.stats().settled, 1);
         assert_eq!(reg.pending(), 0);
+    }
+
+    #[test]
+    fn cancel_claim_is_exactly_once_across_paths() {
+        // Driver claims first: the drop guard's later claim must
+        // not re-deliver. Settlement removes the binding, so a
+        // post-settle claim also fails; a re-tracked id (new
+        // admission) starts with a fresh claim.
+        let reg = InvocationOwnership::new(2);
+        reg.track(7, 1).unwrap();
+        assert_eq!(reg.claim_cancel(7), Some(1), "first claim wins");
+        assert_eq!(reg.claim_cancel(7), None, "second claim refused");
+        assert_eq!(reg.settle(7), Some(1));
+        assert_eq!(reg.claim_cancel(7), None, "settled binding unclaimable");
+        reg.track(7, 0).unwrap();
+        assert_eq!(reg.claim_cancel(7), Some(0), "new admission, fresh claim");
+        assert_eq!(reg.claim_cancel(99), None, "unknown id unclaimable");
+        // Worker-fenced claim: mismatch leaves the claim live.
+        reg.track(8, 1).unwrap();
+        assert!(!reg.claim_cancel_on(8, 0), "wrong worker cannot claim");
+        assert!(reg.claim_cancel_on(8, 1), "recorded worker claims");
+        assert!(!reg.claim_cancel_on(8, 1), "claim is exactly once");
     }
 
     #[test]

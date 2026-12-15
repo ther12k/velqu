@@ -1964,6 +1964,120 @@ fn graceful_shutdown_exits_zero() {
     );
 }
 
+/// Packet 2 Phase 3 (Dot P3): production ready -> signal ->
+/// bounded exit with stdout BLOCKED, through the real binary —
+/// not the emit/log helpers alone. The child's stdout pipe is
+/// shrunk and pre-filled before spawn, so every stdout write
+/// (ready line, drain events, shutdown report) blocks. Serving
+/// must still come up (ready emit is detached, signal handlers
+/// registered before ready is published), and SIGTERM must
+/// produce a bounded exit 0 — never a signal kill (registration
+/// after ready) and never a hang on the undrained pipe.
+#[cfg(target_os = "linux")]
+#[test]
+fn ready_signal_bounded_exit_with_blocked_stdout() {
+    use std::os::unix::io::FromRawFd;
+
+    let dir = temp_dir("blocked-stdout");
+    let pack_path = write_pack(&dir);
+    let port = free_port();
+
+    // Pre-filled, undrained stdout pipe.
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    unsafe {
+        libc::fcntl(write_fd, libc::F_SETPIPE_SZ, 4096);
+        let flags = libc::fcntl(write_fd, libc::F_GETFL);
+        libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        let filler = [b'x'; 8192];
+        loop {
+            let n = libc::write(
+                write_fd,
+                filler.as_ptr() as *const libc::c_void,
+                filler.len(),
+            );
+            if n <= 0 {
+                break; // EAGAIN: pipe is full
+            }
+        }
+        // Child inherits a blocking write end (its stdout).
+        let flags = libc::fcntl(write_fd, libc::F_GETFL);
+        libc::fcntl(write_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+    }
+    let stdout = unsafe { std::fs::File::from_raw_fd(write_fd) };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_velqu-runtime"))
+        .arg("--pack")
+        .arg(&pack_path)
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--log")
+        .arg("off")
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn velqu-runtime");
+
+    // Serving comes up despite the blocked ready line.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut healthy = false;
+    while Instant::now() < deadline {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            if stream
+                .write_all(b"GET /health/live HTTP/1.1\r\nhost: t\r\nconnection: close\r\n\r\n")
+                .is_ok()
+            {
+                let mut buf = Vec::new();
+                let _ = stream.read_to_end(&mut buf);
+                if String::from_utf8_lossy(&buf).contains(" 200") {
+                    healthy = true;
+                    break;
+                }
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("runtime exited before serving: {status:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(healthy, "serving must come up with stdout blocked");
+
+    // Signal immediately (no settle sleep): handlers were
+    // registered before ready, so this drains instead of
+    // default-killing, and exit is bounded even though the
+    // shutdown report cannot be written.
+    let signaled = Instant::now();
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let bound = Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => break status,
+            None => {
+                if signaled.elapsed() > bound {
+                    let _ = child.kill();
+                    panic!("blocked-stdout shutdown exceeded {bound:?}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "graceful bounded exit 0, not a signal kill: {status:?}"
+    );
+    assert!(
+        signaled.elapsed() < bound,
+        "exit bounded despite blocked stdout: {:?}",
+        signaled.elapsed()
+    );
+    unsafe { libc::close(read_fd) };
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn graceful_drain_flips_gate_and_reports_before_exit() {
     // M3-007-B/C + #1422: the instant the shutdown signal fires, the drain
@@ -4762,6 +4876,14 @@ fn service_profile_drains_gracefully_and_reports_fleet_stats() {
         "{complete}"
     );
     assert_eq!(report["drain"]["aborted"], 0, "{complete}");
+    // Swept invocation bindings are their own unit, never folded
+    // into aborted connections; coordinator drain facts name
+    // their sampling boundary.
+    assert_eq!(report["drain"]["sweptInvocations"], 0, "{complete}");
+    assert_eq!(
+        report["drain"]["snapshotBoundary"], "after-engine-teardown",
+        "{complete}"
+    );
 
     // Ownership: every admission reached a terminal transition.
     assert_eq!(report["invocations"]["pending"], 0, "{complete}");

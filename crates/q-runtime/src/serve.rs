@@ -1579,6 +1579,12 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                     _ => q_capabilities::TerminalOutcome::Failure,
                 }
             };
+            // Claim the single cancel delivery BEFORE settlement
+            // removes the binding: if the shutdown driver already
+            // claimed (and delivered) cancel for this invocation,
+            // this path must not deliver it a second time.
+            let cancel_claimed =
+                needs_cancel_notify && state.ownership.claim_cancel_as(invocation_owner);
             // Full-owner fenced settlement: only the recorded
             // generation settles; the winner alone notifies cancel.
             let settled = state
@@ -1589,7 +1595,7 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 settled.is_ok(),
                 "a live invocation always settles at its terminal transition"
             );
-            if needs_cancel_notify && settled.is_ok() {
+            if cancel_claimed && settled.is_ok() {
                 state
                     .health
                     .cancel_worker(invocation_owner.identity.worker_index, invocation_id);
@@ -2163,6 +2169,12 @@ impl CancelOnDrop<'_> {
 impl Drop for CancelOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed {
+            // Claim the single cancel delivery before settlement
+            // removes the binding: the shutdown driver may already
+            // have claimed and delivered cancel at the interrupt
+            // boundary — this guard then settles accounting but
+            // must not deliver cancel a second time.
+            let cancel_claimed = self.state.ownership.claim_cancel_as(self.owner);
             // M3-007-A + #1423: cancellation routes through the ownership
             // binding, and settling IS the exactly-once gate: the guard
             // delivers `cancel` to the owning engine only when this drop IS the
@@ -2186,12 +2198,14 @@ impl Drop for CancelOnDrop<'_> {
                         .settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
                     admission.abandon_delivery();
                 }
-                // Lock-free: this Drop runs on the force-abort
-                // cleanup path; waiting on the engine mutex here
-                // could push the host join past the force deadline.
-                self.state
-                    .health
-                    .cancel_worker(self.owner.identity.worker_index, self.owner.invocation_id);
+                if cancel_claimed {
+                    // Lock-free: this Drop runs on the force-abort
+                    // cleanup path; waiting on the engine mutex here
+                    // could push the host join past the force deadline.
+                    self.state
+                        .health
+                        .cancel_worker(self.owner.identity.worker_index, self.owner.invocation_id);
+                }
             }
             // Hold the physical unit until the worker terminal
             // ack even though this caller is gone (Dot P1).
