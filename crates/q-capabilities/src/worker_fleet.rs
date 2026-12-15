@@ -989,6 +989,10 @@ struct CoordinatorInner {
     /// every record per settlement — force-settling N stragglers
     /// under this mutex is O(N), not O(N^2).
     logical_pending_count: u64,
+    /// How many times the interrupt-marking record scan ran.
+    /// Must stay 1 per drain: re-scanning on every settlement
+    /// during the interrupt budget is O(N^2) under this mutex.
+    interrupt_mark_scans: u64,
     delivered_count: u64,
     suppressed_count: u64,
     /// Monotonic epoch for the no-argument drain/latch entry
@@ -1050,23 +1054,35 @@ impl CoordinatorInner {
     /// interrupt arming + marking at drain expiry, forced logical
     /// settlement at drain + interrupt expiry.
     fn poll_drain_locked(&mut self, now_ms: u64) -> DrainSnapshot {
-        let (drain_deadline, logical_deadline, settled) = match &self.drain {
-            None => return self.drain_snapshot(),
+        self.advance_drain_locked(now_ms);
+        self.drain_snapshot()
+    }
+
+    /// Advance drain expiry without building a snapshot. Hot
+    /// paths (settle/publish) call this: snapshot construction
+    /// scans records for stuck generations, and doing that per
+    /// settlement during the interrupt budget is O(N^2) under
+    /// the coordinator mutex.
+    fn advance_drain_locked(&mut self, now_ms: u64) {
+        let (drain_deadline, logical_deadline, settled, armed) = match &self.drain {
+            None => return,
             Some(d) => (
                 d.drain_deadline_ms,
                 d.logical_deadline_ms,
                 d.phase == DrainPhase::LogicalSettled,
+                d.interrupt_armed,
             ),
         };
         if settled {
-            return self.drain_snapshot();
+            return;
         }
-        if now_ms >= drain_deadline {
+        if now_ms >= drain_deadline && !armed {
             // Interrupt boundary crossed: every still-unsettled
             // invocation gets worker interruption requested by the
             // shutdown driver; mark it here, under the same lock,
             // so a settlement racing the request still counts
             // aborted and never completed.
+            self.interrupt_mark_scans = self.interrupt_mark_scans.saturating_add(1);
             for record in self.records.values_mut() {
                 if record.terminal.is_none() {
                     record.interrupt_requested = true;
@@ -1095,7 +1111,6 @@ impl CoordinatorInner {
             }
             self.maybe_settle_drain_locked();
         }
-        self.drain_snapshot()
     }
 
     fn logical_pending(&self) -> u64 {
@@ -1317,6 +1332,7 @@ impl AdmissionCoordinator {
                 next_latch_epoch: 1,
                 records: std::collections::HashMap::new(),
                 logical_pending_count: 0,
+                interrupt_mark_scans: 0,
                 delivered_count: 0,
                 suppressed_count: 0,
                 epoch: std::time::Instant::now(),
@@ -1738,7 +1754,7 @@ impl AdmissionCoordinator {
     ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
         let mut g = self.inner.lock().unwrap();
         let now = g.now_ms();
-        g.poll_drain_locked(now);
+        g.advance_drain_locked(now);
         g.settle_record_locked(admission_id, outcome, SettleKind::Completed)
     }
 
@@ -1754,7 +1770,7 @@ impl AdmissionCoordinator {
     ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
         let mut g = self.inner.lock().unwrap();
         let now = g.now_ms();
-        g.poll_drain_locked(now);
+        g.advance_drain_locked(now);
         g.settle_record_locked(admission_id, outcome, SettleKind::Aborted)
     }
 
@@ -1770,7 +1786,7 @@ impl AdmissionCoordinator {
         now_ms: u64,
     ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
         let mut g = self.inner.lock().unwrap();
-        g.poll_drain_locked(now_ms);
+        g.advance_drain_locked(now_ms);
         g.settle_record_locked(admission_id, outcome, SettleKind::Completed)
     }
 
@@ -1784,7 +1800,7 @@ impl AdmissionCoordinator {
         // settled/published after the logical deadline without
         // an intervening poll is drain-aborted, never delivered.
         let now = g.now_ms();
-        g.poll_drain_locked(now);
+        g.advance_drain_locked(now);
         let latched = g.latched();
         let mut count_delivered = false;
         let mut count_suppressed = false;
@@ -3837,6 +3853,35 @@ mod tests {
             a.acknowledge_terminal();
         }
         assert_eq!(c.ledger().live, 0);
+    }
+
+    #[test]
+    fn interrupt_burst_settlement_marks_records_once() {
+        // Burst settlement during the interrupt budget: the
+        // interrupt-marking scan runs once at arming, not per
+        // settlement (O(N) total under the mutex, not O(N^2)),
+        // and every late settlement still counts aborted.
+        const N: u64 = 2_000;
+        let c = AdmissionCoordinator::new(1, N);
+        let mut admissions = Vec::new();
+        for i in 0..N {
+            let a = c.admit(i + 1).unwrap();
+            assert_eq!(a.start(), Ok(()));
+            admissions.push(a);
+        }
+        c.begin_drain_at(0);
+        let armed = c.poll_drain_at(10_000);
+        assert_eq!(armed.logical_pending, N);
+        for a in &admissions {
+            assert_eq!(
+                a.settle_terminal_at(TerminalOutcome::Success, 10_500),
+                Some(Ok(TerminalOutcome::Success))
+            );
+        }
+        assert_eq!(c.inner.lock().unwrap().interrupt_mark_scans, 1);
+        let snap = c.drain_snapshot();
+        assert_eq!(snap.logical_pending, 0);
+        assert_eq!((snap.completed, snap.aborted), (0, N));
     }
 
     #[test]

@@ -288,6 +288,29 @@ pub fn exit_for_incomplete_shutdown(outcome: ShutdownOutcome) -> ! {
     std::process::exit(outcome.exit_code());
 }
 
+/// Best-effort structured log on a detached writer thread. The
+/// shutdown driver must never block inside `println!` — a full
+/// stdout pipe would otherwise stall it before the interrupt
+/// boundary and async cancellation would never be requested
+/// (pre-armed interrupt reaches only synchronous JS). Spawn
+/// failure drops the line; logging never gates shutdown.
+fn log_json_detached(value: serde_json::Value) {
+    spawn_detached(move || println!("{value}"));
+}
+
+/// Run `f` on a detached thread; returns immediately whether or
+/// not the spawn succeeded. A blocked `f` (e.g. stdout write to
+/// an undrained pipe) cannot stall the caller.
+fn spawn_detached<F>(f: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("velqu-detached-log".into())
+        .spawn(f)
+        .is_ok()
+}
+
 /// Run the server to completion; returns the process exit code.
 #[allow(clippy::needless_return)]
 pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
@@ -807,23 +830,17 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             {
                 drain_state.drain_gate.begin();
                 let ownership = drain_state.ownership.stats();
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "level": "info",
-                        "event": "drain.begin",
-                        "pending": ownership.pending,
-                    })
-                );
+                log_json_detached(serde_json::json!({
+                    "level": "info",
+                    "event": "drain.begin",
+                    "pending": ownership.pending,
+                }));
                 // BETA-006-B: bounded worker operations status at drain
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "level": "info",
-                        "event": "ops.worker.status",
-                        "status": serve::worker_ops_status(&drain_state),
-                    })
-                );
+                log_json_detached(serde_json::json!({
+                    "level": "info",
+                    "event": "ops.worker.status",
+                    "status": serve::worker_ops_status(&drain_state),
+                }));
             }
             // Interrupt boundary (default T+10s).
             tokio::time::sleep_until(tokio::time::Instant::from_std(plan.interrupt_at())).await;
@@ -884,34 +901,28 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     }
                 });
             }
-            println!(
-                "{}",
-                serde_json::json!({
-                    "level": "info",
-                    "event": "drain.interrupt",
-                    "phase": armed.phase.as_str(),
-                    "logicalPending": armed.logical_pending,
-                    "stuckGenerations": armed.stuck_generations,
-                    "cancelRequested": cancel_requested,
-                    "cancelMissed": missed.len(),
-                })
-            );
+            log_json_detached(serde_json::json!({
+                "level": "info",
+                "event": "drain.interrupt",
+                "phase": armed.phase.as_str(),
+                "logicalPending": armed.logical_pending,
+                "stuckGenerations": armed.stuck_generations,
+                "cancelRequested": cancel_requested,
+                "cancelMissed": missed.len(),
+            }));
             // Force boundary (default T+12s): expiry under the
             // coordinator mutex; host aborts connections at the
             // same instant from the same plan.
             tokio::time::sleep_until(tokio::time::Instant::from_std(plan.force_at())).await;
             let forced = drain_state.health.poll_drain();
-            println!(
-                "{}",
-                serde_json::json!({
-                    "level": "info",
-                    "event": "drain.force",
-                    "phase": forced.phase.as_str(),
-                    "logicalPending": forced.logical_pending,
-                    "physicalLive": forced.physical_live,
-                    "aborted": forced.aborted,
-                })
-            );
+            log_json_detached(serde_json::json!({
+                "level": "info",
+                "event": "drain.force",
+                "phase": forced.phase.as_str(),
+                "logicalPending": forced.logical_pending,
+                "physicalLive": forced.physical_live,
+                "aborted": forced.aborted,
+            }));
         });
         // M3-007-C + Packet 2 Phase 3 (spec B3): in-flight
         // connections are ALLOWED to complete within the bounded
@@ -1253,5 +1264,29 @@ fn context_plan_for(
         q_engine::ContextPlan::ValidatedParamsOnly
     } else {
         q_engine::ContextPlan::ValidatedFields
+    }
+}
+
+#[cfg(test)]
+mod detached_log_tests {
+    use super::spawn_detached;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn blocked_detached_log_does_not_stall_caller() {
+        // Shutdown driver logging: a writer blocked on an
+        // undrained stdout pipe must not delay the caller past
+        // the interrupt boundary.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let t0 = Instant::now();
+        assert!(spawn_detached(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = release_tx.send(());
     }
 }

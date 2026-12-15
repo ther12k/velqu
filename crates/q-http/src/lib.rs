@@ -552,28 +552,39 @@ impl HttpHost {
                 // task is the expected abort outcome (its cleanup
                 // drops ran) and counts as joined; a panicked
                 // cleanup counts as failed, never as finished.
-                let joined = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let joined_reap = Arc::clone(&joined);
-                let failed_reap = Arc::clone(&failed);
+                // One packed atomic (joined in the high half,
+                // failed in the low half) so the cap snapshot is
+                // a single load: two separate counters could be
+                // read across a detached reaper update and report
+                // complete with a failure landing between reads.
+                let accounted = Arc::new(AtomicU64::new(0));
+                let accounted_reap = Arc::clone(&accounted);
                 let reap_task = tokio::spawn(async move {
                     while let Some(result) = connections.join_next().await {
                         match result {
                             // Ok, or expected cancellation: joined.
                             Err(e) if !e.is_cancelled() => {
-                                failed_reap.fetch_add(1, Ordering::SeqCst);
+                                accounted_reap.fetch_add(1, Ordering::SeqCst);
                             }
                             _ => {
-                                joined_reap.fetch_add(1, Ordering::SeqCst);
+                                accounted_reap.fetch_add(1 << 32, Ordering::SeqCst);
                             }
                         }
                     }
                 });
                 let (cap_tx, cap_rx) = tokio::sync::oneshot::channel::<()>();
-                std::thread::spawn(move || {
-                    std::thread::sleep(FORCE_REAP_BUDGET);
-                    let _ = cap_tx.send(());
-                });
+                // Builder::spawn, never thread::spawn: resource
+                // exhaustion must not panic past abort_all and
+                // skip the bounded/incomplete exit path. On
+                // spawn failure the closure (and cap sender) is
+                // dropped, cap_rx resolves Err immediately, and
+                // the reap is reported unfinished/incomplete.
+                let _ = std::thread::Builder::new()
+                    .name("velqu-reap-cap".into())
+                    .spawn(move || {
+                        std::thread::sleep(FORCE_REAP_BUDGET);
+                        let _ = cap_tx.send(());
+                    });
                 // The reap task's own outcome is checked, never
                 // assumed: a panicked reaper is not a finished
                 // reap. Cap expiry is distinguished from the
@@ -592,10 +603,10 @@ impl HttpHost {
                         ReapWait::CapFired
                     }
                 };
-                let reap_joined = joined.load(Ordering::SeqCst);
-                let reap_failed = cleanup_failed + failed.load(Ordering::SeqCst);
-                let reap_unfinished =
-                    aborted.saturating_sub(reap_joined + failed.load(Ordering::SeqCst));
+                let (reap_joined, reap_failed_count) =
+                    unpack_reap_accounted(accounted.load(Ordering::SeqCst));
+                let reap_failed = cleanup_failed + reap_failed_count;
+                let reap_unfinished = aborted.saturating_sub(reap_joined + reap_failed_count);
                 // Completeness comes from accounted joins: every
                 // aborted task joined (cancelled counts, cleanup
                 // ran), none failed, none unaccounted. A finished
@@ -632,6 +643,13 @@ impl HttpHost {
     pub fn active_requests(&self) -> usize {
         self.shared.queue.available_permits()
     }
+}
+
+/// Decode the packed reap counter: joined in the high 32 bits,
+/// failed in the low 32 bits. One atomic load gives one
+/// consistent snapshot even while a detached reaper still runs.
+fn unpack_reap_accounted(packed: u64) -> (usize, usize) {
+    ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize)
 }
 
 fn query_raw_len(uri: &hyper::Uri) -> usize {
@@ -878,6 +896,16 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reap_accounted_snapshot_is_consistent() {
+        // Packed single-load snapshot: joined/failed can never
+        // be read across a detached reaper update.
+        assert_eq!(unpack_reap_accounted(0), (0, 0));
+        assert_eq!(unpack_reap_accounted(3 << 32), (3, 0));
+        assert_eq!(unpack_reap_accounted((2 << 32) | 1), (2, 1));
+        assert_eq!(unpack_reap_accounted(1), (0, 1));
+    }
 
     #[test]
     fn forwarded_headers_are_data_not_identity() {
