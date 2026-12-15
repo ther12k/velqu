@@ -20,10 +20,17 @@ startup performs zero route/OpenAPI/plugin compilation and zero
 TypeScript transpilation — it loads and verifies the pack. One disclosed
 exception: on the default v1 load path the runtime derives schema codec
 tables (decoder/encoder programs) from the pack's `SchemaIr` at startup,
-after the ready line (measured ~0.18µs/schema, linear;
+after the ready line (measured ~0.18µs/schema, approximately linear on
+the measured ladder;
 `docs/reports/codec-table-startup-cost.md`, #1428). "Startup" here means
 process start to first accepted request; `startupMs` covers recorded
 stages only and excludes that post-ready-line derivation.
+
+Canonical startup disclosure (#1428): on the default v1 load path, schema
+codec tables (decoder/encoder programs) are derived from the pack's
+`SchemaIr` at startup after the ready line; "startup" means process start to
+first accepted request, and `startupMs` covers recorded stages only and
+excludes that post-ready-line derivation.
 
 ## Request path
 

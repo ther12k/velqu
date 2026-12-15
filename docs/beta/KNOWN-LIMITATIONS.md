@@ -25,12 +25,18 @@ is evidenced. This is a public beta: non-SLA, no production-readiness claim.
    compiled from the pack's `SchemaIr` on every start, after the ready
    line — so `startupMs` excludes them and "startup" claims must state
    their window (process start to first accepted request is the honest
-   one). Measured ~0.18µs/schema, linear (1.77ms p50 total at 10,000
+   one). Measured ~0.18µs/schema, approximately linear on the measured
+   ladder (1.77ms p50 total at 10,000
    schemas vs 1216.71ms p50 `pack.load` on the same packs;
    `docs/reports/codec-table-startup-cost.md`, raw rows in
    `benchmarks/raw/codec-table-startup/`, #1428). Zero schema
    compilation awaits precompiled tables in the pack (owner/ADR
    decision pending); it is not claimed today.
+   Canonical startup disclosure (#1428): on the default v1 load path, schema
+   codec tables (decoder/encoder programs) are derived from the pack's
+   `SchemaIr` at startup after the ready line; "startup" means process start
+   to first accepted request, and `startupMs` covers recorded stages only
+   and excludes that post-ready-line derivation.
 
 ## Performance boundaries (measured, fixture-specific)
 

@@ -44,12 +44,16 @@ what is violated is the *zero compilation at startup* clause itself.
 | 5,000 | 5,000 | 889.7µs | 753.4µs | 807.8µs | 821.2µs |
 | 10,000 | 10,000 | 1806.0µs | 1765.4µs | 1862.0µs | 1892.7µs |
 
-Scaling is linear in schema count (~0.18µs per schema for the pair).
-For context, the recorded route-count stages at 10k routes on the same
-packs: `pack.load` 1216.71ms p50, `bundle.load` 68.85ms p50 — the codec
-compilation is ~0.15% of the dominant JSON parse cost on the default path
-today. The magnitude is modest; the violation is structural, not currently
-a performance problem.
+Scaling is approximately linear in schema count on this measured ladder
+(~0.18µs per schema for the pair; five sizes, warmed isolated table
+construction — not an end-to-end cold-startup measurement and not a
+scaling law beyond the ladder). For context only, the separately
+captured route-count stage timings at 10k routes on the same packs
+(a different capture from the samples above, so ratios against them are
+indicative, not same-sample): `pack.load` 1216.71ms p50, `bundle.load`
+68.85ms p50. The magnitude is modest next to that separate stage
+capture; the violation is structural, not currently a performance
+problem. No startup SLA is inferred from either capture.
 
 ## Route-count scaling evidence and the default path
 
@@ -69,9 +73,9 @@ startup — restores the invariant. Two routes exist:
 
 1. **M26-003 (QPack v2 binary encoder)** carries the compiled tables as a
    dense section; loading them is a bounded, zero-compile read. This is the
-   natural home: v2 also removes the dominant 1.2s JSON parse, after which
-   the ~1.8ms compile would become proportionally significant (~2.5% of
-   pack load at 10k routes).
+   natural home: v2 also removes the dominant 1.2s JSON parse. The v2
+   startup cost is unmeasured here; no v2 share or significance estimate
+   is made.
 2. **v1 carries the tables** — possible (the programs are
    deterministic from the SchemaIr), but adds a second producer concern to
    a frozen format adapter kept for compatibility (ADR-0024).
