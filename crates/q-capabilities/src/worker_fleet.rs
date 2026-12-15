@@ -1550,11 +1550,16 @@ impl AdmissionCoordinator {
         evidence: impl Into<String>,
         now_ms: u64,
     ) -> IntegrityLatchSnapshot {
-        let mut g = self.inner.lock().unwrap();
+        // Convert caller evidence BEFORE taking the coordinator
+        // mutex: `Into<String>` is caller code and may read this
+        // same coordinator (e.g. `ledger()`); running it under
+        // the lock would self-deadlock, including shutdown paths
+        // that need the mutex afterwards.
         let mut evidence = evidence.into();
         while evidence.len() > 1024 {
             evidence.pop();
         }
+        let mut g = self.inner.lock().unwrap();
         // Every incident mints a fresh generation — including a
         // later same-scope fault coalesced into an already-latched
         // cause — so revalidation proof produced against the earlier
@@ -3133,6 +3138,28 @@ mod tests {
         );
         assert_eq!(c.delivery_counts(), (0, 2));
         inflight.acknowledge_terminal();
+    }
+
+    #[test]
+    fn latch_evidence_conversion_reading_coordinator_does_not_deadlock() {
+        // Evidence `Into<String>` is caller code: a conversion
+        // that reads this same coordinator (ledger) must run
+        // BEFORE the coordinator mutex is taken, or latching
+        // self-deadlocks and shutdown can never take the lock.
+        struct LedgerEvidence(Arc<AdmissionCoordinator>);
+        impl From<LedgerEvidence> for String {
+            fn from(e: LedgerEvidence) -> String {
+                format!("live={}", e.0.ledger().live)
+            }
+        }
+        let c = Arc::new(AdmissionCoordinator::new(1, 10));
+        let latch = c.latch_shared_integrity_at(
+            IntegrityCauseScope::Unknown,
+            LedgerEvidence(Arc::clone(&c)),
+            50,
+        );
+        assert_eq!(latch.evidence, "live=0");
+        assert!(c.is_shared_integrity_latched());
     }
 
     #[test]

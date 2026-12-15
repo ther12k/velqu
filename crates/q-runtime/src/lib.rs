@@ -316,6 +316,21 @@ where
         .is_ok()
 }
 
+/// Register SIGTERM/SIGINT streams. Creation installs the OS
+/// signal handler synchronously (tokio signal driver), so the
+/// caller must run this BEFORE publishing `ready` or spawning
+/// the watcher task — otherwise a signal in that window keeps
+/// its default disposition and kills the process undrained.
+/// Must be called inside the tokio runtime.
+#[cfg(unix)]
+fn register_shutdown_signals() -> (tokio::signal::unix::Signal, tokio::signal::unix::Signal) {
+    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
+    let int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .expect("SIGINT handler");
+    (term, int)
+}
+
 /// Run the server to completion; returns the process exit code.
 #[allow(clippy::needless_return)]
 pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
@@ -638,7 +653,17 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         ));
         let drain_gate = Arc::new(q_capabilities::DrainGate::new());
 
-        // SIGTERM/SIGINT → graceful shutdown (RUN-008)
+        // SIGTERM/SIGINT → graceful shutdown (RUN-008).
+        // Register the signal streams SYNCHRONOUSLY here, before
+        // spawning the watcher and before the ready line below:
+        // tokio installs the OS handler at stream creation, so a
+        // signal arriving after this point is captured for the
+        // bounded drain. Registering inside the spawned task
+        // left a window where `ready` was published but SIGTERM
+        // still had its default disposition and killed the
+        // process with no drain at all.
+        #[cfg(unix)]
+        let (mut term_signal, mut int_signal) = register_shutdown_signals();
         let sig_plan_tx = _plan_tx.clone();
         let sig_tx = _shutdown_tx.clone();
         let sig_health = Arc::clone(&health);
@@ -646,13 +671,9 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         tokio::spawn(async move {
             #[cfg(unix)]
             {
-                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("SIGTERM handler");
-                let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                    .expect("SIGINT handler");
                 tokio::select! {
-                    _ = term.recv() => {}
-                    _ = int.recv() => {}
+                    _ = term_signal.recv() => {}
+                    _ = int_signal.recv() => {}
                 }
             }
             let plan = q_capabilities::ShutdownPlan::start_now(drain_config);
@@ -1298,5 +1319,20 @@ mod detached_log_tests {
         assert!(t0.elapsed() < Duration::from_secs(1));
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let _ = release_tx.send(());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_signals_register_synchronously_without_spawn() {
+        // Registration must complete on the caller's thread,
+        // before `ready` is published — not whenever a spawned
+        // watcher task happens to be scheduled. Creating the
+        // streams here (no spawn, no await of recv) is the
+        // ordering `run` relies on.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_term, _int) = rt.block_on(async { super::register_shutdown_signals() });
     }
 }
