@@ -3509,12 +3509,14 @@ mod tests {
             assert!(c.publish_shutdown_plan(ShutdownPlan::start_now(config)));
             std::thread::sleep(std::time::Duration::from_millis(90));
         }
-        fn assert_forced(c: &AdmissionCoordinator, admission_id: u64) {
-            let record = c.invocation_snapshot(admission_id).unwrap();
-            assert_eq!(record.terminal, Some(TerminalOutcome::Cancelled));
-            assert!(record.drain_forced, "force-settled at plan deadline");
+        fn assert_forced_counts(c: &AdmissionCoordinator) {
             let snap = c.drain_snapshot();
             assert_eq!(snap.phase, DrainPhase::LogicalSettled);
+            // aborted=1 is only counted for work pending at
+            // drain install, so it proves the preflight
+            // force-settled this record at the deadline
+            // rather than the late writer settling it
+            // uncounted.
             assert_eq!((snap.completed, snap.aborted), (0, 1));
             assert_eq!(snap.logical_pending, 0);
             // A later poll/ack cannot double-count or
@@ -3522,6 +3524,30 @@ mod tests {
             let snap = c.poll_drain();
             assert_eq!((snap.completed, snap.aborted), (0, 1));
             assert_eq!(snap.logical_pending, 0);
+        }
+        // Record legitimately retained (physical ack or
+        // delivery still outstanding): the internal force
+        // flag is directly observable.
+        fn assert_forced(c: &AdmissionCoordinator, admission_id: u64) {
+            let record = c.invocation_snapshot(admission_id).unwrap();
+            assert_eq!(record.terminal, Some(TerminalOutcome::Cancelled));
+            assert!(record.drain_forced, "force-settled at plan deadline");
+            assert_forced_counts(c);
+        }
+        // Retired record: the late writer physically acked,
+        // committed the terminal outcome, and abandoned
+        // delivery, so cleanup removes the record. Absence
+        // plus the forced counts and restored capacity is
+        // the proof; unwrapping would panic on correct
+        // behavior.
+        fn assert_forced_retired(c: &AdmissionCoordinator, admission_id: u64) {
+            assert!(
+                c.invocation_snapshot(admission_id).is_none(),
+                "retired record must be cleaned up"
+            );
+            assert_forced_counts(c);
+            let ledger = c.ledger();
+            assert_eq!((ledger.live, ledger.reserved), (0, 0));
         }
 
         // Late Drop (live work).
@@ -3548,7 +3574,7 @@ mod tests {
             let id = a.admission_id();
             publish_and_expire(&c, config);
             assert_eq!(a.start(), Err(AdmissionRejection::Draining));
-            assert_forced(&c, id);
+            assert_forced_retired(&c, id);
             assert_eq!(c.ledger().reserved, 0);
         }
         // Late detach (never-started reservation).
@@ -3558,7 +3584,7 @@ mod tests {
             let id = a.admission_id();
             publish_and_expire(&c, config);
             a.detach_awaiting_terminal_ack();
-            assert_forced(&c, id);
+            assert_forced_retired(&c, id);
             assert_eq!(c.ledger().reserved, 0);
         }
         // Late Admission ack (never started).
@@ -3568,7 +3594,7 @@ mod tests {
             let id = a.admission_id();
             publish_and_expire(&c, config);
             a.acknowledge_terminal();
-            assert_forced(&c, id);
+            assert_forced_retired(&c, id);
             assert_eq!(c.ledger().reserved, 0);
         }
         // Late coordinator ack (caller abandoned, awaiting ack).
