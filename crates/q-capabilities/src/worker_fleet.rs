@@ -436,10 +436,19 @@ struct CoordinatorInner {
     reserved: u64,
     bound: u64,
     rejections: [u64; 6],
-    /// Owners whose live unit outlived their caller (outer
-    /// timeout / future drop) and is held until the worker
-    /// terminal ack (`acknowledge_terminal`).
-    pending_terminal_acks: std::collections::HashSet<InvocationOwner>,
+    /// Live units whose caller already abandoned them (outer
+    /// timeout / future drop), held until the worker terminal
+    /// ack. Keyed by the coordinator-unique admission id, NOT by
+    /// owner: two admissions can carry the same InvocationOwner
+    /// (caller invocation-id reuse/wrap on the same generation),
+    /// and an owner-keyed set would collapse their pending acks
+    /// into one entry, leaking the second unit against the bound
+    /// forever.
+    pending_terminal_acks: std::collections::HashMap<u64, InvocationOwner>,
+    /// Next coordinator-unique admission id. Never reused;
+    /// `u64::MAX` is the exhausted sentinel and is never issued
+    /// (admission then fails closed instead of colliding).
+    next_admission_id: u64,
 }
 
 impl CoordinatorInner {
@@ -492,7 +501,8 @@ impl AdmissionCoordinator {
                 reserved: 0,
                 bound,
                 rejections: [0; 6],
-                pending_terminal_acks: std::collections::HashSet::new(),
+                pending_terminal_acks: std::collections::HashMap::new(),
+                next_admission_id: 1,
             })),
         }
     }
@@ -521,13 +531,37 @@ impl AdmissionCoordinator {
     }
 
     /// Worker terminal ack for an owner whose caller already
-    /// abandoned it (timeout/drop): releases the held physical
-    /// unit exactly once. Returns false if no such unit is
-    /// pending (duplicate/late ack is a no-op, never a
-    /// double release).
+    /// abandoned it (timeout/drop): releases ONE held physical
+    /// unit for that owner. Duplicate owners (invocation-id
+    /// reuse) each hold their own unit, so each ack call
+    /// releases exactly one; returns false only when no unit
+    /// for the owner is pending (late ack is a no-op, never a
+    /// double release). Prefer
+    /// `acknowledge_terminal_admission` when the admission id
+    /// is known: it names the exact unit.
     pub fn acknowledge_terminal(&self, owner: InvocationOwner) -> bool {
         let mut g = self.inner.lock().unwrap();
-        if g.pending_terminal_acks.remove(&owner) {
+        let key = g
+            .pending_terminal_acks
+            .iter()
+            .find(|(_, o)| **o == owner)
+            .map(|(id, _)| *id);
+        match key {
+            Some(id) => {
+                g.pending_terminal_acks.remove(&id);
+                g.live = g.live.saturating_sub(1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Worker terminal ack for one exact admission id: releases
+    /// its held physical unit exactly once. Returns false if
+    /// that admission has no pending unit (duplicate/late ack).
+    pub fn acknowledge_terminal_admission(&self, admission_id: u64) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.pending_terminal_acks.remove(&admission_id).is_some() {
             g.live = g.live.saturating_sub(1);
             true
         } else {
@@ -597,7 +631,10 @@ impl AdmissionCoordinator {
             } else {
                 AdmissionRejection::NoEligibleWorker
             })
-        } else if !g.ledger().has_headroom() {
+        } else if !g.ledger().has_headroom() || g.next_admission_id == u64::MAX {
+            // Bound full, or admission-id space exhausted: fail
+            // closed rather than ever reissuing an id that could
+            // collide in the pending-ack registry.
             Some(AdmissionRejection::PhysicalCapacity)
         } else {
             None
@@ -622,12 +659,15 @@ impl AdmissionCoordinator {
             .unwrap_or(eligible[0]);
         g.cursor = chosen + 1;
         g.reserved += 1;
+        let admission_id = g.next_admission_id;
+        g.next_admission_id += 1;
         debug_assert!(g.ledger().committed() <= g.bound);
         let owner = InvocationOwner {
             identity: g.slots[chosen].identity(),
             invocation_id,
         };
         Ok(Admission {
+            admission_id,
             owner,
             inner: std::sync::Arc::clone(&self.inner),
             phase: Mutex::new(AdmissionPhase::Reserved),
@@ -657,12 +697,20 @@ enum AdmissionPhase {
 /// the physical bound. A never-started reservation is released
 /// on drop (it never reached a worker).
 pub struct Admission {
+    /// Coordinator-unique, never reused in-process. This is the
+    /// pending-ack registry key; `owner` alone is not unique
+    /// under caller invocation-id reuse.
+    admission_id: u64,
     owner: InvocationOwner,
     inner: std::sync::Arc<Mutex<CoordinatorInner>>,
     phase: Mutex<AdmissionPhase>,
 }
 
 impl Admission {
+    pub fn admission_id(&self) -> u64 {
+        self.admission_id
+    }
+
     pub fn owner(&self) -> InvocationOwner {
         self.owner
     }
@@ -723,7 +771,8 @@ impl Admission {
                 *phase = AdmissionPhase::Released;
             }
             AdmissionPhase::Live => {
-                g.pending_terminal_acks.insert(self.owner);
+                g.pending_terminal_acks
+                    .insert(self.admission_id, self.owner);
                 *phase = AdmissionPhase::AwaitingAck;
             }
             AdmissionPhase::AwaitingAck | AdmissionPhase::Released => {}
@@ -745,7 +794,7 @@ impl Admission {
                 g.live = g.live.saturating_sub(1);
             }
             AdmissionPhase::AwaitingAck => {
-                if g.pending_terminal_acks.remove(&self.owner) {
+                if g.pending_terminal_acks.remove(&self.admission_id).is_some() {
                     g.live = g.live.saturating_sub(1);
                 }
             }
@@ -1232,5 +1281,77 @@ mod tests {
         assert_eq!(c.ledger().live, 1, "still held after detach + drop");
         assert!(c.acknowledge_terminal(owner_b));
         assert_eq!(c.ledger().committed(), 0);
+    }
+
+    #[test]
+    fn duplicate_owner_pending_acks_release_each_unit() {
+        // Caller invocation-id reuse on the same worker/generation
+        // yields two admissions with the SAME InvocationOwner.
+        // Their pending terminal acks must not collapse into one
+        // registry entry: each held unit releases exactly once,
+        // none leaks against the bound.
+        let c = AdmissionCoordinator::new(1, 2);
+        let a = c.admit(7).unwrap();
+        let b = c.admit(7).unwrap();
+        assert_eq!(a.owner(), b.owner(), "duplicate owner precondition");
+        assert_ne!(a.admission_id(), b.admission_id(), "ids stay unique");
+        let owner = a.owner();
+        assert_eq!(a.start(), Ok(()));
+        assert_eq!(b.start(), Ok(()));
+        drop(a);
+        drop(b);
+        assert_eq!(
+            c.ledger(),
+            LedgerSnapshot {
+                live: 2,
+                reserved: 0,
+                awaiting_ack: 2,
+                bound: 2
+            },
+            "both duplicate-owner units held pending ack"
+        );
+        assert_eq!(c.admit(8).err(), Some(AdmissionRejection::PhysicalCapacity));
+        // Each ack releases exactly one of the duplicate units.
+        assert!(c.acknowledge_terminal(owner));
+        assert_eq!(c.ledger().live, 1);
+        assert_eq!(c.ledger().awaiting_ack, 1);
+        assert!(c.acknowledge_terminal(owner), "second unit not leaked");
+        assert_eq!(c.ledger().committed(), 0);
+        assert!(!c.acknowledge_terminal(owner), "third ack is a no-op");
+    }
+
+    #[test]
+    fn pending_ack_by_admission_id_names_exact_unit() {
+        let c = AdmissionCoordinator::new(1, 2);
+        let a = c.admit(7).unwrap();
+        let b = c.admit(7).unwrap();
+        let (id_a, id_b) = (a.admission_id(), b.admission_id());
+        assert_eq!(a.start(), Ok(()));
+        assert_eq!(b.start(), Ok(()));
+        a.detach_awaiting_terminal_ack();
+        b.detach_awaiting_terminal_ack();
+        drop(a);
+        drop(b);
+        assert_eq!(c.ledger().awaiting_ack, 2);
+        assert!(c.acknowledge_terminal_admission(id_a));
+        assert!(!c.acknowledge_terminal_admission(id_a), "exact ack once");
+        assert_eq!(c.ledger().live, 1, "the other unit still held");
+        assert!(c.acknowledge_terminal_admission(id_b));
+        assert_eq!(c.ledger().committed(), 0);
+    }
+
+    #[test]
+    fn start_revalidates_draining_unwinds_reservation() {
+        // Drain begins after admission, before dispatch: start
+        // must reject typed Draining and unwind, never dispatch
+        // new work into a draining fleet.
+        let c = AdmissionCoordinator::new(2, 1);
+        let a = c.admit(1).unwrap();
+        c.set_draining(true);
+        assert_eq!(a.start(), Err(AdmissionRejection::Draining));
+        assert_eq!(c.ledger().committed(), 0, "reservation unwound");
+        assert_eq!(c.rejection_count(AdmissionRejection::Draining), 1);
+        assert_eq!(c.admit(2).err(), Some(AdmissionRejection::Draining));
+        assert!(!c.gates().fleet_ready, "draining fleet not ready");
     }
 }

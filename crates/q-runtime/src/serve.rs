@@ -355,13 +355,54 @@ impl MultiEngineHealth {
         }
     }
 
+    /// Reconcile live engine poison + the runtime drain gate
+    /// into the coordinator. Must run immediately before every
+    /// admission decision (admit AND start/dispatch): poison or
+    /// drain that lands after admission — e.g. during body read —
+    /// is invisible to the coordinator until synced, and an
+    /// unsynced start would dispatch into a quarantined worker
+    /// or a draining fleet. Drain is one-way (DrainGate never
+    /// un-flips), so syncing only ever latches it on.
+    fn sync_gates(&self, draining: bool) {
+        self.sync_quarantine();
+        if draining {
+            self.coordinator.set_draining(true);
+        }
+    }
+
+    /// Drain flip, called by the shutdown task the instant the
+    /// DrainGate flips: coordinator admission/start revalidation
+    /// and fleet readiness observe draining from that moment,
+    /// not only at the next request's gate sync.
+    pub fn begin_drain(&self) {
+        self.coordinator.set_draining(true);
+    }
+
     /// Atomic admission: eligible worker + ledger reservation.
+    /// `draining` is the DrainGate state read at the call site,
+    /// synced before the decision so a drain that began after
+    /// the route-level gate check still refuses admission typed.
     pub fn admit(
         &self,
         invocation_id: u64,
+        draining: bool,
     ) -> Result<q_capabilities::Admission, q_capabilities::AdmissionRejection> {
-        self.sync_quarantine();
+        self.sync_gates(draining);
         self.coordinator.admit(invocation_id)
+    }
+
+    /// Queued -> Running dispatch boundary: sync quarantine +
+    /// drain first, then revalidate. A worker poisoned (or a
+    /// drain begun) between admission and dispatch rejects here
+    /// with the reservation unwound; the caller must not invoke
+    /// the engine.
+    pub fn start_admission(
+        &self,
+        admission: &q_capabilities::Admission,
+        draining: bool,
+    ) -> Result<(), q_capabilities::AdmissionRejection> {
+        self.sync_gates(draining);
+        admission.start()
     }
 
     pub fn ledger(&self) -> q_capabilities::LedgerSnapshot {
@@ -1207,7 +1248,11 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             // set + physical-ledger reservation (spec B2). Typed
             // rejection is an immediate 503 + Retry-After, counted
             // by reason in the coordinator; no unbounded queueing.
-            let admission = match state.health.admit(invocation_id).map(Arc::new) {
+            let admission = match state
+                .health
+                .admit(invocation_id, state.drain_gate.is_draining())
+                .map(Arc::new)
+            {
                 Ok(admission) => admission,
                 Err(reason) => {
                     state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
@@ -1374,14 +1419,19 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 armed: true,
                 ack_waiter: Some((rx, Arc::clone(&admission))),
             };
-            // Packet 2 Phase 2 (Dot P2): Queued -> Running
-            // revalidates generation + eligibility. A worker
-            // quarantined/replaced since admission must not
-            // receive the invocation; the reservation is already
-            // unwound by `start`, so unwind ownership/metrics and
-            // fail closed with the typed reason (client retries,
-            // a healthy peer can take it).
-            if let Err(reason) = admission.start() {
+            // Packet 2 Phase 2 (Dot P2 + Astra P1): Queued ->
+            // Running revalidates generation + eligibility after
+            // syncing live engine poison and the drain gate into
+            // the coordinator. A worker quarantined/replaced (or
+            // a drain begun) since admission must not receive the
+            // invocation; the reservation is already unwound by
+            // `start`, so unwind ownership/metrics and fail closed
+            // with the typed reason (client retries, a healthy
+            // peer can take it).
+            if let Err(reason) = state
+                .health
+                .start_admission(&admission, state.drain_gate.is_draining())
+            {
                 let _ = state.ownership.settle_terminal_as(
                     invocation_owner,
                     q_capabilities::TerminalOutcome::Cancelled,

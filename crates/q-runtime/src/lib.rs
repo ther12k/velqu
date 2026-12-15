@@ -568,6 +568,11 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         tokio::spawn(async move {
             let _ = drain_rx.changed().await;
             if *drain_rx.borrow() && drain_state.drain_gate.begin() {
+                // Packet 2 Phase 2 (Astra P1): latch draining into
+                // the admission coordinator at the same instant, so
+                // admit/start revalidation and fleet readiness
+                // observe the drain immediately.
+                drain_state.health.begin_drain();
                 let ownership = drain_state.ownership.stats();
                 println!(
                     "{}",
