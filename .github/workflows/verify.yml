@@ -56,6 +56,10 @@ jobs:
       - name: Verify release-packet signing behavior
         run: bun test scripts/verify-release-packet.test.ts
 
+      # #1426: canary mask scope
+      - name: Verify canary-shadow mask scope
+        run: bun test scripts/beta-external/canary-shadow.test.ts
+
   # Live-Postgres suite (q-capability-postgres/tests/live.rs) is operator-run
   # and skipped by `cargo test` unless VELQU_PG_LIVE_TEST=1, so the verify
   # matrix above never exercises it. Run it here against the exact pinned
