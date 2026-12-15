@@ -1346,36 +1346,69 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             // settlement owner. Normal completion disarms the guard.
             let mut cancel_guard = CancelOnDrop {
                 state,
-                invocation_id,
+                owner: invocation_owner,
                 armed: true,
             };
             {
                 let mut eng = state.engines[worker_idx].lock().unwrap();
                 eng.invoke(spec, tx);
             }
-            let outcome = tokio::time::timeout(Duration::from_millis(route.deadline_ms + 1000), rx)
-                .await
-                .map(|r| r.unwrap_or(Outcome::Timeout))
-                .unwrap_or(Outcome::Timeout);
+            // Distinguish engine-delivered timeout (engine already
+            // cleaned its slot) from outer timeout / no-completion
+            // (channel closed without an outcome): the latter two
+            // mean the worker may still hold the invocation, so the
+            // terminal winner must notify owner-scoped cancellation.
+            enum Completion {
+                Engine(Outcome),
+                OuterTimeout,
+                NoCompletion,
+            }
+            let completion =
+                match tokio::time::timeout(Duration::from_millis(route.deadline_ms + 1000), rx)
+                    .await
+                {
+                    Ok(Ok(outcome)) => Completion::Engine(outcome),
+                    Ok(Err(_closed)) => Completion::NoCompletion,
+                    Err(_elapsed) => Completion::OuterTimeout,
+                };
+            let (outcome, needs_cancel_notify, timeout_label) = match completion {
+                Completion::Engine(outcome) => (outcome, false, "engine.timeout"),
+                Completion::OuterTimeout => (Outcome::Timeout, true, "outer.timeout"),
+                Completion::NoCompletion => (Outcome::Timeout, true, "engine.no-completion"),
+            };
             // M3-007-A: the terminal transition settles the ownership
             // binding FIRST — settle is the exactly-once gate. If this
             // future is dropped right here (before disarm), the guard's
             // own settle observes None and never re-cancels a delivered
             // outcome.
-            let terminal_outcome = match &outcome {
-                Outcome::Response { .. } | Outcome::RawResponse { .. } => {
-                    q_capabilities::TerminalOutcome::Success
+            let terminal_outcome = if needs_cancel_notify {
+                q_capabilities::TerminalOutcome::Cancelled
+            } else {
+                match &outcome {
+                    Outcome::Response { .. } | Outcome::RawResponse { .. } => {
+                        q_capabilities::TerminalOutcome::Success
+                    }
+                    _ => q_capabilities::TerminalOutcome::Failure,
                 }
-                _ => q_capabilities::TerminalOutcome::Failure,
             };
-            let settled_owner = state
+            // Full-owner fenced settlement: only the recorded
+            // generation settles; the winner alone notifies cancel.
+            let settled = state
                 .ownership
-                .settle_terminal(invocation_id, terminal_outcome);
+                .settle_terminal_as(invocation_owner, terminal_outcome);
             cancel_guard.disarm();
             debug_assert!(
-                settled_owner.is_some(),
+                settled.is_ok(),
                 "a live invocation always settles at its terminal transition"
             );
+            if needs_cancel_notify && settled.is_ok() {
+                let owner_idx = invocation_owner.identity.worker_index;
+                if let Some(engine) = state.engines.get(owner_idx) {
+                    if let Ok(mut eng) = engine.lock() {
+                        eng.cancel(invocation_id);
+                    }
+                }
+            }
             state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
 
             // client gone (connection dropped) → cancel invocation
@@ -1791,7 +1824,7 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 }
                 Outcome::Timeout => {
                     let body = problems::body("timeout", None, None, &[], &[], &ctx.request_id);
-                    (Ok(problem_response(504, &body)), route_id, "engine.timeout")
+                    (Ok(problem_response(504, &body)), route_id, timeout_label)
                 }
                 Outcome::RequestCapacity => {
                     let body =
@@ -1844,7 +1877,9 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
 /// double-settled.
 struct CancelOnDrop<'a> {
     state: &'a ServeState,
-    invocation_id: u64,
+    /// Full generation-fenced owner: cancellation boundary is the
+    /// recorded owner, never a bare invocation id.
+    owner: q_capabilities::InvocationOwner,
     armed: bool,
 }
 
@@ -1862,14 +1897,16 @@ impl Drop for CancelOnDrop<'_> {
             // delivers `cancel` to the owning engine only when this drop IS the
             // terminal transition. A racing delivered outcome consumed
             // the binding first, so the cancel is never re-delivered.
-            if let Some((owner, _)) = self.state.ownership.settle_terminal(
-                self.invocation_id,
-                q_capabilities::TerminalOutcome::Cancelled,
-            ) {
-                let owner = owner.identity.worker_index;
-                if owner < self.state.engines.len() {
-                    if let Ok(mut eng) = self.state.engines[owner].lock() {
-                        eng.cancel(self.invocation_id);
+            if self
+                .state
+                .ownership
+                .settle_terminal_as(self.owner, q_capabilities::TerminalOutcome::Cancelled)
+                .is_ok()
+            {
+                let owner_idx = self.owner.identity.worker_index;
+                if let Some(engine) = self.state.engines.get(owner_idx) {
+                    if let Ok(mut eng) = engine.lock() {
+                        eng.cancel(self.owner.invocation_id);
                     }
                 }
             }

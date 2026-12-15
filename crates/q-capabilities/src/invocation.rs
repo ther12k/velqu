@@ -189,7 +189,12 @@ impl InvocationOwnership {
     /// Owning worker of `id`, if live. The cancel-route lookup: a
     /// cancellation for `id` is delivered to exactly this worker.
     pub fn owner_of(&self, id: u64) -> Option<usize> {
-        self.inner.lock().unwrap().owners.get(&id).map(|r| r.owner.identity.worker_index)
+        self.inner
+            .lock()
+            .unwrap()
+            .owners
+            .get(&id)
+            .map(|r| r.owner.identity.worker_index)
     }
 
     /// Full generation-fenced owner of `id`, if live.
@@ -291,7 +296,11 @@ impl InvocationOwnership {
     /// audit enumerates the exact orphan set if any).
     pub fn snapshot(&self) -> Vec<(u64, usize)> {
         let g = self.inner.lock().unwrap();
-        let mut all: Vec<(u64, usize)> = g.owners.iter().map(|(&id, r)| (id, r.owner.identity.worker_index)).collect();
+        let mut all: Vec<(u64, usize)> = g
+            .owners
+            .iter()
+            .map(|(&id, r)| (id, r.owner.identity.worker_index))
+            .collect();
         all.sort_unstable();
         all
     }
@@ -540,15 +549,16 @@ mod tests {
     fn generation_fenced_ownership_and_terminal_settlement() {
         let reg = InvocationOwnership::new(2);
         let owner = InvocationOwner {
-            identity: WorkerIdentity { worker_index: 1, generation: 3 },
+            identity: WorkerIdentity {
+                worker_index: 1,
+                generation: 3,
+            },
             invocation_id: 9,
         };
         reg.track_owned(owner).unwrap();
         assert_eq!(reg.owner_record_of(9), Some(owner));
         assert_eq!(reg.owner_of(9), Some(1));
-        let (settled_owner, outcome) = reg
-            .settle_terminal(9, TerminalOutcome::Success)
-            .unwrap();
+        let (settled_owner, outcome) = reg.settle_terminal(9, TerminalOutcome::Success).unwrap();
         assert_eq!((settled_owner, outcome), (owner, TerminalOutcome::Success));
         // Second settlement cannot overturn the linearized outcome.
         assert_eq!(reg.settle_terminal(9, TerminalOutcome::Cancelled), None);
@@ -559,17 +569,25 @@ mod tests {
     fn stale_generation_cannot_settle_replacement_invocation() {
         let reg = InvocationOwnership::new(1);
         let replacement = InvocationOwner {
-            identity: WorkerIdentity { worker_index: 0, generation: 1 },
+            identity: WorkerIdentity {
+                worker_index: 0,
+                generation: 1,
+            },
             invocation_id: 5,
         };
         reg.track_owned(replacement).unwrap();
         let stale = InvocationOwner {
-            identity: WorkerIdentity { worker_index: 0, generation: 0 },
+            identity: WorkerIdentity {
+                worker_index: 0,
+                generation: 0,
+            },
             invocation_id: 5,
         };
         assert_eq!(
             reg.settle_terminal_as(stale, TerminalOutcome::Cancelled),
-            Err(SettleError::OwnerMismatch { recorded: replacement })
+            Err(SettleError::OwnerMismatch {
+                recorded: replacement
+            })
         );
         assert_eq!(reg.pending(), 1, "binding survives stale settle attempt");
         assert!(reg

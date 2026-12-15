@@ -44,8 +44,8 @@ pub mod text_encoding;
 pub mod worker_fleet;
 pub use worker_fleet::{
     fleet_gates, saturation_event, transition, FleetGateSnapshot, IllegalTransition,
-    InvocationOwner, TerminalOutcome, TerminalSettlement, WorkerEvent, WorkerIdentity,
-    WorkerSlot, WorkerState,
+    InvocationOwner, TerminalOutcome, TerminalSettlement, WorkerEvent, WorkerIdentity, WorkerSlot,
+    WorkerState,
 };
 pub mod url_model;
 

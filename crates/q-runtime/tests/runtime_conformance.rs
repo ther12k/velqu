@@ -4720,3 +4720,92 @@ fn service_profile_drains_gracefully_and_reports_fleet_stats() {
         "shutdown stats (post-shutdown snapshot) must include the full fleet's invocations: {complete}"
     );
 }
+
+/// #1423 co-land failure path, explicit: with service:2, ONE
+/// unhealthy (poisoned/quarantined) worker currently fails fleet
+/// readiness and dynamic routes fleet-wide. This pins today's
+/// behavior; per-worker isolation is Phase 2 and is NOT claimed here.
+#[test]
+fn service_n_one_unhealthy_worker_failure_path() {
+    let dir = temp_dir("service-n-unhealthy");
+    let pack_path = write_pack(&dir);
+    let port = free_port();
+    let server = Server::start_with_args(&pack_path, port, &["--service-profile", "service:2"]);
+    assert!(server.ready_line.contains("\"startupWorkers\":2"));
+
+    // First dynamic request round-robins to worker 0: poison it.
+    let r = http(port, "GET /poison HTTP/1.1\r\nhost: t\r\n", None);
+    assert_eq!(r.status, 504, "poison route times out, got {}", r.status);
+
+    let r = http(port, "GET /health/live HTTP/1.1\r\nhost: t\r\n", None);
+    assert_eq!(r.status, 200, "liveness stays green");
+    let r = http(port, "GET /health/ready HTTP/1.1\r\nhost: t\r\n", None);
+    assert_eq!(
+        r.status, 503,
+        "one unhealthy worker fails readiness (no isolation claim yet)"
+    );
+    let r = http(port, "GET /js-text HTTP/1.1\r\nhost: t\r\n", None);
+    assert_eq!(r.status, 503, "dynamic routes fail closed fleet-wide today");
+    server.stop();
+}
+
+/// #1423 co-land cancellation attribution: service:2, a dropped
+/// in-flight request on the second worker is cancelled exactly
+/// once through its recorded owner, that worker serves again
+/// (cleanup), and shutdown accounting settles every admission.
+#[test]
+fn service_n_cancellation_attribution_and_worker_cleanup() {
+    let dir = temp_dir("service-n-cancel");
+    let pack_path = write_pack(&dir);
+    let port = free_port();
+    let mut server = Server::start_with_args(&pack_path, port, &["--service-profile", "service:2"]);
+    assert!(server.ready_line.contains("\"startupWorkers\":2"));
+
+    // Warmup occupies worker 0 in round-robin; the long request
+    // lands on worker 1.
+    let r = http(port, "GET /js-text HTTP/1.1\r\nhost: t\r\n", None);
+    assert_eq!(r.status, 200);
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(b"GET /cancel?ms=1500 HTTP/1.1\r\nhost: t\r\n\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        drop(s);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Both workers serve again: the cancelled worker's slot cleaned.
+    for _ in 0..2 {
+        let r = http(port, "GET /js-text HTTP/1.1\r\nhost: t\r\n", None);
+        assert_eq!(r.status, 200, "fleet serves after cancellation cleanup");
+    }
+
+    unsafe {
+        libc::kill(server.child.id() as i32, libc::SIGTERM);
+    }
+    let status = server.child.wait().expect("reap");
+    assert!(status.success(), "graceful exit, got {status:?}");
+    let mut complete: Option<String> = None;
+    for _ in 0..50 {
+        let logs = server.drain_logs();
+        if let Some(line) = logs
+            .iter()
+            .find(|l| l.contains("\"event\":\"shutdown.complete\""))
+        {
+            complete = Some(line.clone());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let complete = complete.unwrap_or_else(|| panic!("shutdown.complete missing"));
+    let report: Value = serde_json::from_str(&complete).unwrap();
+    assert_eq!(report["invocations"]["pending"], 0, "{complete}");
+    assert_eq!(
+        report["invocations"]["registered"], report["invocations"]["settled"],
+        "{complete}"
+    );
+    assert_eq!(
+        report["stats"]["cancelled_invocations"], 1,
+        "exactly one owner-scoped cancellation: {complete}"
+    );
+}

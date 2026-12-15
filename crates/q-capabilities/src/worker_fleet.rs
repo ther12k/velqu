@@ -78,7 +78,11 @@ pub struct IllegalTransition {
 
 impl std::fmt::Display for IllegalTransition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "illegal worker transition: {:?} on {:?}", self.from, self.event)
+        write!(
+            f,
+            "illegal worker transition: {:?} on {:?}",
+            self.from, self.event
+        )
     }
 }
 
@@ -126,12 +130,18 @@ pub fn saturation_event(
             Some(WorkerEvent::SaturationHighWatermark)
         }
         WorkerState::Saturated
-            if live_slots <= slot_capacity * 4 / 5 && queue_depth <= queue_bound * 4 / 5 =>
+            if live_slots <= low_watermark(slot_capacity)
+                && queue_depth <= low_watermark(queue_bound) =>
         {
             Some(WorkerEvent::SaturationLowWatermark)
         }
         _ => None,
     }
+}
+
+/// floor(0.8 * bound) without overflow at u64 extremes.
+fn low_watermark(bound: u64) -> u64 {
+    (bound / 5) * 4 + (bound % 5) * 4 / 5
 }
 
 /// One worker slot: identity + state, interior-synchronized so health
@@ -175,8 +185,35 @@ impl WorkerSlot {
     /// Apply one event atomically against identity+state. On
     /// RecoveryOk the generation increments in the same step, so no
     /// observer sees Ready under the predecessor generation.
-    pub fn apply(&self, event: WorkerEvent) -> Result<(WorkerIdentity, WorkerState), IllegalTransition> {
+    pub fn apply(
+        &self,
+        event: WorkerEvent,
+    ) -> Result<(WorkerIdentity, WorkerState), IllegalTransition> {
+        self.apply_inner(None, event)
+    }
+
+    /// Generation-aware transition (spec B4): an event bound to a
+    /// stale generation must never mutate the replacement's state.
+    pub fn apply_as(
+        &self,
+        identity: WorkerIdentity,
+        event: WorkerEvent,
+    ) -> Result<(WorkerIdentity, WorkerState), IllegalTransition> {
+        self.apply_inner(Some(identity), event)
+    }
+
+    fn apply_inner(
+        &self,
+        expected: Option<WorkerIdentity>,
+        event: WorkerEvent,
+    ) -> Result<(WorkerIdentity, WorkerState), IllegalTransition> {
         let mut g = self.inner.lock().unwrap();
+        if let Some(expected) = expected {
+            if g.0 != expected {
+                self.illegal_transitions.fetch_add(1, Ordering::Relaxed);
+                return Err(IllegalTransition { from: g.1, event });
+            }
+        }
         match transition(g.1, event) {
             Ok(to) => {
                 if event == WorkerEvent::RecoveryOk {
@@ -295,16 +332,11 @@ impl TerminalSettlement {
 
     /// Attempt the terminal transition. `Ok(outcome)` for the single
     /// winner; `Err(linearized)` for everyone else.
-    pub fn try_settle(
-        &self,
-        outcome: TerminalOutcome,
-    ) -> Result<TerminalOutcome, TerminalOutcome> {
-        match self.code.compare_exchange(
-            0,
-            outcome.code(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+    pub fn try_settle(&self, outcome: TerminalOutcome) -> Result<TerminalOutcome, TerminalOutcome> {
+        match self
+            .code
+            .compare_exchange(0, outcome.code(), Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => Ok(outcome),
             Err(existing) => Err(TerminalOutcome::from_code(existing)
                 .expect("terminal code is only written by try_settle")),
@@ -344,7 +376,11 @@ mod tests {
             (S::Stopped, false, false),
         ] {
             assert_eq!(state.is_healthy(), healthy, "{state:?} healthy");
-            assert_eq!(state.is_admission_eligible(), eligible, "{state:?} eligible");
+            assert_eq!(
+                state.is_admission_eligible(),
+                eligible,
+                "{state:?} eligible"
+            );
         }
     }
 
@@ -354,13 +390,28 @@ mod tests {
         use WorkerState as S;
         assert_eq!(transition(S::Starting, E::InitOk), Ok(S::Ready));
         assert_eq!(transition(S::Starting, E::InitFail), Ok(S::Quarantined));
-        assert_eq!(transition(S::Ready, E::SaturationHighWatermark), Ok(S::Saturated));
-        assert_eq!(transition(S::Saturated, E::SaturationLowWatermark), Ok(S::Ready));
+        assert_eq!(
+            transition(S::Ready, E::SaturationHighWatermark),
+            Ok(S::Saturated)
+        );
+        assert_eq!(
+            transition(S::Saturated, E::SaturationLowWatermark),
+            Ok(S::Ready)
+        );
         assert_eq!(transition(S::Ready, E::QuarantineFault), Ok(S::Quarantined));
-        assert_eq!(transition(S::Saturated, E::QuarantineFault), Ok(S::Quarantined));
-        assert_eq!(transition(S::Quarantined, E::ReplacementBuildBegins), Ok(S::Recovering));
+        assert_eq!(
+            transition(S::Saturated, E::QuarantineFault),
+            Ok(S::Quarantined)
+        );
+        assert_eq!(
+            transition(S::Quarantined, E::ReplacementBuildBegins),
+            Ok(S::Recovering)
+        );
         assert_eq!(transition(S::Recovering, E::RecoveryOk), Ok(S::Ready));
-        assert_eq!(transition(S::Recovering, E::RecoveryFail), Ok(S::Quarantined));
+        assert_eq!(
+            transition(S::Recovering, E::RecoveryFail),
+            Ok(S::Quarantined)
+        );
         assert_eq!(transition(S::Draining, E::DrainSettled), Ok(S::Stopped));
     }
 
@@ -512,5 +563,36 @@ mod tests {
             }
         }
         assert_eq!(cell.outcome(), Some(linearized));
+    }
+
+    #[test]
+    fn saturation_low_watermark_is_overflow_safe() {
+        use WorkerState as S;
+        // u64::MAX * 4 / 5 would overflow; floor(0.8 * MAX) must not.
+        let bound = u64::MAX;
+        assert_eq!(
+            saturation_event(S::Saturated, low_watermark(bound), bound, 0, 0),
+            Some(WorkerEvent::SaturationLowWatermark)
+        );
+        assert_eq!(
+            saturation_event(S::Saturated, low_watermark(bound) + 1, bound, 0, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn stale_generation_transition_is_rejected() {
+        let s = slot_ready();
+        let gen0 = s.identity();
+        s.apply(WorkerEvent::QuarantineFault).unwrap();
+        s.apply(WorkerEvent::ReplacementBuildBegins).unwrap();
+        s.apply(WorkerEvent::RecoveryOk).unwrap();
+        // Event bound to generation 0 cannot quarantine generation 1.
+        assert!(s.apply_as(gen0, WorkerEvent::QuarantineFault).is_err());
+        assert_eq!(s.state(), WorkerState::Ready);
+        // Current generation can.
+        let gen1 = s.identity();
+        assert!(s.apply_as(gen1, WorkerEvent::QuarantineFault).is_ok());
+        assert_eq!(s.state(), WorkerState::Quarantined);
     }
 }
