@@ -856,7 +856,13 @@ export function openapiFor(app: ExtractedApp): Record<string, unknown> {
           ? { ...conv(v.inner as Record<string, unknown>), "x-fallback": v.reason }
           : { "x-fallback": v.reason };
       }
-      if (v.kind === "optional" || v.kind === "nullable") return conv(v.inner as Record<string, unknown>);
+      if (v.kind === "optional") return conv(v.inner as Record<string, unknown>);
+      if (v.kind === "nullable") {
+        // OpenAPI 3.1: null is a type, distinct from missing/optional.
+        const inner = conv(v.inner as Record<string, unknown>);
+        const t = inner.type;
+        return { ...inner, type: Array.isArray(t) ? [...t, "null"] : [t, "null"] };
+      }
       if (v.kind === "object") {
         out.type = "object";
         const props: Record<string, unknown> = {};
