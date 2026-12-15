@@ -1098,6 +1098,27 @@ impl CoordinatorInner {
         self.drain_snapshot()
     }
 
+    /// Deadline preflight for every EXTERNAL terminal-entry
+    /// path (Dot P2): install the published plan and advance
+    /// expiry to now before the caller writes any terminal
+    /// outcome. Without it, a Drop / start refusal / detach /
+    /// ack that wins this mutex after the force deadline —
+    /// before either `begin_drain_plan` caller installs the
+    /// drain — settles directly via `settle_record_locked`
+    /// with `pending_at_drain` still false: the record commits
+    /// `Cancelled` with no `drain_forced` flag and no aborted
+    /// count, and installing the drain afterwards excludes the
+    /// already-terminal record, so the shutdown report
+    /// undercounts aborted work. The force-settlement loop
+    /// inside `advance_drain_locked` and the latch's queued
+    /// settlement use the internal `settle_record_locked`
+    /// primitive directly (they already advanced), so this
+    /// preflight cannot recurse.
+    fn deadline_preflight_locked(&mut self) {
+        let now_ns = self.now_ns();
+        self.advance_drain_locked(now_ns);
+    }
+
     /// Install the drain record from the published shutdown
     /// plan, if one was published and no drain record exists
     /// yet. Anchored at the plan's start instant, never at the
@@ -1457,6 +1478,11 @@ impl AdmissionCoordinator {
     /// that admission has no pending unit (duplicate/late ack).
     pub fn acknowledge_terminal_admission(&self, admission_id: u64) -> bool {
         let mut g = self.inner.lock().unwrap();
+        // Deadline preflight (Dot P2): an ack that wins the
+        // mutex after the force deadline must observe the
+        // forced settlement (drain_forced + aborted count),
+        // not settle abandoned work itself uncounted.
+        g.deadline_preflight_locked();
         if g.pending_terminal_acks.remove(&admission_id).is_some() {
             g.live = g.live.saturating_sub(1);
             if let Some(record) = g.records.get_mut(&admission_id) {
@@ -1501,9 +1527,14 @@ impl AdmissionCoordinator {
         if event == WorkerEvent::ShutdownSignal {
             // Shutdown is fleet-wide (spec precedence): it begins
             // the bounded drain for every worker, never just one
-            // slot, and never extends an existing deadline.
-            let now = g.now_ns();
-            g.begin_drain_locked(now);
+            // slot, and never extends an existing deadline. A
+            // published plan anchors it; only with no plan does
+            // this signal's own instant start the clock.
+            g.install_published_plan_locked();
+            if g.drain.is_none() {
+                let now = g.now_ns();
+                g.begin_drain_locked(now);
+            }
         }
         match g.slots.get(idx) {
             Some(slot) if event == WorkerEvent::ShutdownSignal => Ok(slot.snapshot()),
@@ -1565,12 +1596,24 @@ impl AdmissionCoordinator {
         // mutex, expiry-sensitive mutations must already see
         // the plan.
         self.publish_shutdown_plan(plan);
-        self.begin_drain_at_instant(plan.started_at())
+        // Anchor at the fence WINNER, not this call's argument:
+        // if another plan was published first, this call lost
+        // the fence and must not anchor the drain record at
+        // its own (later) start instant.
+        let winner = *self.plan_fence.get().unwrap_or(&plan);
+        self.begin_drain_at_instant(winner.started_at())
     }
 
     /// `begin_drain` anchored at an explicit monotonic instant.
     pub fn begin_drain_at_instant(&self, started_at: std::time::Instant) -> DrainSnapshot {
         let mut g = self.inner.lock().unwrap();
+        // A published plan outranks the explicit instant: the
+        // fence winner's start is the one trusted shutdown
+        // instant, whoever installs the drain record.
+        g.install_published_plan_locked();
+        if g.drain.is_some() {
+            return g.drain_snapshot();
+        }
         let now_ns = g.ns_at(started_at);
         g.begin_drain_locked(now_ns)
     }
@@ -1579,10 +1622,12 @@ impl AdmissionCoordinator {
     /// clock (deterministic temporal tests, spec acceptance
     /// matrix).
     pub fn begin_drain_at(&self, now_ms: u64) -> DrainSnapshot {
-        self.inner
-            .lock()
-            .unwrap()
-            .begin_drain_locked(now_ms.saturating_mul(1_000_000))
+        let mut g = self.inner.lock().unwrap();
+        g.install_published_plan_locked();
+        if g.drain.is_some() {
+            return g.drain_snapshot();
+        }
+        g.begin_drain_locked(now_ms.saturating_mul(1_000_000))
     }
 
     /// Advance the drain state machine to `now_ms`: arm the
@@ -1813,6 +1858,10 @@ impl AdmissionCoordinator {
         now_ms: u64,
     ) -> Result<RevalidationOutcome, RevalidationError> {
         let mut g = self.inner.lock().unwrap();
+        // A published plan is draining even if neither
+        // begin_drain_plan caller linearized yet: reopening
+        // must report admission_still_draining truthfully.
+        g.install_published_plan_locked();
         let latch = g
             .integrity_latch
             .as_ref()
@@ -2066,8 +2115,10 @@ impl AdmissionCoordinator {
         invocation_id: u64,
     ) -> Result<Admission, AdmissionRejection> {
         // A published plan closes admission even before the
-        // gate flip / begin_drain_plan linearizes.
-        g.install_published_plan_locked();
+        // gate flip / begin_drain_plan linearizes; the
+        // preflight also force-settles overdue work so this
+        // refusal never leaves stale pending accounting.
+        g.deadline_preflight_locked();
         let states = g.states();
         let healthy = states.iter().filter(|s| s.is_healthy()).count();
         let eligible: Vec<usize> = states
@@ -2238,6 +2289,11 @@ impl Admission {
             drain_gate.is_some_and(|gate| gate.is_draining()),
             quarantined,
         );
+        // Deadline preflight (Dot P2): a start refusal after
+        // the force deadline must observe the forced
+        // settlement, not settle queued work itself with
+        // pending_at_drain still false (uncounted aborted).
+        g.deadline_preflight_locked();
         let (identity, state) = g
             .slots
             .get(self.owner.identity.worker_index)
@@ -2329,6 +2385,9 @@ impl Admission {
     pub fn detach_awaiting_terminal_ack(&self) {
         let mut phase = self.phase.lock().unwrap();
         let mut g = self.inner.lock().unwrap();
+        // Deadline preflight (Dot P2): see
+        // `deadline_preflight_locked`.
+        g.deadline_preflight_locked();
         match *phase {
             AdmissionPhase::Reserved => {
                 g.reserved = g.reserved.saturating_sub(1);
@@ -2416,10 +2475,13 @@ impl Admission {
     /// delivery as Abandoned unless already delivered or
     /// suppressed. Does not settle the terminal outcome.
     pub fn abandon_delivery(&self) {
-        self.inner
-            .lock()
-            .unwrap()
-            .abandon_delivery_locked(self.admission_id);
+        let mut g = self.inner.lock().unwrap();
+        // Deadline preflight (Dot P2): abandoning delivery
+        // after the force deadline observes the forced
+        // settlement first, so a later ack cannot settle
+        // abandoned work uncounted.
+        g.deadline_preflight_locked();
+        g.abandon_delivery_locked(self.admission_id);
     }
 
     pub fn snapshot(&self) -> Option<InvocationSnapshot> {
@@ -2437,6 +2499,11 @@ impl Admission {
     pub fn acknowledge_terminal(&self) {
         let mut phase = self.phase.lock().unwrap();
         let mut g = self.inner.lock().unwrap();
+        // Deadline preflight (Dot P2): see
+        // `deadline_preflight_locked`. Runs even on the
+        // Released early-return path, so an ack-before-settle
+        // record still force-settles at the boundary.
+        g.deadline_preflight_locked();
         let never_started = *phase == AdmissionPhase::Reserved;
         match *phase {
             AdmissionPhase::Reserved => {
@@ -2503,6 +2570,12 @@ impl Drop for Admission {
         // delivery is never rewritten.
         let mut phase = self.phase.lock().unwrap();
         let mut g = self.inner.lock().unwrap();
+        // Deadline preflight (Dot P2): a drop that wins the
+        // mutex after the force deadline — plan fenced, drain
+        // record not yet installed — must observe the forced
+        // settlement (drain_forced + aborted count), not
+        // settle directly uncounted.
+        g.deadline_preflight_locked();
         match *phase {
             AdmissionPhase::Reserved => {
                 g.reserved = g.reserved.saturating_sub(1);
@@ -3415,6 +3488,134 @@ mod tests {
         );
         // Admission refuses from the installed drain.
         assert_eq!(c.admit(2).err(), Some(AdmissionRejection::SharedIntegrity));
+    }
+
+    #[test]
+    fn late_terminal_writers_observe_forced_settlement() {
+        // Dot P2 ordering, every external terminal-entry path:
+        // plan fenced, force deadline passes with NO drain
+        // record installed and no poll, then Drop / start
+        // refusal / detach / ack wins the mutex. Each must
+        // observe the forced settlement (drain_forced, aborted
+        // counted exactly once, logical_pending decremented
+        // exactly once) — never settle directly with
+        // pending_at_drain still false and undercount aborted.
+        fn fenced_past_force() -> (AdmissionCoordinator, DrainConfig) {
+            let config = DrainConfig::new(30, 20);
+            let c = AdmissionCoordinator::with_drain_config(1, 10, config);
+            (c, config)
+        }
+        fn publish_and_expire(c: &AdmissionCoordinator, config: DrainConfig) {
+            assert!(c.publish_shutdown_plan(ShutdownPlan::start_now(config)));
+            std::thread::sleep(std::time::Duration::from_millis(90));
+        }
+        fn assert_forced(c: &AdmissionCoordinator, admission_id: u64) {
+            let record = c.invocation_snapshot(admission_id).unwrap();
+            assert_eq!(record.terminal, Some(TerminalOutcome::Cancelled));
+            assert!(record.drain_forced, "force-settled at plan deadline");
+            let snap = c.drain_snapshot();
+            assert_eq!(snap.phase, DrainPhase::LogicalSettled);
+            assert_eq!((snap.completed, snap.aborted), (0, 1));
+            assert_eq!(snap.logical_pending, 0);
+            // A later poll/ack cannot double-count or
+            // double-decrement.
+            let snap = c.poll_drain();
+            assert_eq!((snap.completed, snap.aborted), (0, 1));
+            assert_eq!(snap.logical_pending, 0);
+        }
+
+        // Late Drop (live work).
+        {
+            let (c, config) = fenced_past_force();
+            let a = c.admit(1).unwrap();
+            assert_eq!(a.start(), Ok(()));
+            let id = a.admission_id();
+            publish_and_expire(&c, config);
+            drop(a);
+            assert_forced(&c, id);
+            // Physical unit still charged until worker ack;
+            // the ack releases it exactly once.
+            assert_eq!(c.ledger().live, 1);
+            assert!(c.acknowledge_terminal_admission(id));
+            assert_eq!(c.ledger().live, 0);
+            assert!(!c.acknowledge_terminal_admission(id));
+            assert_eq!(c.drain_snapshot().aborted, 1);
+        }
+        // Late start refusal (queued work).
+        {
+            let (c, config) = fenced_past_force();
+            let a = c.admit(1).unwrap();
+            let id = a.admission_id();
+            publish_and_expire(&c, config);
+            assert_eq!(a.start(), Err(AdmissionRejection::Draining));
+            assert_forced(&c, id);
+            assert_eq!(c.ledger().reserved, 0);
+        }
+        // Late detach (never-started reservation).
+        {
+            let (c, config) = fenced_past_force();
+            let a = c.admit(1).unwrap();
+            let id = a.admission_id();
+            publish_and_expire(&c, config);
+            a.detach_awaiting_terminal_ack();
+            assert_forced(&c, id);
+            assert_eq!(c.ledger().reserved, 0);
+        }
+        // Late Admission ack (never started).
+        {
+            let (c, config) = fenced_past_force();
+            let a = c.admit(1).unwrap();
+            let id = a.admission_id();
+            publish_and_expire(&c, config);
+            a.acknowledge_terminal();
+            assert_forced(&c, id);
+            assert_eq!(c.ledger().reserved, 0);
+        }
+        // Late coordinator ack (caller abandoned, awaiting ack).
+        {
+            let (c, config) = fenced_past_force();
+            let a = c.admit(1).unwrap();
+            assert_eq!(a.start(), Ok(()));
+            let id = a.admission_id();
+            a.detach_awaiting_terminal_ack();
+            publish_and_expire(&c, config);
+            assert!(c.acknowledge_terminal_admission(id));
+            assert_forced(&c, id);
+            assert_eq!(c.ledger().live, 0);
+        }
+        // Late Admission ack (live, caller present).
+        {
+            let (c, config) = fenced_past_force();
+            let a = c.admit(1).unwrap();
+            assert_eq!(a.start(), Ok(()));
+            let id = a.admission_id();
+            publish_and_expire(&c, config);
+            a.acknowledge_terminal();
+            assert_forced(&c, id);
+            assert_eq!(c.ledger().live, 0);
+        }
+    }
+
+    #[test]
+    fn begin_drain_plan_anchors_at_fence_winner_not_loser() {
+        // Dot P3: first publication wins; a second
+        // begin_drain_plan with a later plan must anchor the
+        // drain record at the winner's start, not its own.
+        let config = DrainConfig::new(30, 20);
+        let c = AdmissionCoordinator::with_drain_config(1, 10, config);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        let winner = ShutdownPlan::start_now(config);
+        assert!(c.publish_shutdown_plan(winner));
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        // Loser plan starts now; anchoring at it would leave
+        // the work pending for another full drain window.
+        let loser = ShutdownPlan::start_now(config);
+        c.begin_drain_plan(loser);
+        let snap = c.poll_drain();
+        assert_eq!(snap.phase, DrainPhase::LogicalSettled);
+        assert_eq!((snap.completed, snap.aborted), (0, 1));
+        assert!(a.snapshot().unwrap().drain_forced);
     }
 
     #[test]

@@ -338,7 +338,21 @@ installs the drain record from that fence under the
 coordinator mutex before deciding, so contention carrying
 past the force deadline cannot let a latch that wins the mutex
 before either `begin_drain` caller settle queued work as
-shared-integrity instead of forced-cancelled. A racing
+shared-integrity instead of forced-cancelled. The same
+deadline preflight (install from the fence, advance expiry to
+now) runs on EVERY external terminal-entry path — admission
+Drop, start refusal, detach, delivery abandon, and both
+terminal-ack entry points — before any of them writes a
+terminal outcome: a late Drop/ack/refusal that wins the mutex
+after the force deadline observes the forced settlement
+(`drain_forced`, aborted counted exactly once) instead of
+settling directly with `pending_at_drain` still false and
+undercounting aborted work in the shutdown report. Only the
+internal force-settlement loop and the latch's queued
+settlement write terminal outcomes without the preflight, and
+both already advanced expiry in the same lock acquisition.
+First fence publication wins: a later `begin_drain_plan`
+anchors at the winner's start instant, never its own. A racing
 admit/start sampling the drain signal in that window refuses
 without starting the coordinator drain clock; deadlines anchor
 only at the plan. The watchdog exits incomplete at `force_at + 13s`
