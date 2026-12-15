@@ -38,21 +38,27 @@ Sources: `packages/{schema,core,contract,treaty}`, `benchmarks/type-scale/`,
 
 ## Scale results from the corrected harness
 
-Captured at commit `cf149038` on a shared 4-vCPU VM (AMD EPYC). The harness
-takes one sample per size, and the host showed bursty CPU steal when checked
-a few minutes later, so these are single noisy samples rather than a verdict.
+Captured at commit `23d7aa5c` on a shared 4-vCPU VM (AMD EPYC). The harness
+takes one sample per size, so these are single samples rather than a verdict.
+The host reported about 0.03% CPU steal over the run window, against bursty
+steal during the earlier sample below.
 
 | Routes | fresh `tsc` | peak RSS | recorded budget |
 |---:|---:|---:|---:|
-| 100 | 2.575 s | 253 MiB | ≤1.5 s |
-| 500 | 5.603 s | 347 MiB | ≤3.0 s |
-| 1,000 | 11.836 s | 473 MiB | ≤5.0 s |
+| 100 | 1.181 s | 253 MiB | ≤1.5 s |
+| 500 | 2.713 s | 345 MiB | ≤3.0 s |
+| 1,000 | 6.812 s | 527 MiB | ≤5.0 s |
 
-Source: `benchmarks/type-scale/results.json`. A repeat on the same host gave
-2.480 s / 5.859 s / 10.925 s, and a quieter run an hour earlier gave
-0.986 s / 2.788 s / 6.862 s. The 1,000-route time exceeded its budget in
-every sample; the 100- and 500-route verdicts depend on host load. Time grows
-roughly linearly with route count after a fixed `tsc` startup cost, so the
+Source: `benchmarks/type-scale/results.json`. Three earlier single samples on
+the same host gave 2.575 s / 5.603 s / 11.836 s (captured at `cf149038`, with
+bursty CPU steal; that sample's raw file is retained at commit `23d2e73e`),
+2.480 s / 5.859 s / 10.925 s (a repeat), and 0.986 s / 2.788 s / 6.862 s (a
+quieter run). Across the four samples the 1,000-route time exceeded its
+budget every time; the 100- and 500-route times were under budget in the two
+quiet samples and over it in the other two. Time more than doubles from 500
+to 1,000 routes in every sample, and a fixed-cost-plus-linear fit through
+this sample's 100- and 500-route points predicts 4.6 s at 1,000 routes
+against 6.8 s measured. Single samples cannot establish the curve, but the
 earlier "10× routes ≈ 1.3× time" reading does not hold under the corrected
 harness.
 
