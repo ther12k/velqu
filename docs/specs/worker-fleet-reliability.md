@@ -330,9 +330,11 @@ stall the signal thread after arming, but neither can starve
 the watchdog. The guarantee is scoped to a watchdog that
 successfully armed; failure to spawn the signal thread rejects
 startup, and a shutdown completing normally exits first so the
-watchdog never fires. A watchdog exit carries no
-`shutdown.complete` report — exit `4` without a report is
-bounded-but-incomplete, never graceful success.
+watchdog never fires. A watchdog exit may carry no
+`shutdown.complete` report (a report may already have been
+emitted before a later teardown stall) — exit `4` is the
+authoritative bounded-but-incomplete signal either way, never
+graceful success.
 Cancel delivery is claimed exactly once per invocation through
 the ownership registry — shutdown driver, connection-drop guard,
 and outer-timeout notify share one claim gate, so no

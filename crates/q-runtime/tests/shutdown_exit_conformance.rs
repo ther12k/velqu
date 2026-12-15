@@ -558,8 +558,12 @@ const STARVED_SIGNAL_CHILD_ENV: &str = "VELQU_SHUTDOWN_STARVED_SIGNAL_CHILD";
 
 /// Regression (Dot P2, #1453): the watchdog must arm even when
 /// the Tokio pool is starved BEFORE SIGTERM arrives and the
-/// drain lock is contended. Child mirrors production ordering:
-/// block signals, spawn the dedicated sigwait thread whose
+/// drain lock is contended. Parent blocks signals pre-exec (mask
+/// preserved across exec, harness threads inherit it — blocking
+/// inside the test thread alone would leave the libtest main
+/// thread unblocked and default-killable) and waits for the
+/// child's readiness handshake. Child mirrors production
+/// ordering: spawn the dedicated sigwait thread whose
 /// callback arms the watchdog FIRST and then blocks forever
 /// (contended coordinator lock), and block the main thread
 /// (starved runtime — nothing else can run). Parent sends
@@ -583,13 +587,19 @@ fn signal_thread_arms_watchdog_under_starvation() {
             std::thread::sleep(Duration::from_secs(30));
         });
         assert!(spawned, "signal thread spawns");
+        // Readiness handshake: parent must not SIGTERM until the
+        // sigwait thread exists (mask already blocked pre-exec).
+        use std::io::Write;
+        println!("VELQU_SIGNAL_CHILD_READY");
+        std::io::stdout().flush().expect("flush readiness");
         // Starved runtime: main thread never runs shutdown work.
         std::thread::sleep(Duration::from_secs(30));
         std::process::exit(0);
     }
     let exe = std::env::current_exe().expect("current exe");
     let started = Instant::now();
-    let mut child = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args([
             "--exact",
             "signal_thread_arms_watchdog_under_starvation",
@@ -597,11 +607,70 @@ fn signal_thread_arms_watchdog_under_starvation() {
         ])
         .env(STARVED_SIGNAL_CHILD_ENV, "1")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn child");
-    // Let the child block signals + spawn the sigwait thread.
-    std::thread::sleep(Duration::from_millis(500));
+        .stderr(Stdio::piped());
+    // Block SIGTERM/SIGINT in the child BEFORE exec: the mask is
+    // preserved across exec, so the libtest harness main thread
+    // and every thread it spawns inherit it. Blocking only from
+    // inside the test function is thread-local — the harness
+    // main thread stays unblocked and a process-directed SIGTERM
+    // would default-kill the child instead of reaching sigwait.
+    // SAFETY: the pre_exec closure runs in the forked child
+    // before exec; sigemptyset/sigaddset/sigprocmask are
+    // async-signal-safe and touch only stack data.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().expect("spawn child");
+    // Readiness handshake (no fixed sleep): wait until the child
+    // reports its sigwait thread spawned, bounded, and fail if
+    // the child exits first.
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut stdout = child.stdout.take().expect("child stdout");
+        let fd = stdout.as_raw_fd();
+        let mut seen = Vec::new();
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while !String::from_utf8_lossy(&seen).contains("VELQU_SIGNAL_CHILD_READY") {
+            assert!(
+                Instant::now() < ready_deadline,
+                "child never reported readiness: {}",
+                String::from_utf8_lossy(&seen)
+            );
+            if let Some(status) = child.try_wait().expect("poll child") {
+                panic!(
+                    "child exited {status} before readiness: {}",
+                    String::from_utf8_lossy(&seen)
+                );
+            }
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: pfd is valid stack data; 100ms timeout.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+            assert!(rc >= 0, "poll child stdout");
+            if rc > 0 && pfd.revents & libc::POLLIN != 0 {
+                let mut buf = [0u8; 4096];
+                let n = stdout.read(&mut buf).expect("read child stdout");
+                assert!(n > 0, "child stdout closed before readiness");
+                seen.extend_from_slice(&buf[..n]);
+            }
+        }
+        // Keep the pipe open until exit assertions below; dropping
+        // it here is fine (child writes nothing more).
+        drop(stdout);
+    }
     // SAFETY: child pid from a live Child handle.
     let rc = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     assert_eq!(rc, 0, "SIGTERM delivered");
