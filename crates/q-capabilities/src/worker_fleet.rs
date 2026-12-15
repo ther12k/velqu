@@ -7,7 +7,8 @@
 //! the eligible set, the physical reservation ledger, shutdown /
 //! shared-integrity latch, and replacement/backoff are Phases 2-4
 //! and deliberately NOT implemented here; nothing in this module
-//! changes serving admission behavior by itself.
+//! changes serving admission behavior by itself. Phase 2 adds
+//! the atomic AdmissionCoordinator + physical ledger below.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
@@ -352,6 +353,320 @@ impl TerminalSettlement {
     }
 }
 
+/// Typed admission rejection (spec P1.6). Precedence under
+/// simultaneity, highest first: shared-integrity > draining >
+/// physical-capacity > saturated > no-eligible-worker.
+/// Physical-capacity never masks no-eligible-worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdmissionRejection {
+    SharedIntegrity,
+    Draining,
+    PhysicalCapacity,
+    Saturated,
+    NoEligibleWorker,
+}
+
+impl AdmissionRejection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AdmissionRejection::SharedIntegrity => "shared-integrity",
+            AdmissionRejection::Draining => "draining",
+            AdmissionRejection::PhysicalCapacity => "physical-capacity",
+            AdmissionRejection::Saturated => "saturated",
+            AdmissionRejection::NoEligibleWorker => "no-eligible-worker",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            AdmissionRejection::SharedIntegrity => 0,
+            AdmissionRejection::Draining => 1,
+            AdmissionRejection::PhysicalCapacity => 2,
+            AdmissionRejection::Saturated => 3,
+            AdmissionRejection::NoEligibleWorker => 4,
+        }
+    }
+}
+
+impl std::fmt::Display for AdmissionRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::error::Error for AdmissionRejection {}
+
+/// Physical ledger snapshot. Invariant at every linearization
+/// point: `live + reserved <= bound` (spec round-4 R2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerSnapshot {
+    pub live: u64,
+    pub reserved: u64,
+    pub bound: u64,
+}
+
+impl LedgerSnapshot {
+    pub fn committed(self) -> u64 {
+        self.live.saturating_add(self.reserved)
+    }
+
+    pub fn has_headroom(self) -> bool {
+        self.committed() < self.bound
+    }
+}
+
+struct CoordinatorInner {
+    slots: Vec<std::sync::Arc<WorkerSlot>>,
+    cursor: usize,
+    draining: bool,
+    shared_integrity_latched: bool,
+    live: u64,
+    reserved: u64,
+    bound: u64,
+    rejections: [u64; 5],
+}
+
+impl CoordinatorInner {
+    fn ledger(&self) -> LedgerSnapshot {
+        LedgerSnapshot {
+            live: self.live,
+            reserved: self.reserved,
+            bound: self.bound,
+        }
+    }
+
+    fn states(&self) -> Vec<WorkerState> {
+        self.slots.iter().map(|s| s.state()).collect()
+    }
+}
+
+/// Atomic admission coordinator (Packet 2 Phase 2, spec B2).
+///
+/// One mutex linearizes admission against worker state/generation,
+/// the drain and shared-integrity gates, round-robin selection over
+/// the eligible set only, and the physical-ledger reservation.
+/// Worker transitions that affect admission MUST go through this
+/// coordinator (`apply_event` / `quarantine` / gate setters);
+/// mutating a slot behind its back would break the snapshot
+/// guarantee every rejection reason relies on.
+pub struct AdmissionCoordinator {
+    inner: std::sync::Arc<Mutex<CoordinatorInner>>,
+}
+
+impl AdmissionCoordinator {
+    /// Fleet of `worker_count` initialized (Ready, generation 0)
+    /// workers with aggregate physical bound `bound`. A zero bound
+    /// admits nothing (fail-closed, physical-capacity).
+    pub fn new(worker_count: usize, bound: u64) -> Self {
+        let slots = (0..worker_count)
+            .map(|i| {
+                let slot = WorkerSlot::new(i);
+                let _ = slot.apply(WorkerEvent::InitOk);
+                std::sync::Arc::new(slot)
+            })
+            .collect();
+        AdmissionCoordinator {
+            inner: std::sync::Arc::new(Mutex::new(CoordinatorInner {
+                slots,
+                cursor: 0,
+                draining: false,
+                shared_integrity_latched: false,
+                live: 0,
+                reserved: 0,
+                bound,
+                rejections: [0; 5],
+            })),
+        }
+    }
+
+    pub fn identity(&self, idx: usize) -> Option<WorkerIdentity> {
+        let g = self.inner.lock().unwrap();
+        g.slots.get(idx).map(|s| s.identity())
+    }
+
+    pub fn worker_state(&self, idx: usize) -> Option<WorkerState> {
+        let g = self.inner.lock().unwrap();
+        g.slots.get(idx).map(|s| s.state())
+    }
+
+    pub fn gates(&self) -> FleetGateSnapshot {
+        let g = self.inner.lock().unwrap();
+        fleet_gates(g.states(), g.draining, g.shared_integrity_latched)
+    }
+
+    pub fn ledger(&self) -> LedgerSnapshot {
+        self.inner.lock().unwrap().ledger()
+    }
+
+    pub fn rejection_count(&self, reason: AdmissionRejection) -> u64 {
+        self.inner.lock().unwrap().rejections[reason.index()]
+    }
+
+    /// Worker transition linearized against admission.
+    pub fn apply_event(
+        &self,
+        idx: usize,
+        event: WorkerEvent,
+    ) -> Result<(WorkerIdentity, WorkerState), IllegalTransition> {
+        let g = self.inner.lock().unwrap();
+        match g.slots.get(idx) {
+            Some(slot) => slot.apply(event),
+            None => Err(IllegalTransition {
+                from: WorkerState::Stopped,
+                event,
+            }),
+        }
+    }
+
+    /// Quarantine one worker (isolation, D3): healthy peers stay
+    /// eligible. Idempotent for already-quarantined/recovering
+    /// workers; returns the resulting state if the slot exists.
+    pub fn quarantine(&self, idx: usize) -> Option<WorkerState> {
+        let g = self.inner.lock().unwrap();
+        let slot = g.slots.get(idx)?;
+        if matches!(slot.state(), WorkerState::Ready | WorkerState::Saturated) {
+            let _ = slot.apply(WorkerEvent::QuarantineFault);
+        }
+        Some(slot.state())
+    }
+
+    pub fn set_draining(&self, draining: bool) {
+        self.inner.lock().unwrap().draining = draining;
+    }
+
+    pub fn set_shared_integrity_latched(&self, latched: bool) {
+        self.inner.lock().unwrap().shared_integrity_latched = latched;
+    }
+
+    /// Admit one invocation: select the next eligible (Ready)
+    /// worker round-robin over the eligible set and reserve one
+    /// physical-ledger unit in the same atomic step. Rejection
+    /// reasons follow spec P1.6 precedence and are counted.
+    pub fn admit(&self, invocation_id: u64) -> Result<Admission, AdmissionRejection> {
+        let mut g = self.inner.lock().unwrap();
+        let states = g.states();
+        let healthy = states.iter().filter(|s| s.is_healthy()).count();
+        let eligible: Vec<usize> = states
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_admission_eligible())
+            .map(|(i, _)| i)
+            .collect();
+        let rejection = if g.shared_integrity_latched {
+            Some(AdmissionRejection::SharedIntegrity)
+        } else if g.draining {
+            Some(AdmissionRejection::Draining)
+        } else if eligible.is_empty() {
+            // Zero eligible: worker-state reason wins even when the
+            // physical bound is also exhausted (P1.6).
+            Some(if healthy > 0 {
+                AdmissionRejection::Saturated
+            } else {
+                AdmissionRejection::NoEligibleWorker
+            })
+        } else if !g.ledger().has_headroom() {
+            Some(AdmissionRejection::PhysicalCapacity)
+        } else {
+            None
+        };
+        if let Some(reason) = rejection {
+            g.rejections[reason.index()] += 1;
+            return Err(reason);
+        }
+        // Round-robin over the eligible set only: cursor is a
+        // worker index; advance to the next eligible at/after it,
+        // wrapping once. Quarantined/saturated workers are skipped
+        // and never consume a turn.
+        let start = if g.slots.is_empty() {
+            0
+        } else {
+            g.cursor % g.slots.len()
+        };
+        let chosen = eligible
+            .iter()
+            .copied()
+            .find(|&i| i >= start)
+            .unwrap_or(eligible[0]);
+        g.cursor = chosen + 1;
+        g.reserved += 1;
+        debug_assert!(g.ledger().committed() <= g.bound);
+        let owner = InvocationOwner {
+            identity: g.slots[chosen].identity(),
+            invocation_id,
+        };
+        Ok(Admission {
+            owner,
+            inner: std::sync::Arc::clone(&self.inner),
+            phase: Mutex::new(AdmissionPhase::Reserved),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmissionPhase {
+    Reserved,
+    Live,
+    Released,
+}
+
+/// One admitted invocation's physical-ledger unit. `start`
+/// converts reserved -> live atomically (Queued -> Running, total
+/// unchanged); `finish` (or drop) releases exactly once from
+/// whichever phase it is in. No path releases both a reservation
+/// and a live unit, and none releases neither.
+pub struct Admission {
+    owner: InvocationOwner,
+    inner: std::sync::Arc<Mutex<CoordinatorInner>>,
+    phase: Mutex<AdmissionPhase>,
+}
+
+impl Admission {
+    pub fn owner(&self) -> InvocationOwner {
+        self.owner
+    }
+
+    pub fn worker_index(&self) -> usize {
+        self.owner.identity.worker_index
+    }
+
+    /// Queued -> Running linearization: reservation becomes live.
+    /// Returns false if already started/released (no double charge).
+    pub fn start(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap();
+        if *phase != AdmissionPhase::Reserved {
+            return false;
+        }
+        let mut g = self.inner.lock().unwrap();
+        g.reserved = g.reserved.saturating_sub(1);
+        g.live += 1;
+        *phase = AdmissionPhase::Live;
+        true
+    }
+
+    /// Terminal release, exactly once. Safe to call repeatedly;
+    /// drop releases if the caller never does (cancellation path).
+    pub fn finish(&self) {
+        let mut phase = self.phase.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        match *phase {
+            AdmissionPhase::Reserved => {
+                g.reserved = g.reserved.saturating_sub(1);
+            }
+            AdmissionPhase::Live => {
+                g.live = g.live.saturating_sub(1);
+            }
+            AdmissionPhase::Released => return,
+        }
+        *phase = AdmissionPhase::Released;
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +909,129 @@ mod tests {
         let gen1 = s.identity();
         assert!(s.apply_as(gen1, WorkerEvent::QuarantineFault).is_ok());
         assert_eq!(s.state(), WorkerState::Quarantined);
+    }
+    #[test]
+    fn admission_round_robins_over_eligible_only() {
+        let c = AdmissionCoordinator::new(3, 100);
+        c.quarantine(1);
+        let owners: Vec<usize> = (0..4).map(|i| c.admit(i).unwrap().worker_index()).collect();
+        assert_eq!(owners, vec![0, 2, 0, 2], "quarantined worker skipped");
+        // Isolation: fleet ready + admission allowed with 1 quarantined.
+        let g = c.gates();
+        assert!(g.fleet_ready && g.admission_allowed);
+        assert_eq!((g.healthy_workers, g.eligible_workers), (2, 2));
+    }
+
+    #[test]
+    fn rejection_precedence_is_deterministic() {
+        use AdmissionRejection as R;
+        // Zero healthy -> no-eligible, even with bound exhausted.
+        let c = AdmissionCoordinator::new(1, 0);
+        c.quarantine(0);
+        assert_eq!(c.admit(1).err(), Some(R::NoEligibleWorker));
+        // Healthy saturated -> saturated (not physical-capacity).
+        let c = AdmissionCoordinator::new(1, 0);
+        c.apply_event(0, WorkerEvent::SaturationHighWatermark)
+            .unwrap();
+        assert_eq!(c.admit(1).err(), Some(R::Saturated));
+        // Eligible but bound full -> physical-capacity.
+        let c = AdmissionCoordinator::new(1, 0);
+        assert_eq!(c.admit(1).err(), Some(R::PhysicalCapacity));
+        // Draining beats physical-capacity; latch beats draining.
+        c.set_draining(true);
+        assert_eq!(c.admit(2).err(), Some(R::Draining));
+        c.set_shared_integrity_latched(true);
+        assert_eq!(c.admit(3).err(), Some(R::SharedIntegrity));
+        assert_eq!(c.rejection_count(R::PhysicalCapacity), 1);
+        assert_eq!(c.rejection_count(R::SharedIntegrity), 1);
+        // Mixed quarantine + saturation reports saturated (P1.6).
+        let c = AdmissionCoordinator::new(2, 100);
+        c.quarantine(0);
+        c.apply_event(1, WorkerEvent::SaturationHighWatermark)
+            .unwrap();
+        assert_eq!(c.admit(1).err(), Some(R::Saturated));
+    }
+
+    #[test]
+    fn ledger_reserve_convert_release_exactly_once() {
+        let c = AdmissionCoordinator::new(2, 2);
+        let a = c.admit(1).unwrap();
+        let b = c.admit(2).unwrap();
+        assert_eq!(
+            c.ledger(),
+            LedgerSnapshot {
+                live: 0,
+                reserved: 2,
+                bound: 2
+            }
+        );
+        assert_eq!(c.admit(3).err(), Some(AdmissionRejection::PhysicalCapacity));
+        // Start converts, total unchanged, no double charge.
+        assert!(a.start());
+        assert!(!a.start());
+        assert_eq!(
+            c.ledger(),
+            LedgerSnapshot {
+                live: 1,
+                reserved: 1,
+                bound: 2
+            }
+        );
+        // Finish live releases live only; repeat is a no-op.
+        a.finish();
+        a.finish();
+        assert_eq!(
+            c.ledger(),
+            LedgerSnapshot {
+                live: 0,
+                reserved: 1,
+                bound: 2
+            }
+        );
+        // Drop of a never-started admission releases its reservation.
+        drop(b);
+        assert_eq!(
+            c.ledger(),
+            LedgerSnapshot {
+                live: 0,
+                reserved: 0,
+                bound: 2
+            }
+        );
+    }
+
+    #[test]
+    fn last_ledger_unit_race_has_exactly_one_winner() {
+        let c = Arc::new(AdmissionCoordinator::new(4, 1));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let c = c.clone();
+                std::thread::spawn(move || c.admit(i).map(|a| a.worker_index()))
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| **r == Err(AdmissionRejection::PhysicalCapacity))
+                .count(),
+            7
+        );
+        let snap = c.ledger();
+        assert!(snap.committed() <= snap.bound, "no overshoot: {snap:?}");
+        assert_eq!(snap.reserved, 1, "no leaked reservation");
+    }
+
+    #[test]
+    fn quarantine_after_admission_does_not_move_owner() {
+        let c = AdmissionCoordinator::new(2, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.worker_index(), 0);
+        c.quarantine(0);
+        // Owned job keeps its generation; new admissions go to peer.
+        assert_eq!(a.owner().identity.worker_index, 0);
+        assert_eq!(c.admit(2).unwrap().worker_index(), 1);
+        assert!(c.gates().fleet_ready, "one quarantined, fleet stays up");
     }
 }

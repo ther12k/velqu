@@ -1470,7 +1470,8 @@ fn poisoned_runtime_marks_readiness_false() {
     let r = http(port, "GET /js-text HTTP/1.1\r\nhost: t\r\n", None);
     assert_eq!(r.status, 503, "dynamic JS routes 503 after quarantine");
     assert_eq!(r.header("retry-after"), Some("1"));
-    assert!(r.text().contains("engine quarantined"));
+    // Phase 2 typed admission rejection: zero eligible workers.
+    assert!(r.text().contains("no-eligible-worker"));
 
     server.stop();
 }
@@ -4721,10 +4722,9 @@ fn service_profile_drains_gracefully_and_reports_fleet_stats() {
     );
 }
 
-/// #1423 co-land failure path, explicit: with service:2, ONE
-/// unhealthy (poisoned/quarantined) worker currently fails fleet
-/// readiness and dynamic routes fleet-wide. This pins today's
-/// behavior; per-worker isolation is Phase 2 and is NOT claimed here.
+/// Packet 2 Phase 2 isolation: with service:2, ONE unhealthy
+/// (poisoned/quarantined) worker does not fail fleet readiness or
+/// dynamic routes while its healthy peer remains (D3).
 #[test]
 fn service_n_one_unhealthy_worker_failure_path() {
     let dir = temp_dir("service-n-unhealthy");
@@ -4741,11 +4741,15 @@ fn service_n_one_unhealthy_worker_failure_path() {
     assert_eq!(r.status, 200, "liveness stays green");
     let r = http(port, "GET /health/ready HTTP/1.1\r\nhost: t\r\n", None);
     assert_eq!(
-        r.status, 503,
-        "one unhealthy worker fails readiness (no isolation claim yet)"
+        r.status, 200,
+        "healthy peer keeps fleet ready (quarantine isolation)"
     );
-    let r = http(port, "GET /js-text HTTP/1.1\r\nhost: t\r\n", None);
-    assert_eq!(r.status, 503, "dynamic routes fail closed fleet-wide today");
+    // Dynamic routes keep serving on the healthy peer, repeatedly:
+    // admission selects over the eligible set only.
+    for _ in 0..3 {
+        let r = http(port, "GET /js-text HTTP/1.1\r\nhost: t\r\n", None);
+        assert_eq!(r.status, 200, "dynamic routes serve on healthy peer");
+    }
     server.stop();
 }
 
