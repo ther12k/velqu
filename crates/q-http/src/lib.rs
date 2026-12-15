@@ -30,14 +30,16 @@ use tokio::net::TcpListener;
 /// their handler-future drops (cancel guards) on the connection
 /// tasks, and a contended/blocked cleanup could otherwise make the
 /// reap join wait without bound past the force instant. The reap
-/// wait is capped at this budget, measured from when the force
-/// branch is serviced — it is not a wall-clock guarantee if the
-/// serve task itself is starved before servicing that branch.
-/// Cleanup still unfinished at the cap is simply no longer
-/// awaited: there is no background reaper, the aborted tasks
-/// finish (or not) on their own threads, detached from `serve`.
-/// Logical settlement was already forced by the coordinator;
-/// physical units stay charged until worker ack.
+/// deadline is ABSOLUTE — force deadline + this budget, fixed
+/// before the abort — and only joins proven at or before it are
+/// accounted: a cleanup that finishes after the deadline (or a
+/// serve/reap task that only resumes after it) can never upgrade
+/// the outcome to complete. Cleanup still unfinished at the
+/// deadline is simply no longer awaited: there is no background
+/// reaper, the aborted tasks finish (or not) on their own
+/// threads, detached from `serve`. Logical settlement was
+/// already forced by the coordinator; physical units stay
+/// charged until worker ack.
 pub const FORCE_REAP_BUDGET: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -389,6 +391,12 @@ impl HttpHost {
         // cumulative across serve() calls on a cloned host, so drain
         // accounting tracks this call's reaps locally.
         let mut reaped_while_serving: u64 = 0;
+        // Connection tasks whose cleanup FAILED abnormally while
+        // still serving (panicked handler/cleanup drop reaped by
+        // the serving loop). This must reach the final outcome:
+        // accounting that only starts at drain would report a
+        // clean exit 0 for a cleanup failure already observed.
+        let mut cleanup_failed_while_serving: usize = 0;
         // M3-007-C: hyper's graceful-shutdown watcher. When triggered it
         // closes IDLE keep-alive connections immediately and lets
         // IN-FLIGHT requests finish before their connection closes.
@@ -457,9 +465,16 @@ impl HttpHost {
                 // cancel-safe, and serving-phase reaps go to the gauge,
                 // never into drain accounting.
                 joined = connections.join_next(), if !connections.is_empty() => {
-                    if joined.is_some() {
+                    if let Some(joined) = joined {
                         self.shared.connections_reaped.fetch_add(1, Ordering::Relaxed);
                         reaped_while_serving += 1;
+                        // Abnormal cleanup failure while serving is
+                        // part of the final cleanup outcome, not
+                        // discarded with the serving-phase reap.
+                        // Expected cancellation counts as joined.
+                        if matches!(&joined, Err(e) if !e.is_cancelled()) {
+                            cleanup_failed_while_serving += 1;
+                        }
                     }
                 }
             }
@@ -469,16 +484,23 @@ impl HttpHost {
         // is allowed to finish; stragglers that outlive the drain
         // budget are force-aborted (M3-007-D).
         let mut completed: usize = 0;
-        // Connection tasks whose cleanup panicked during drain:
-        // accounted as failed, never as completed, and they make
-        // the cleanup outcome incomplete below.
-        let mut cleanup_failed: usize = 0;
+        // Connection tasks whose cleanup panicked — while serving
+        // (above) or during drain: accounted as failed, never as
+        // completed, and they make the cleanup outcome incomplete
+        // below. One accumulator across both phases.
+        let mut cleanup_failed: usize = cleanup_failed_while_serving;
         // Hard abort at the plan's absolute force instant (T+12s by
         // default), however late this loop woke. `drain_budget` is
         // only a fallback ceiling if that instant is somehow beyond
         // it from signal receipt — it never extends the deadline.
-        let deadline = tokio::time::Instant::from_std(force_deadline)
-            .min(tokio::time::Instant::now() + drain_budget);
+        let deadline_std = force_deadline.min(Instant::now() + drain_budget);
+        let deadline = tokio::time::Instant::from_std(deadline_std);
+        // Absolute reap deadline, fixed BEFORE any abort: force
+        // deadline + FORCE_REAP_BUDGET. Reap accounting below only
+        // accepts joins proven at or before this instant, so a
+        // cleanup finishing late — or this future resuming late —
+        // cannot retroactively complete the reap.
+        let reap_deadline = deadline_std + FORCE_REAP_BUDGET;
         let graceful_wait = graceful.shutdown();
         tokio::pin!(graceful_wait);
         let mut graceful_done = false;
@@ -532,9 +554,12 @@ impl HttpHost {
                 connections.abort_all();
                 // Reap without counting: aborted stragglers are reported
                 // as aborted, never as completed. Bounded second
-                // wait (FORCE_REAP_BUDGET, from when this force
-                // branch is serviced): a blocked cleanup drop must
-                // not extend serve() past that cap. The cap timer
+                // wait until the absolute reap deadline (force
+                // deadline + FORCE_REAP_BUDGET, fixed above): a
+                // blocked cleanup drop must not extend serve()
+                // past that deadline, and a late-resuming serve
+                // future cannot count joins proven after it. The
+                // cap timer
                 // runs on its own OS thread, NOT the tokio timer:
                 // a synchronous blocked drop can occupy the runtime
                 // worker that would otherwise service the timer, so
@@ -561,6 +586,16 @@ impl HttpHost {
                 let accounted_reap = Arc::clone(&accounted);
                 let reap_task = tokio::spawn(async move {
                     while let Some(result) = connections.join_next().await {
+                        // Deadline-bound accounting: only a join
+                        // proven at or before the absolute reap
+                        // deadline counts. A join observed after
+                        // it — cleanup finished late, or this reap
+                        // task / the serve future only resumed
+                        // after the cap — stays unaccounted
+                        // (unfinished), never complete.
+                        if !reap_join_within_deadline(Instant::now(), reap_deadline) {
+                            continue;
+                        }
                         match result {
                             // Ok, or expected cancellation: joined.
                             Err(e) if !e.is_cancelled() => {
@@ -582,7 +617,10 @@ impl HttpHost {
                 let _ = std::thread::Builder::new()
                     .name("velqu-reap-cap".into())
                     .spawn(move || {
-                        std::thread::sleep(FORCE_REAP_BUDGET);
+                        // Sleep until the ABSOLUTE reap deadline,
+                        // not a relative budget from spawn: a late
+                        // force branch does not push the cap out.
+                        std::thread::sleep(reap_deadline.saturating_duration_since(Instant::now()));
                         let _ = cap_tx.send(());
                     });
                 // The reap task's own outcome is checked, never
@@ -650,6 +688,14 @@ impl HttpHost {
 /// consistent snapshot even while a detached reaper still runs.
 fn unpack_reap_accounted(packed: u64) -> (usize, usize) {
     ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize)
+}
+
+/// A reap join counts only when proven at or before the absolute
+/// reap deadline. Observation after the deadline — however the
+/// delay arose — is not proof of cleanup by the deadline and
+/// fails closed as unfinished.
+fn reap_join_within_deadline(observed_at: Instant, reap_deadline: Instant) -> bool {
+    observed_at <= reap_deadline
 }
 
 fn query_raw_len(uri: &hyper::Uri) -> usize {
@@ -905,6 +951,20 @@ mod tests {
         assert_eq!(unpack_reap_accounted(3 << 32), (3, 0));
         assert_eq!(unpack_reap_accounted((2 << 32) | 1), (2, 1));
         assert_eq!(unpack_reap_accounted(1), (0, 1));
+    }
+
+    #[test]
+    fn reap_join_after_absolute_deadline_never_counts() {
+        let deadline = Instant::now();
+        assert!(reap_join_within_deadline(
+            deadline - Duration::from_millis(1),
+            deadline
+        ));
+        assert!(reap_join_within_deadline(deadline, deadline));
+        assert!(!reap_join_within_deadline(
+            deadline + Duration::from_millis(1),
+            deadline
+        ));
     }
 
     #[test]

@@ -292,9 +292,14 @@ pub fn exit_for_incomplete_shutdown(outcome: ShutdownOutcome) -> ! {
 /// shutdown driver must never block inside `println!` — a full
 /// stdout pipe would otherwise stall it before the interrupt
 /// boundary and async cancellation would never be requested
-/// (pre-armed interrupt reaches only synchronous JS). Spawn
-/// failure drops the line; logging never gates shutdown.
-fn log_json_detached(value: serde_json::Value) {
+/// (pre-armed interrupt reaches only synchronous JS). The same
+/// applies to the startup `ready` line, which is emitted after
+/// the signal task is registered: a blocking write there would
+/// stall the main future before it ever reaches `serve`, so the
+/// published shutdown plan would never be acted on and no
+/// watchdog would exist yet. Spawn failure drops the line;
+/// logging never gates startup or shutdown.
+pub fn log_json_detached(value: serde_json::Value) {
     spawn_detached(move || println!("{value}"));
 }
 
@@ -701,7 +706,12 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 .collect::<Vec<_>>(),
             "bundleEvalMs": load_stats.eval_ms,
         });
-        println!("{startup_line}");
+        // Detached, never a blocking println!: the signal task is
+        // already registered above, so an undrained stdout pipe
+        // must not stall this future before it reaches serve() —
+        // the shutdown plan would be published but never acted
+        // on, with no watchdog armed yet.
+        log_json_detached(startup_line);
 
         // Dense schema vector indexed by SchemaId (verification guarantees the
         // manifest is dense and complete whenever the pack carries schemas)

@@ -424,3 +424,62 @@ fn complete_shutdown_exits_bounded_with_blocked_stdout() {
         "complete emit bounded despite blocked stdout: {elapsed:?}"
     );
 }
+
+const STARTUP_BLOCKED_STDOUT_CHILD_ENV: &str = "VELQU_STARTUP_BLOCKED_STDOUT_CHILD";
+
+/// Regression (Astra P2, #1453): the startup `ready` line is
+/// emitted after the signal task is registered. A blocking
+/// `println!` there stalls the main future before `serve()` on
+/// an undrained stdout pipe — the shutdown plan is published
+/// but never acted on, and no watchdog exists yet. The ready
+/// line now goes through the detached log helper: the child
+/// emits an oversized line into a pipe nobody drains and must
+/// return/exit boundedly instead of blocking in the write.
+#[test]
+fn startup_ready_line_detached_with_blocked_stdout() {
+    if std::env::var_os(STARTUP_BLOCKED_STDOUT_CHILD_ENV).is_some() {
+        velqu_runtime::log_json_detached(serde_json::json!({
+            "event": "ready",
+            "padding": "x".repeat(4 * 1024 * 1024),
+        }));
+        std::process::exit(0);
+    }
+    let exe = std::env::current_exe().expect("current exe");
+    let started = Instant::now();
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "startup_ready_line_detached_with_blocked_stdout",
+            "--nocapture",
+        ])
+        .env(STARTUP_BLOCKED_STDOUT_CHILD_ENV, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+    // Deliberately do NOT read child.stdout.
+    let bound = Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => break status,
+            None => {
+                if started.elapsed() > bound {
+                    let _ = child.kill();
+                    panic!(
+                        "startup ready line with blocked stdout exceeded {bound:?} — \
+                         the emit blocked the caller"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        started.elapsed() < bound,
+        "detached ready emit bounded despite blocked stdout: {:?}",
+        started.elapsed()
+    );
+}

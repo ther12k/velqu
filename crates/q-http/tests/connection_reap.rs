@@ -540,3 +540,144 @@ async fn force_deadline_panicking_cleanup_is_failed_not_complete() {
     );
     drop(sock);
 }
+
+/// Astra P2 (#1453): a cleanup failure reaped WHILE SERVING must
+/// reach the final outcome. Accounting that starts at drain
+/// reported reap_complete=true (exit 0) for a panicked connection
+/// task already observed during serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleanup_failure_while_serving_reaches_final_outcome() {
+    let host = HttpHost::new(Limits::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(None::<std::time::Instant>);
+    let handler = move |req: q_http::NativeRequest| async move {
+        if req.uri.path() == "/panic" {
+            panic!("injected serving-phase cleanup failure");
+        }
+        (
+            Ok(plain_ok()),
+            "serving-failure".to_string(),
+            "serving-failure",
+        )
+    };
+    let serve_host = host.clone();
+    let serve = tokio::spawn(async move {
+        serve_host
+            .serve(listener, handler, shutdown_rx, Duration::from_secs(10))
+            .await
+    });
+    // Panicking connection: task fails, peer sees the close.
+    let mut sock = TcpStream::connect(addr).await.expect("connect panic");
+    sock.write_all(b"GET /panic HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write panic request");
+    let mut buf = Vec::new();
+    let _ = sock.read_to_end(&mut buf).await;
+    drop(sock);
+    // Wait until the serving loop reaps the failed task, then prove
+    // serving continues with a healthy connection.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while host.connections_reaped() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "failed connection was not reaped while serving"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    one_closed_connection(addr).await;
+    while host.connections_reaped() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "healthy connection was not reaped while serving"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    shutdown_tx
+        .send(Some(std::time::Instant::now() + Duration::from_secs(10)))
+        .expect("signal shutdown");
+    let drain = serve.await.expect("join serve").expect("serve ok");
+    assert_eq!(drain.reaped_while_serving, 2);
+    assert!(
+        !drain.reap_complete,
+        "serving-phase cleanup failure blocks complete: {drain:?}"
+    );
+    assert_eq!(drain.reap_failed, 1, "failure surfaced: {drain:?}");
+    assert_eq!(drain.reap_unfinished, 0);
+}
+
+/// Astra P2 (#1453): reap accounting is deadline-bound. With one
+/// runtime worker, the blocked cleanup drop occupies the only
+/// worker past the absolute reap deadline (force + 1s), so the
+/// serve/reap futures only resume after cleanup already finished
+/// late. That late join must NOT retroactively complete the reap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cleanup_finishing_after_reap_deadline_never_completes() {
+    let host = HttpHost::new(Limits::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(None::<std::time::Instant>);
+    let started = Arc::new(AtomicUsize::new(0));
+    let cleanup_finished = Arc::new(AtomicUsize::new(0));
+    struct LateCleanupGuard(Arc<AtomicUsize>);
+    impl Drop for LateCleanupGuard {
+        fn drop(&mut self) {
+            // Force at +300ms, reap deadline at +1.3s; cleanup
+            // finishes at ~+1.9s, after the deadline.
+            std::thread::sleep(Duration::from_millis(1600));
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let handler = {
+        let started = Arc::clone(&started);
+        let finished = Arc::clone(&cleanup_finished);
+        move |_req: q_http::NativeRequest| {
+            let started = Arc::clone(&started);
+            let finished = Arc::clone(&finished);
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                let _guard = LateCleanupGuard(finished);
+                std::future::pending::<()>().await;
+                (Ok(plain_ok()), "late-cleanup".to_string(), "late-cleanup")
+            }
+        }
+    };
+    let serve_host = host.clone();
+    let serve = tokio::spawn(async move {
+        serve_host
+            .serve(listener, handler, shutdown_rx, Duration::from_secs(10))
+            .await
+    });
+    let mut sock = TcpStream::connect(addr).await.expect("connect");
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write request");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while started.load(Ordering::SeqCst) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "handler did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    shutdown_tx
+        .send(Some(std::time::Instant::now() + Duration::from_millis(300)))
+        .expect("publish force deadline");
+    let drain = tokio::time::timeout(Duration::from_secs(10), serve)
+        .await
+        .expect("serve returns")
+        .expect("join serve")
+        .expect("serve ok");
+    assert_eq!((drain.completed, drain.aborted), (0, 1));
+    assert_eq!(
+        cleanup_finished.load(Ordering::SeqCst),
+        1,
+        "cleanup did finish — but after the reap deadline"
+    );
+    assert!(
+        !drain.reap_complete,
+        "late cleanup must not retroactively complete: {drain:?}"
+    );
+    assert_eq!(drain.reap_unfinished, 1, "late join unaccounted: {drain:?}");
+    drop(sock);
+}

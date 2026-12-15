@@ -244,17 +244,28 @@ teardown reports incomplete.
 
 Connection cleanup is a fourth separate fact: aborting straggler
 connections at the force boundary runs their cleanup drops on
-Tokio worker tasks, and the host reap wait is capped
-(`FORCE_REAP_BUDGET`). Cleanup still unfinished at the cap is
-reported explicitly (`connectionCleanup.complete=false` +
-`unfinished` count in `shutdown.complete`, propagated from
+Tokio worker tasks, and the host reap wait is capped by an
+absolute reap deadline (force deadline + `FORCE_REAP_BUDGET`,
+fixed before the abort). Only joins proven at or before that
+deadline are accounted: cleanup finishing late, or the
+serve/reap futures only resuming after the deadline, can never
+retroactively complete the reap. Cleanup still unfinished at
+the deadline is reported explicitly
+(`connectionCleanup.complete=false` + `unfinished` count in
+`shutdown.complete`, propagated from
 `ServeDrain.reap_complete`/`reap_unfinished`) — it is never
 silently detached. Cleanup that fails abnormally (a panicked
 cleanup drop) is accounted separately (`reap_failed` /
-`connectionCleanup.failed`): expected cancellation counts as
+`connectionCleanup.failed`) across BOTH the serving phase and
+drain — a failure reaped while serving reaches the final
+outcome and blocks exit `0`: expected cancellation counts as
 joined, a finished reap task never upgrades unaccounted or
 failed cleanup, and completeness is derived from accounted
-joins alone. Any incomplete kind (logical pending, engine
+joins alone. Startup/shutdown logging likewise never blocks
+the path to exit: the `ready` line (emitted after signal
+registration) and drain logs go through a detached writer, so
+an undrained stdout cannot stall the main future before
+`serve()` or the shutdown driver before its boundaries. Any incomplete kind (logical pending, engine
 teardown, or connection cleanup) triggers the same bounded
 forced exit, because normal Tokio runtime drop can wait on a
 blocked cleanup worker even when every engine exited cleanly; a
