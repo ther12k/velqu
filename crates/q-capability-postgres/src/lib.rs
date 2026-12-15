@@ -45,7 +45,7 @@ pub use query::{
     MAX_QUERY_TEXT_LEN, MAX_RESULT_BYTES_CEILING, MAX_RESULT_ROWS_CEILING,
     RESULT_JSON_OVERHEAD_BYTES,
 };
-pub use transaction::{run_transaction, Outcome};
+pub use transaction::{begin_transaction, run_transaction, Outcome, TransactionHandle};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::Client;

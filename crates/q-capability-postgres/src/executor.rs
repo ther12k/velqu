@@ -106,11 +106,13 @@ fn bind_boxed(
         .collect())
 }
 
-/// Transaction state owned by ONE [`ClientExecutor`] (Packet 3A,
-/// Dot P1). The executor is the single outer owner: `BEGIN`/`COMMIT`/
-/// `ROLLBACK` sent through `execute` move this state, and a portal
-/// `query` NEVER commits or rolls back an outer transaction it does
-/// not own — inside `Outer` it runs under a savepoint instead.
+/// Transaction state owned by ONE [`ClientExecutor`] (Packet 3A).
+/// The executor is the single outer owner, moved ONLY by the typed
+/// transaction API (`begin_transaction`/`commit_transaction`/
+/// `rollback_transaction` via the transaction handle) — never by
+/// raw SQL text. A portal `query` NEVER commits or rolls back an
+/// outer transaction it does not own — inside `Outer` it runs under
+/// a savepoint instead.
 /// `Failed` is fail-closed after a control-statement error: the
 /// backend transaction state is unknown, so every further operation
 /// is a typed error and the caller must discard the lease.
@@ -121,27 +123,53 @@ enum TxState {
     Failed,
 }
 
-/// Transaction-control statements recognized at the executor boundary.
+/// Transaction-control statements recognized ONLY to reject them at
+/// the raw-SQL boundary. Ownership is never derived from statement
+/// text: raw `BEGIN`/`COMMIT`/`ROLLBACK`/savepoint SQL through
+/// `execute`/`query` is unsupported, full stop — callers use the
+/// typed transaction handle API. `COMMIT PREPARED` /
+/// `ROLLBACK PREPARED` (2PC) do not touch the session transaction
+/// and pass through untracked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Control {
     Begin,
     Commit,
     Rollback,
-    /// Manual SAVEPOINT / RELEASE / ROLLBACK TO: savepoints are
-    /// executor-managed (portal queries), never caller-managed.
     ManualSavepoint,
 }
 
-/// Classifies a statement's leading keyword(s). Conservative: only a
-/// leading `BEGIN`/`START TRANSACTION`, `COMMIT`/`END`,
-/// `ROLLBACK`/`ABORT`, or savepoint verb counts; anything else is an
-/// ordinary statement. `COMMIT PREPARED` / `ROLLBACK PREPARED` (2PC)
-/// are not outer-transaction control and pass through untracked —
-/// they do not touch the session transaction.
+/// Skips leading whitespace, parentheses, and SQL comments
+/// (`-- line` and nested `/* block */`) so comment-prefixed control
+/// statements cannot slip past the rejection boundary.
+fn strip_leading_noise(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start().trim_start_matches('(').trim_start();
+        if let Some(rest) = text.strip_prefix("--") {
+            text = rest.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
+        } else if let Some(rest) = text.strip_prefix("/*") {
+            let mut depth = 1usize;
+            let bytes = rest.as_bytes();
+            let mut i = 0;
+            while i + 1 < bytes.len() && depth > 0 {
+                if &bytes[i..i + 2] == b"/*" {
+                    depth += 1;
+                    i += 2;
+                } else if &bytes[i..i + 2] == b"*/" {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            text = if depth == 0 { &rest[i..] } else { "" };
+        } else {
+            return text;
+        }
+    }
+}
+
 fn classify_control(text: &str) -> Option<Control> {
-    let mut words = text
-        .trim_start()
-        .trim_start_matches('(')
+    let mut words = strip_leading_noise(text)
         .split(|c: char| c.is_whitespace() || c == ';' || c == '(')
         .filter(|w| !w.is_empty());
     let first = words.next()?.to_ascii_uppercase();
@@ -153,6 +181,7 @@ fn classify_control(text: &str) -> Option<Control> {
         ("ROLLBACK", Some("TO")) => Some(Control::ManualSavepoint),
         ("ROLLBACK", _) | ("ABORT", _) => Some(Control::Rollback),
         ("SAVEPOINT", _) | ("RELEASE", _) => Some(Control::ManualSavepoint),
+        ("SET", Some("TRANSACTION")) => Some(Control::ManualSavepoint),
         _ => None,
     }
 }
@@ -166,10 +195,11 @@ fn classify_control(text: &str) -> Option<Control> {
 /// enforced per page — see `query`).
 ///
 /// Transaction ownership (Packet 3A): this executor is the single
-/// outer owner. `execute("BEGIN" …)` opens the outer transaction,
-/// `execute("COMMIT"/"ROLLBACK" …)` closes it; nested BEGIN and
-/// COMMIT/ROLLBACK while idle are typed errors before anything is
-/// sent. A portal `query` while idle opens and commits its OWN
+/// outer owner, moved only by the typed transaction API. Raw SQL
+/// transaction control through `execute`/`query` is rejected typed
+/// before anything is sent; nested typed BEGIN and typed
+/// COMMIT/ROLLBACK while idle likewise. A portal `query` while
+/// idle opens and commits its OWN
 /// transaction; a portal `query` inside the outer transaction runs
 /// under an executor savepoint (RELEASE on success, ROLLBACK TO on
 /// any error) and can never commit or roll back the caller's work.
@@ -276,6 +306,32 @@ impl<'c> ClientExecutor<'c> {
             .await
         })
     }
+
+    fn control_until(
+        &mut self,
+        control: Control,
+        deadline_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
+        match validate_deadline(deadline_ms) {
+            Ok(ms) => {
+                let client = &mut *self.client;
+                let state = &mut self.tx_state;
+                Box::pin(async move {
+                    control_core(
+                        client,
+                        state,
+                        control,
+                        CallDeadline {
+                            abs: Instant::now() + Duration::from_millis(ms),
+                            ms,
+                        },
+                    )
+                    .await
+                })
+            }
+            Err(e) => Box::pin(async move { Err(e) }),
+        }
+    }
 }
 
 /// #1425 (review hardening): upper-bound estimate of a row's serialized
@@ -336,65 +392,83 @@ async fn stage_timeout<T>(
         .map_err(|e| QueryError::Backend(map_pg_error(&e)))
 }
 
-/// `execute` core: transaction-control statements move the
-/// executor-owned state machine; misuse is rejected typed before
-/// anything is sent. A control-statement backend error leaves the
-/// backend state unknown → `Failed` (fail-closed, discard lease).
-/// An ordinary statement error leaves the state untouched — inside
-/// an outer transaction PostgreSQL then rejects further commands
-/// until ROLLBACK, which is exactly the backend's own semantics.
+/// `execute` core: ordinary statements only. Raw SQL transaction
+/// control is rejected typed before anything is sent — ownership
+/// moves only through the typed API (`control_core`). An ordinary
+/// statement error leaves the state untouched — inside an outer
+/// transaction PostgreSQL then rejects further commands until
+/// rollback, which is exactly the backend's own semantics.
 async fn execute_core(
     client: &mut tokio_postgres::Client,
     state: &mut TxState,
     text: String,
     bound: Vec<Box<dyn ToSql + Sync + Send>>,
-    has_params: bool,
+    _has_params: bool,
     deadline: CallDeadline,
 ) -> Result<u64, QueryError> {
-    let control = classify_control(&text);
-    match (*state, control) {
+    if *state == TxState::Failed {
+        return Err(QueryError::TransactionState(
+            "executor failed after a transaction-control error; discard the lease",
+        ));
+    }
+    if classify_control(&text).is_some() {
+        return Err(QueryError::TransactionState(
+            "raw SQL transaction control is unsupported; use the typed transaction handle API",
+        ));
+    }
+    let refs: Vec<&(dyn ToSql + Sync)> =
+        bound.iter().map(|p| &**p as &(dyn ToSql + Sync)).collect();
+    stage_timeout(deadline, client.execute(text.as_str(), &refs)).await
+}
+
+/// Typed transaction control core: the ONLY path that moves the
+/// executor-owned state machine. Misuse is rejected typed before
+/// anything is sent; a backend error leaves the state unknown →
+/// `Failed` (fail-closed, discard lease).
+async fn control_core(
+    client: &mut tokio_postgres::Client,
+    state: &mut TxState,
+    control: Control,
+    deadline: CallDeadline,
+) -> Result<(), QueryError> {
+    let sql = match (*state, control) {
         (TxState::Failed, _) => {
             return Err(QueryError::TransactionState(
                 "executor failed after a transaction-control error; discard the lease",
             ))
         }
-        (_, Some(Control::ManualSavepoint)) => {
-            return Err(QueryError::TransactionState(
-                "savepoints are executor-managed; manual SAVEPOINT/RELEASE is not supported",
-            ))
-        }
-        (TxState::Outer, Some(Control::Begin)) => {
+        (TxState::Outer, Control::Begin) => {
             return Err(QueryError::TransactionState(
                 "nested BEGIN: an outer transaction is already open on this executor",
             ))
         }
-        (TxState::Idle, Some(Control::Commit)) => {
+        (TxState::Idle, Control::Commit) => {
             return Err(QueryError::TransactionState(
                 "COMMIT with no outer transaction open",
             ))
         }
-        (TxState::Idle, Some(Control::Rollback)) => {
+        (TxState::Idle, Control::Rollback) => {
             return Err(QueryError::TransactionState(
                 "ROLLBACK with no outer transaction open",
             ))
         }
+        (_, Control::ManualSavepoint) => {
+            return Err(QueryError::TransactionState(
+                "savepoints are executor-managed; manual savepoint control is not supported",
+            ))
+        }
+        (TxState::Idle, Control::Begin) => "BEGIN",
+        (TxState::Outer, Control::Commit) => "COMMIT",
+        (TxState::Outer, Control::Rollback) => "ROLLBACK",
+    };
+    let result = stage_timeout(deadline, client.execute(sql, &[])).await;
+    match (&result, control) {
+        (Ok(_), Control::Begin) => *state = TxState::Outer,
+        (Ok(_), Control::Commit | Control::Rollback) => *state = TxState::Idle,
+        (Err(_), _) => *state = TxState::Failed,
         _ => {}
     }
-    if control.is_some() && has_params {
-        return Err(QueryError::TransactionState(
-            "transaction-control statements take no parameters",
-        ));
-    }
-    let refs: Vec<&(dyn ToSql + Sync)> =
-        bound.iter().map(|p| &**p as &(dyn ToSql + Sync)).collect();
-    let result = stage_timeout(deadline, client.execute(text.as_str(), &refs)).await;
-    match (control, &result) {
-        (Some(Control::Begin), Ok(_)) => *state = TxState::Outer,
-        (Some(Control::Commit | Control::Rollback), Ok(_)) => *state = TxState::Idle,
-        (Some(_), Err(_)) => *state = TxState::Failed,
-        _ => {}
-    }
-    result
+    result.map(|_| ())
 }
 
 /// Fetches every page of a bound portal under the row/byte budget.
@@ -485,7 +559,7 @@ async fn query_core(
     }
     if classify_control(&text).is_some() {
         return Err(QueryError::TransactionState(
-            "transaction-control statements go through execute, not query",
+            "raw SQL transaction control is unsupported; use the typed transaction handle API",
         ));
     }
     // Even an empty result serializes to `[]`: a byte budget below
@@ -577,6 +651,27 @@ impl<'c> QueryExecutor for ClientExecutor<'c> {
             Err(e) => Box::pin(async move { Err(e) }),
         }
     }
+
+    fn begin_transaction(
+        &mut self,
+        deadline_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
+        self.control_until(Control::Begin, deadline_ms)
+    }
+
+    fn commit_transaction(
+        &mut self,
+        deadline_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
+        self.control_until(Control::Commit, deadline_ms)
+    }
+
+    fn rollback_transaction(
+        &mut self,
+        deadline_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
+        self.control_until(Control::Rollback, deadline_ms)
+    }
 }
 
 #[cfg(test)]
@@ -584,7 +679,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classify_control_recognizes_only_leading_control_verbs() {
+    fn classify_control_rejects_leading_control_verbs_even_comment_prefixed() {
         assert_eq!(classify_control("BEGIN"), Some(Control::Begin));
         assert_eq!(
             classify_control("  begin isolation level serializable;"),
@@ -605,6 +700,20 @@ mod tests {
         );
         assert_eq!(
             classify_control("ROLLBACK TO foo"),
+            Some(Control::ManualSavepoint)
+        );
+        // comment/whitespace prefixes cannot smuggle control past
+        assert_eq!(classify_control("/*x*/ COMMIT"), Some(Control::Commit));
+        assert_eq!(
+            classify_control("-- note\nROLLBACK"),
+            Some(Control::Rollback)
+        );
+        assert_eq!(
+            classify_control("/* a /* b */ c */ BEGIN"),
+            Some(Control::Begin)
+        );
+        assert_eq!(
+            classify_control("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
             Some(Control::ManualSavepoint)
         );
         // 2PC and ordinary statements are not session-tx control

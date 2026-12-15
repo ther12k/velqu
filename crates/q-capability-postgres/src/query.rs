@@ -161,10 +161,10 @@ pub enum QueryError {
     ColumnConversion {
         column: String,
     },
-    /// Transaction-control misuse against the executor-owned state
-    /// machine (nested BEGIN, COMMIT/ROLLBACK with no outer
-    /// transaction, manual SAVEPOINT/RELEASE, control statement sent
-    /// through `query`, or any use after a control failure). Rejected
+    /// Transaction-control misuse: raw SQL transaction control is
+    /// unsupported at this boundary (use the typed transaction handle
+    /// API), nested typed BEGIN, COMMIT/ROLLBACK with no outer
+    /// transaction, or any use after a control failure. Rejected
     /// typed before anything is sent.
     TransactionState(&'static str),
     /// #1425: the streamed result crossed the per-query row budget.
@@ -298,6 +298,43 @@ pub trait QueryExecutor: Send + Sync {
         params: &[SqlParam],
         deadline_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<SqlRow>, QueryError>> + Send + '_>>;
+
+    /// Typed transaction control — the ONLY way to open/close an
+    /// outer transaction. Raw SQL `BEGIN`/`COMMIT`/`ROLLBACK`/
+    /// savepoint statements through `execute`/`query` are rejected.
+    /// Default: unsupported (fail-closed).
+    fn begin_transaction(
+        &mut self,
+        _deadline_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
+        Box::pin(async {
+            Err(QueryError::TransactionState(
+                "typed transactions are not supported by this executor",
+            ))
+        })
+    }
+
+    fn commit_transaction(
+        &mut self,
+        _deadline_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
+        Box::pin(async {
+            Err(QueryError::TransactionState(
+                "typed transactions are not supported by this executor",
+            ))
+        })
+    }
+
+    fn rollback_transaction(
+        &mut self,
+        _deadline_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
+        Box::pin(async {
+            Err(QueryError::TransactionState(
+                "typed transactions are not supported by this executor",
+            ))
+        })
+    }
 }
 
 pub const DEFAULT_QUERY_DEADLINE_MS: u64 = 5_000;

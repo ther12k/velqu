@@ -1,17 +1,17 @@
 //! Transaction flow over the parameterized surface (BETA-004-C).
 //!
-//! A transaction is a plain ordering rule on top of the executor:
-//! `BEGIN` runs first, the work closure decides by its result whether
-//! `COMMIT` or `ROLLBACK` runs, and **a transaction dropped without an
-//! explicit outcome rolls back** — an open transaction is never leaked
-//! by early-return or `?` propagation. Nested `begin` is a typed error
-//! before anything is sent.
+//! Transactions are opened/closed ONLY through the typed
+//! [`TransactionHandle`] API — raw SQL `BEGIN`/`COMMIT`/`ROLLBACK`
+//! through `execute`/`query` is rejected at the executor boundary,
+//! so ownership never depends on parsing statement text. A handle
+//! dropped without an explicit outcome is rolled back by
+//! [`run_transaction`]; nested typed begin is a typed error before
+//! anything is sent.
 
 use std::future::Future;
-
 use std::pin::Pin;
 
-use crate::query::{QueryError, QueryExecutor, DEFAULT_QUERY_DEADLINE_MS};
+use crate::query::{QueryError, QueryExecutor, SqlParam, SqlRow, DEFAULT_QUERY_DEADLINE_MS};
 
 /// Outcome of a [`run_transaction`] closure.
 pub enum Outcome<T> {
@@ -19,55 +19,98 @@ pub enum Outcome<T> {
     Rollback(T),
 }
 
-/// Runs `work` inside one transaction on `executor`. Any error from
-/// BEGIN, the work, or COMMIT produces a ROLLBACK followed by the
-/// original error. With the production `ClientExecutor` the executor
-/// is the single outer owner: a portal `query` inside `work` runs
-/// under a savepoint and never commits/rolls back this transaction,
-/// and a nested BEGIN is a typed error before anything is sent.
+/// Explicit typed handle to one open outer transaction. Statements
+/// run through `execute`/`query` (portal queries run under an
+/// executor savepoint and can never commit/roll back this
+/// transaction); the transaction ends only via [`Self::commit`] /
+/// [`Self::rollback`] or `run_transaction`'s outcome handling.
+pub struct TransactionHandle<'a> {
+    executor: &'a mut dyn QueryExecutor,
+}
+
+impl<'a> TransactionHandle<'a> {
+    pub(crate) fn new(executor: &'a mut dyn QueryExecutor) -> Self {
+        TransactionHandle { executor }
+    }
+
+    pub fn execute(
+        &mut self,
+        text: &str,
+        params: &[SqlParam],
+        deadline_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, QueryError>> + Send + '_>> {
+        self.executor.execute(text, params, deadline_ms)
+    }
+
+    pub fn query(
+        &mut self,
+        text: &str,
+        params: &[SqlParam],
+        deadline_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SqlRow>, QueryError>> + Send + '_>> {
+        self.executor.query(text, params, deadline_ms)
+    }
+
+    /// Commits and consumes the handle — a finished transaction
+    /// cannot be reused or double-committed through this API.
+    pub async fn commit(self) -> Result<(), QueryError> {
+        self.executor
+            .commit_transaction(DEFAULT_QUERY_DEADLINE_MS)
+            .await
+    }
+
+    /// Rolls back and consumes the handle.
+    pub async fn rollback(self) -> Result<(), QueryError> {
+        self.executor
+            .rollback_transaction(DEFAULT_QUERY_DEADLINE_MS)
+            .await
+    }
+}
+
+/// Opens a transaction on `executor` and returns its typed handle.
+/// Nested begin (executor already in a transaction) is a typed
+/// error before anything is sent.
+pub async fn begin_transaction<'a>(
+    executor: &'a mut dyn QueryExecutor,
+) -> Result<TransactionHandle<'a>, QueryError> {
+    executor
+        .begin_transaction(DEFAULT_QUERY_DEADLINE_MS)
+        .await?;
+    Ok(TransactionHandle::new(executor))
+}
+
+/// Runs `work` inside one transaction on `executor`, handing it the
+/// typed [`TransactionHandle`]. Any error from begin, the work, or
+/// commit produces a rollback followed by the original error.
 ///
-/// Deadline scope, honestly: each statement (BEGIN, work statements,
-/// COMMIT/ROLLBACK) carries its OWN bounded deadline — this helper
-/// does not impose one absolute instant across the whole transaction.
-/// The dialer's single-query path does (admission instant shared by
-/// pool wait + execution).
+/// Deadline scope, honestly: each statement carries its OWN bounded
+/// deadline — this helper does not impose one absolute instant
+/// across the whole transaction. The dialer's single-query path
+/// does (admission instant shared by pool wait + execution).
 pub async fn run_transaction<T, F>(
     executor: &mut dyn QueryExecutor,
     work: F,
 ) -> Result<T, QueryError>
 where
-    // #1425: QueryExecutor now takes &mut self (transaction-scoped portal
-    // protocol), so the work closure receives the executor by exclusive
-    // reborrow instead of capturing it alongside run_transaction's borrow.
-    // Higher-ranked over the reborrow lifetime: the work future must end
-    // before COMMIT/ROLLBACK re-borrows the executor.
     F: for<'tx> FnOnce(
-        &'tx mut dyn QueryExecutor,
+        &'tx mut TransactionHandle<'_>,
     ) -> Pin<
         Box<dyn Future<Output = Result<Outcome<T>, QueryError>> + Send + 'tx>,
     >,
 {
-    executor
-        .execute("BEGIN", &[], DEFAULT_QUERY_DEADLINE_MS)
-        .await?;
-    match work(&mut *executor).await {
+    let mut handle = begin_transaction(executor).await?;
+    match work(&mut handle).await {
         Ok(Outcome::Commit(value)) => {
-            executor
-                .execute("COMMIT", &[], DEFAULT_QUERY_DEADLINE_MS)
-                .await?;
+            handle.commit().await?;
             Ok(value)
         }
         Ok(Outcome::Rollback(value)) => {
-            executor
-                .execute("ROLLBACK", &[], DEFAULT_QUERY_DEADLINE_MS)
-                .await?;
+            handle.rollback().await?;
             Ok(value)
         }
         Err(work_err) => {
             // never leave a transaction open; surface the work error
-            let _ = executor
-                .execute("ROLLBACK", &[], DEFAULT_QUERY_DEADLINE_MS)
-                .await;
+            let _ = handle.rollback().await;
             Err(work_err)
         }
     }
@@ -119,6 +162,33 @@ mod tests {
             self.statements.lock().unwrap().push(text.to_string());
             let next = self.script.lock().unwrap().pop_front().unwrap_or(Ok(1));
             Box::pin(async move { next })
+        }
+
+        fn begin_transaction(
+            &mut self,
+            _deadline_ms: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
+            self.statements.lock().unwrap().push("BEGIN".to_string());
+            let next = self.script.lock().unwrap().pop_front().unwrap_or(Ok(1));
+            Box::pin(async move { next.map(|_| ()) })
+        }
+
+        fn commit_transaction(
+            &mut self,
+            _deadline_ms: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
+            self.statements.lock().unwrap().push("COMMIT".to_string());
+            let next = self.script.lock().unwrap().pop_front().unwrap_or(Ok(1));
+            Box::pin(async move { next.map(|_| ()) })
+        }
+
+        fn rollback_transaction(
+            &mut self,
+            _deadline_ms: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
+            self.statements.lock().unwrap().push("ROLLBACK".to_string());
+            let next = self.script.lock().unwrap().pop_front().unwrap_or(Ok(1));
+            Box::pin(async move { next.map(|_| ()) })
         }
 
         fn query(

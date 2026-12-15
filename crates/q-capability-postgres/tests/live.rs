@@ -476,7 +476,7 @@ async fn live_query_inside_transaction_uses_savepoint_not_commit() {
             .await?;
             let rows = tx.query("SELECT id FROM pgcap_sp_test", &[], 5_000).await?;
             assert_eq!(rows.len(), 1, "query sees the uncommitted insert");
-            // nested BEGIN rejected typed, outer transaction untouched
+            // raw SQL BEGIN rejected typed (typed handle API only), outer tx untouched
             let err = tx.execute("BEGIN", &[], 5_000).await.unwrap_err();
             assert!(matches!(err, QueryError::TransactionState(_)), "got {err}");
             Ok::<_, QueryError>(Outcome::Rollback(()))
@@ -522,12 +522,18 @@ async fn live_query_inside_transaction_uses_savepoint_not_commit() {
     })
     .await
     .unwrap();
-    let rows = exec
+    // P2: `exec` is capped at 1 row — asserting the 2 committed rows
+    // through it would breach its own budget. Verify through a fresh
+    // default-budget executor on a separate lease instead.
+    let mut verify_lease = pool.acquire(5_000).await.expect("verify lease");
+    let mut verify = ClientExecutor::new(verify_lease.get_mut());
+    let rows = verify
         .query("SELECT id FROM pgcap_sp_test ORDER BY id", &[], 5_000)
         .await
         .unwrap();
     assert_eq!(rows.len(), 2, "outer inserts commit despite query breach");
-    exec.execute("DROP TABLE IF EXISTS pgcap_sp_test", &[], 5_000)
+    verify
+        .execute("DROP TABLE IF EXISTS pgcap_sp_test", &[], 5_000)
         .await
         .unwrap();
 }
