@@ -856,7 +856,14 @@ export function openapiFor(app: ExtractedApp): Record<string, unknown> {
           ? { ...conv(v.inner as Record<string, unknown>), "x-fallback": v.reason }
           : { "x-fallback": v.reason };
       }
-      if (v.kind === "optional" || v.kind === "nullable") return conv(v.inner as Record<string, unknown>);
+      if (v.kind === "optional") return conv(v.inner as Record<string, unknown>);
+      if (v.kind === "nullable") {
+        // OpenAPI 3.1: wrap, don't merge "null" into the inner schema.
+        // Merging breaks enum/literal (enum lacks null) and union (no type);
+        // an outer anyOf accepts exactly inner values plus explicit null,
+        // distinct from missing/optional.
+        return { anyOf: [conv(v.inner as Record<string, unknown>), { type: "null" }] };
+      }
       if (v.kind === "object") {
         out.type = "object";
         const props: Record<string, unknown> = {};
