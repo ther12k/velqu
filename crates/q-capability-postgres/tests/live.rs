@@ -670,6 +670,28 @@ async fn live_cancelled_transaction_discards_lease_never_parks() {
     }
     assert_eq!(pool.stats().idle, 0, "cancelled lease discarded");
 
+    // Dot89: typed BEGIN future dropped (interrupted control I/O)
+    // sticks unknown — attempted reuse on the same lease and via a
+    // rebound executor both reject, mark_reusable cannot reset
+    {
+        let mut lease = pool.acquire(5_000).await.expect("acquire");
+        {
+            let mut exec = ClientExecutor::leased(&mut lease);
+            let begin_fut = exec.begin_transaction(5_000);
+            drop(begin_fut); // interrupted before acknowledgement
+            let reuse = exec.execute("SELECT 1", &[], 5_000).await;
+            assert!(reuse.is_err(), "same-lease reuse after unknown rejects");
+        }
+        {
+            let mut exec = ClientExecutor::leased(&mut lease);
+            let rebound = exec.execute("SELECT 1", &[], 5_000).await;
+            assert!(rebound.is_err(), "rebinding cannot reset sticky unknown");
+        }
+        lease.mark_reusable();
+        assert!(lease.is_poisoned(), "sticky unknown: discard only");
+    }
+    assert_eq!(pool.stats().idle, 0, "unknown lease discarded, never parks");
+
     // fresh connection: neither abandoned nor cancelled insert persists
     let mut lease = pool.acquire(5_000).await.expect("fresh acquire");
     assert!(

@@ -433,6 +433,7 @@ impl<F: Connector> LazyPool<F> {
             inner: Some(conn),
             pool: self.inner.clone(),
             poisoned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            unknown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -533,6 +534,13 @@ pub struct PooledConnection<F: Connector> {
     /// that proof closes the connection. Shared so a driver-owned
     /// executor scope can poison/clear it while borrowing the conn.
     poisoned: Arc<std::sync::atomic::AtomicBool>,
+    /// Sticky unknown backend state (Dot89): set when typed
+    /// transaction-control I/O is interrupted or errors, so the
+    /// backend may or may not have applied BEGIN/COMMIT/ROLLBACK.
+    /// NEVER clearable — not by a later successful op on the same
+    /// lease, not by rebinding a fresh executor, not by
+    /// `mark_reusable`. Discard is the only outcome.
+    unknown: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct LeasedConn<C> {
@@ -563,7 +571,14 @@ impl<F: Connector> PooledConnection<F> {
     }
 
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::SeqCst)
+        self.poisoned.load(Ordering::SeqCst) || self.unknown.load(Ordering::SeqCst)
+    }
+
+    /// Shared sticky-unknown flag for the executor scope bound to
+    /// this lease (see `unknown` field). Crate-internal: only the
+    /// driver scope may set it, nobody may clear it.
+    pub(crate) fn unknown_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.unknown.clone()
     }
 
     /// Clear a prior `discard()`: only after the lease's work completed
@@ -571,7 +586,11 @@ impl<F: Connector> PooledConnection<F> {
     /// poison up front (so cancellation/disconnect drops close the
     /// connection instead of parking a dirty one) call this on success.
     pub fn mark_reusable(&mut self) {
-        self.poisoned.store(false, Ordering::SeqCst);
+        // sticky unknown (interrupted control I/O) can never be
+        // cleared back to reusable — discard only (Dot89)
+        if !self.unknown.load(Ordering::SeqCst) {
+            self.poisoned.store(false, Ordering::SeqCst);
+        }
     }
 
     pub fn get(&self) -> &F::Conn {
@@ -799,6 +818,15 @@ mod tests {
             conn.mark_reusable();
         }
         assert_eq!(pool.stats().idle, 1, "proven-clean lease parks");
+        // Dot89 sticky unknown: interrupted control I/O sticks the
+        // lease unknown; mark_reusable cannot reset it, discard only
+        {
+            let mut conn = pool.acquire(1_000).await.unwrap();
+            conn.unknown_flag().store(true, Ordering::SeqCst);
+            conn.mark_reusable();
+            assert!(conn.is_poisoned(), "sticky unknown survives mark_reusable");
+        }
+        assert_eq!(pool.stats().idle, 0, "unknown lease discarded, never parks");
     }
 
     #[tokio::test]

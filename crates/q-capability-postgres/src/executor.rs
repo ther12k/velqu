@@ -44,10 +44,49 @@ fn poison(flag: &Option<LeasePoison>) {
     }
 }
 
-fn clear_if_idle(flag: &Option<LeasePoison>, state: TxState) {
+fn clear_if_idle(flag: &Option<LeasePoison>, unknown: &Option<LeasePoison>, state: TxState) {
+    // sticky unknown (Dot89): a later success on the same lease
+    // can never clear an interrupted control operation
+    if unknown.as_ref().is_some_and(|u| u.load(Ordering::SeqCst)) {
+        poison(flag);
+        return;
+    }
     if state == TxState::Idle {
         if let Some(f) = flag {
             f.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn is_unknown(unknown: &Option<LeasePoison>) -> bool {
+    unknown.as_ref().is_some_and(|u| u.load(Ordering::SeqCst))
+}
+
+/// In-flight typed-control guard (Dot89): created synchronously
+/// with the control future and moved into it. Dropping the future
+/// at ANY point — before first poll, mid-I/O cancellation, or an
+/// error return — drops the armed guard, which sticks the lease
+/// unknown+poisoned forever. Only a positively-acknowledged
+/// control success disarms it.
+struct ControlGuard {
+    unknown: Option<LeasePoison>,
+    poison: Option<LeasePoison>,
+    armed: bool,
+}
+
+impl ControlGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ControlGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(u) = &self.unknown {
+                u.store(true, Ordering::SeqCst);
+            }
+            poison(&self.poison);
         }
     }
 }
@@ -232,6 +271,7 @@ pub struct ClientExecutor<'c> {
     tx_state: TxState,
     savepoint_seq: u64,
     lease_poison: Option<LeasePoison>,
+    lease_unknown: Option<LeasePoison>,
 }
 
 impl<'c> ClientExecutor<'c> {
@@ -242,6 +282,7 @@ impl<'c> ClientExecutor<'c> {
             tx_state: TxState::Idle,
             savepoint_seq: 0,
             lease_poison: None,
+            lease_unknown: None,
         }
     }
 
@@ -253,6 +294,7 @@ impl<'c> ClientExecutor<'c> {
             tx_state: TxState::Idle,
             savepoint_seq: 0,
             lease_poison: None,
+            lease_unknown: None,
         }
     }
 
@@ -264,8 +306,14 @@ impl<'c> ClientExecutor<'c> {
         lease: &'c mut PooledConnection<F>,
     ) -> Self {
         let flag = lease.poison_flag();
+        let unknown = lease.unknown_flag();
         let mut exec = ClientExecutor::new(lease.get_mut());
         exec.lease_poison = Some(flag);
+        // rebinding cannot reset sticky unknown (Dot89)
+        if unknown.load(Ordering::SeqCst) {
+            exec.tx_state = TxState::Failed;
+        }
+        exec.lease_unknown = Some(unknown);
         exec
     }
 
@@ -274,8 +322,13 @@ impl<'c> ClientExecutor<'c> {
         budget: ResultBudget,
     ) -> Self {
         let flag = lease.poison_flag();
+        let unknown = lease.unknown_flag();
         let mut exec = ClientExecutor::with_budget(lease.get_mut(), budget);
         exec.lease_poison = Some(flag);
+        if unknown.load(Ordering::SeqCst) {
+            exec.tx_state = TxState::Failed;
+        }
+        exec.lease_unknown = Some(unknown);
         exec
     }
 
@@ -306,6 +359,14 @@ impl<'c> ClientExecutor<'c> {
         abs_deadline: Instant,
         deadline_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<u64, QueryError>> + Send + '_>> {
+        if is_unknown(&self.lease_unknown) {
+            poison(&self.lease_poison);
+            return Box::pin(async move {
+                Err(QueryError::TransactionState(
+                    "lease state unknown after interrupted transaction control; discard the lease",
+                ))
+            });
+        }
         let bound = match bind_boxed(text, params) {
             Ok(b) => b,
             Err(e) => return Box::pin(async move { Err(e) }),
@@ -318,6 +379,7 @@ impl<'c> ClientExecutor<'c> {
             poison(&self.lease_poison);
         }
         let flag = self.lease_poison.clone();
+        let unknown = self.lease_unknown.clone();
         let client = &mut *self.client;
         let state = &mut self.tx_state;
         let owned_text = text.to_string();
@@ -327,6 +389,7 @@ impl<'c> ClientExecutor<'c> {
                 client,
                 state,
                 &flag,
+                &unknown,
                 owned_text,
                 bound,
                 has_params,
@@ -348,6 +411,14 @@ impl<'c> ClientExecutor<'c> {
         abs_deadline: Instant,
         deadline_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<SqlRow>, QueryError>> + Send + '_>> {
+        if is_unknown(&self.lease_unknown) {
+            poison(&self.lease_poison);
+            return Box::pin(async move {
+                Err(QueryError::TransactionState(
+                    "lease state unknown after interrupted transaction control; discard the lease",
+                ))
+            });
+        }
         let bound = match bind_boxed(text, params) {
             Ok(b) => b,
             Err(e) => return Box::pin(async move { Err(e) }),
@@ -359,6 +430,7 @@ impl<'c> ClientExecutor<'c> {
             poison(&self.lease_poison);
         }
         let flag = self.lease_poison.clone();
+        let unknown = self.lease_unknown.clone();
         let client = &mut *self.client;
         let state = &mut self.tx_state;
         let seq = &mut self.savepoint_seq;
@@ -369,6 +441,7 @@ impl<'c> ClientExecutor<'c> {
                 client,
                 state,
                 &flag,
+                &unknown,
                 seq,
                 budget,
                 owned_text,
@@ -402,20 +475,33 @@ impl<'c> ClientExecutor<'c> {
                     poison(&self.lease_poison);
                 }
                 let flag = self.lease_poison.clone();
+                let unknown = self.lease_unknown.clone();
+                // guard created NOW, moved into the future: dropping
+                // the future unpolled or mid-I/O sticks unknown
+                let mut guard = ControlGuard {
+                    unknown: unknown.clone(),
+                    poison: flag.clone(),
+                    armed: valid,
+                };
                 let client = &mut *self.client;
                 let state = &mut self.tx_state;
                 Box::pin(async move {
-                    control_core(
+                    let result = control_core(
                         client,
                         state,
                         &flag,
+                        &unknown,
                         control,
                         CallDeadline {
                             abs: Instant::now() + Duration::from_millis(ms),
                             ms,
                         },
                     )
-                    .await
+                    .await;
+                    if result.is_ok() {
+                        guard.disarm();
+                    }
+                    result
                 })
             }
             Err(e) => Box::pin(async move { Err(e) }),
@@ -487,10 +573,12 @@ async fn stage_timeout<T>(
 /// statement error leaves the state untouched — inside an outer
 /// transaction PostgreSQL then rejects further commands until
 /// rollback, which is exactly the backend's own semantics.
+#[allow(clippy::too_many_arguments)] // driver scope params, internal
 async fn execute_core(
     client: &mut tokio_postgres::Client,
     state: &mut TxState,
     flag: &Option<LeasePoison>,
+    unknown: &Option<LeasePoison>,
     text: String,
     bound: Vec<Box<dyn ToSql + Sync + Send>>,
     _has_params: bool,
@@ -510,7 +598,7 @@ async fn execute_core(
         bound.iter().map(|p| &**p as &(dyn ToSql + Sync)).collect();
     let result = stage_timeout(deadline, client.execute(text.as_str(), &refs)).await;
     if result.is_ok() {
-        clear_if_idle(flag, *state);
+        clear_if_idle(flag, unknown, *state);
     }
     result
 }
@@ -523,6 +611,7 @@ async fn control_core(
     client: &mut tokio_postgres::Client,
     state: &mut TxState,
     flag: &Option<LeasePoison>,
+    unknown: &Option<LeasePoison>,
     control: Control,
     deadline: CallDeadline,
 ) -> Result<(), QueryError> {
@@ -566,7 +655,7 @@ async fn control_core(
     if result.is_ok() {
         // BEGIN success stays poisoned (Outer); COMMIT/ROLLBACK
         // success back at Idle is positively clean.
-        clear_if_idle(flag, *state);
+        clear_if_idle(flag, unknown, *state);
     }
     result.map(|_| ())
 }
@@ -648,6 +737,7 @@ async fn query_core(
     client: &mut tokio_postgres::Client,
     state: &mut TxState,
     flag: &Option<LeasePoison>,
+    unknown: &Option<LeasePoison>,
     savepoint_seq: &mut u64,
     budget: ResultBudget,
     text: String,
@@ -680,7 +770,7 @@ async fn query_core(
             let portal = stage_timeout(deadline, tx.bind_raw(text.as_str(), refs)).await?;
             let rows = fetch_pages(&tx, &portal, budget, deadline).await?;
             stage_timeout(deadline, tx.commit()).await?;
-            clear_if_idle(flag, *state);
+            clear_if_idle(flag, unknown, *state);
             Ok(rows)
         }
         TxState::Outer => {
@@ -795,6 +885,41 @@ impl<'c> QueryExecutor for ClientExecutor<'c> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_control_guard_sticks_unknown_and_clear_cannot_reset() {
+        // Dot89: cancellation during typed BEGIN/control I/O drops
+        // the armed guard; unknown sticks, later clear_if_idle and
+        // any rebinding view of the same flags cannot reset it.
+        let poison_flag: LeasePoison = Arc::new(AtomicBool::new(true));
+        let unknown: LeasePoison = Arc::new(AtomicBool::new(false));
+        let guard = ControlGuard {
+            unknown: Some(unknown.clone()),
+            poison: Some(poison_flag.clone()),
+            armed: true,
+        };
+        drop(guard); // interrupted control future
+        assert!(unknown.load(Ordering::SeqCst));
+        assert!(poison_flag.load(Ordering::SeqCst));
+        // attempted reuse: a later idle success must not clear
+        clear_if_idle(
+            &Some(poison_flag.clone()),
+            &Some(unknown.clone()),
+            TxState::Idle,
+        );
+        assert!(poison_flag.load(Ordering::SeqCst), "sticky: discard only");
+        assert!(unknown.load(Ordering::SeqCst));
+        // disarmed guard (acknowledged success) sticks nothing
+        let unknown2: LeasePoison = Arc::new(AtomicBool::new(false));
+        let mut guard = ControlGuard {
+            unknown: Some(unknown2.clone()),
+            poison: None,
+            armed: true,
+        };
+        guard.disarm();
+        drop(guard);
+        assert!(!unknown2.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn classify_control_rejects_leading_control_verbs_even_comment_prefixed() {
