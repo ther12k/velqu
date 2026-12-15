@@ -395,7 +395,20 @@ impl<F: Connector> LazyPool<F> {
             }
         };
 
-        let conn = self.take_or_connect(permit, wait_ms).await?;
+        // one absolute wait budget: capacity wait + connect together
+        // never exceed wait_ms (Packet 3A deadline-from-admission)
+        let remaining = wait_ms.saturating_sub(waited.elapsed().as_millis() as u64);
+        if remaining == 0 {
+            self.inner
+                .counters
+                .at_capacity
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(PoolError::AtCapacity {
+                max: self.inner.config.max_connections,
+                waited_ms: waited.elapsed().as_millis() as u64,
+            });
+        }
+        let conn = self.take_or_connect(permit, remaining).await?;
         Ok(PooledConnection {
             inner: Some(conn),
             pool: self.inner.clone(),
@@ -516,6 +529,14 @@ impl<F: Connector> PooledConnection<F> {
     /// of returning to the idle queue.
     pub fn discard(&mut self) {
         self.poisoned = true;
+    }
+
+    /// Clear a prior `discard()`: only after the lease's work completed
+    /// cleanly and the connection is proven reusable. Callers that
+    /// poison up front (so cancellation/disconnect drops close the
+    /// connection instead of parking a dirty one) call this on success.
+    pub fn mark_reusable(&mut self) {
+        self.poisoned = false;
     }
 
     pub fn get(&self) -> &F::Conn {
@@ -719,6 +740,28 @@ mod tests {
             assert_eq!(connector.connect_count(), 1);
         }
         assert_eq!(pool.stats().created_total, 1);
+    }
+
+    #[tokio::test]
+    async fn poisoned_up_front_lease_never_parks_dirty_connection() {
+        // Packet 3A cancel/disconnect: dialer poisons before executing,
+        // so a dropped future closes the connection; only proven-clean
+        // completion (mark_reusable) may park it again.
+        let connector = MockConnector::new();
+        let pool = LazyPool::with_connector(connector.clone(), PoolConfig::default_config());
+        {
+            let mut conn = pool.acquire(1_000).await.unwrap();
+            conn.discard();
+            // dropped without mark_reusable == cancelled mid-query
+        }
+        assert_eq!(pool.stats().idle, 0, "dirty connection must not park");
+        assert_eq!(pool.counters().discarded_error, 1);
+        {
+            let mut conn = pool.acquire(1_000).await.unwrap();
+            conn.discard();
+            conn.mark_reusable();
+        }
+        assert_eq!(pool.stats().idle, 1, "proven-clean lease parks");
     }
 
     #[tokio::test]
