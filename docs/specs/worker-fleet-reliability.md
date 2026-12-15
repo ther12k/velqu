@@ -541,10 +541,20 @@ latch entry point arms the recoverable, epoch-fenced latch
 interrupt at the latch instant on every worker and delivers
 exactly one cancel per in-flight invocation through the
 ownership claim gate, the in-flight set captured under the
-same coordinator lock as the latch mutation (a separate
-snapshot could interleave a valid reopen and sweep fresh
-work; suppression alone does not stop execution; physical
-units stay charged until worker terminal ack). The latch
+same coordinator lock as the latch mutation and the whole
+arm + cancel-enqueue sweep completed before that lock is
+released (a separate snapshot could interleave a valid reopen
+and sweep fresh work, and a sweep deferred past lock release
+could lose to a reopen + fresh dispatch whose clear refuses
+the delayed arm and whose invoke queues ahead of the latch
+cancel, leaving a tainted continuation free to enter a
+synchronous loop nothing can reach; suppression alone does
+not stop execution; physical units stay charged until worker
+terminal ack). Reopen, admission, start, and dispatch
+therefore cannot linearize between latch mutation and sweep
+completion: every latch cancel precedes any fresh clear/invoke
+in the worker FIFO, and the armed interrupt stays live until
+that clear is processed. The latch
 interrupt is NOT the one-way shutdown deadline: it is fenced
 to the latch epoch, and a fresh (post-reopen, untainted)
 dispatch clears exactly the episodes linearized before it
@@ -553,10 +563,9 @@ retained workers run fresh work after a valid reopen while a
 later episode is never disarmed by an earlier clear. The
 clear durably advances a per-worker cleared-through watermark
 even when no deadline is armed yet, and arm/clear transitions
-are serialized: the latch caller arms workers after releasing
-the coordinator lock, so a valid reopen + fresh clear can
-linearize before a delayed arm of the same episode reaches a
-worker — that late arm is refused by the watermark and never
+are serialized, as defense in depth behind the sweep
+serialization above: any delayed arm of an episode a fresh
+dispatch already cleared is refused by the watermark and never
 interrupts fresh work, while a later episode above the
 watermark still arms. The shutdown interrupt stays
 independent of the latch interrupt throughout. A

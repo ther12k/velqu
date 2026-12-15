@@ -1728,22 +1728,47 @@ impl AdmissionCoordinator {
         Self::latch_locked(&mut g, cause, evidence, now_ns).0
     }
 
-    /// Latch plus the in-flight set captured under the SAME
-    /// coordinator lock acquisition as the latch mutation
-    /// (Dot P2): the caller's interrupt/cancel sweep is fenced
-    /// to exactly the admissions this latch tainted. A separate
-    /// post-latch snapshot could interleave a valid reopen and
-    /// fresh admission/start, sweeping fresh work into the old
-    /// incident's cancellation.
-    pub fn latch_shared_integrity_and_in_flight(
+    /// Latch plus the caller's interrupt/cancel sweep, run
+    /// under the SAME coordinator lock acquisition as the latch
+    /// mutation (Dot/Astra P2). The in-flight set is captured
+    /// under that lock, so the sweep is fenced to exactly the
+    /// admissions this latch tainted — and because the sweep
+    /// (worker interrupt arm + cancel enqueue) completes before
+    /// the lock is released, no reopen, admission, start, or
+    /// dispatch can linearize in between. Without this, a valid
+    /// revalidation + fresh dispatch could clear the worker's
+    /// latch interrupt (advancing its cleared-through
+    /// watermark, which then refuses the delayed arm) and
+    /// enqueue fresh work ahead of the latch cancel, leaving a
+    /// tainted async continuation free to enter a synchronous
+    /// loop that neither the refused arm nor the queued cancel
+    /// can reach. With the sweep inside the lock, the arm and
+    /// every cancel are enqueued before any fresh clear/invoke
+    /// can be: the cancel precedes the fresh clear in the
+    /// worker FIFO, and the armed interrupt deadline is live
+    /// until that clear is processed.
+    ///
+    /// Sweep contract: bounded, non-blocking work only (atomic
+    /// arm, ownership claim, unbounded-channel send), and it
+    /// must NOT re-enter this coordinator (the lock is held).
+    /// Lock order is coordinator -> ownership / worker latch
+    /// lock / channel send; no path acquires those first and
+    /// then the coordinator while holding them.
+    pub fn latch_shared_integrity_with_sweep<F>(
         &self,
         cause: IntegrityCauseScope,
         evidence: impl Into<String>,
-    ) -> (IntegrityLatchSnapshot, Vec<(u64, usize)>) {
+        sweep: F,
+    ) -> IntegrityLatchSnapshot
+    where
+        F: FnOnce(&IntegrityLatchSnapshot, &[(u64, usize)]),
+    {
         let evidence = Self::convert_latch_evidence(evidence);
         let mut g = self.inner.lock().unwrap();
         let now_ns = g.now_ns();
-        Self::latch_locked(&mut g, cause, evidence, now_ns)
+        let (snapshot, in_flight) = Self::latch_locked(&mut g, cause, evidence, now_ns);
+        sweep(&snapshot, &in_flight);
+        snapshot
     }
 
     pub fn latch_shared_integrity_at(
@@ -3514,6 +3539,98 @@ mod tests {
             DispatchOutcome::Dispatched
         );
         assert!(enqueued2);
+    }
+
+    #[test]
+    fn reopen_cannot_linearize_before_latch_sweep_completes() {
+        // Astra P2: latch mutation -> sweep (interrupt arm +
+        // cancel enqueue) deferred past lock release raced a
+        // valid reopen + fresh dispatch: the fresh clear
+        // advanced the worker watermark (refusing the delayed
+        // arm) and fresh work enqueued ahead of the latch
+        // cancel, leaving a tainted async continuation free to
+        // enter a synchronous loop nothing could reach. The
+        // sweep now runs under the coordinator lock, so reopen
+        // cannot linearize until arm + cancel enqueue complete.
+        // Deterministic interleaving: hold the sweep open on a
+        // barrier after the latch mutation, attempt revalidation
+        // with valid proof, and prove it cannot complete (and
+        // fresh work cannot bind) until the sweep is released.
+        let c = Arc::new(AdmissionCoordinator::new(1, 10));
+        let old = c.admit(1).unwrap();
+        assert_eq!(old.start(), Ok(()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let latch_thread = {
+            let c = Arc::clone(&c);
+            std::thread::spawn(move || {
+                c.latch_shared_integrity_with_sweep(
+                    IntegrityCauseScope::SharedRegistry,
+                    "registry",
+                    |snapshot, in_flight| {
+                        entered_tx
+                            .send((snapshot.clone(), in_flight.to_vec()))
+                            .expect("report sweep entry");
+                        release_rx.recv().expect("sweep released");
+                    },
+                )
+            })
+        };
+        let (snapshot, in_flight) = entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("sweep entered");
+        assert_eq!(in_flight, vec![(1, 0)], "sweep fenced to tainted work");
+        let (reopen_tx, reopen_rx) = std::sync::mpsc::channel();
+        let reopen_thread = {
+            let c = Arc::clone(&c);
+            let proof = RevalidationProof::SharedRegistry {
+                latch_epoch: snapshot.epoch,
+                coordinator_id: snapshot.coordinator_id,
+                generation_set: snapshot.generation_set(),
+                registry_rebuilt_checksum_verified: true,
+                cross_worker_consistency_verified: true,
+                generations_replaced_self_checked: true,
+            };
+            std::thread::spawn(move || {
+                let _ = reopen_tx.send(c.revalidate_shared_integrity(proof, true));
+            })
+        };
+        assert_eq!(
+            reopen_rx.recv_timeout(std::time::Duration::from_millis(500)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "valid reopen must not linearize before the sweep completes"
+        );
+        release_tx.send(()).expect("release sweep");
+        let latch = latch_thread.join().expect("latch thread");
+        assert_eq!(latch.epoch, snapshot.epoch);
+        let outcome = reopen_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reopen completes after sweep")
+            .expect("valid proof reopens");
+        reopen_thread.join().expect("reopen thread");
+        assert!(matches!(outcome, RevalidationOutcome::Reopened { .. }));
+        // After the serialized sweep + reopen, the tainted
+        // admission still never dispatches and fresh work does.
+        let mut enqueued_old = false;
+        assert_eq!(
+            old.dispatch_if_live(|_| enqueued_old = true),
+            DispatchOutcome::RefusedSharedIntegrity
+        );
+        assert!(!enqueued_old);
+        old.abandon_delivery();
+        old.acknowledge_terminal();
+        let fresh = c.admit(2).unwrap();
+        assert_eq!(fresh.start(), Ok(()));
+        let mut enqueued_fresh = false;
+        assert_eq!(
+            fresh.dispatch_if_live(|_| enqueued_fresh = true),
+            DispatchOutcome::Dispatched
+        );
+        assert!(enqueued_fresh);
+        fresh.settle_terminal(TerminalOutcome::Success);
+        assert_eq!(fresh.try_publish(), PublicationDecision::Delivered);
+        fresh.acknowledge_terminal();
+        assert_eq!(c.ledger().live, 0);
     }
 
     #[test]

@@ -471,23 +471,34 @@ impl MultiEngineHealth {
         evidence: impl Into<String>,
         ownership: &q_capabilities::InvocationOwnership,
     ) -> q_capabilities::IntegrityLatchSnapshot {
-        // In-flight set captured under the latch lock itself
-        // (Dot P2): a separate snapshot could interleave a
-        // valid reopen + fresh start and sweep fresh work.
-        let (snapshot, in_flight) = self
-            .coordinator
-            .latch_shared_integrity_and_in_flight(cause, evidence);
-        // Interrupt first (lock-free atomic, reaches synchronous
-        // JS the message queue cannot), then cancel async work.
-        for worker in &self.workers {
-            worker.request_latch_interrupt(Instant::now(), snapshot.epoch);
-        }
-        for (invocation_id, worker_index) in in_flight {
-            if ownership.claim_cancel_on(invocation_id, worker_index) {
-                self.cancel_worker(worker_index, invocation_id);
-            }
-        }
-        snapshot
+        // The whole sweep runs under the coordinator lock
+        // (Astra P2): mutation, interrupt arm, and cancel
+        // enqueue are one linearization, so a valid reopen +
+        // fresh dispatch cannot interleave between them --
+        // fresh clear/invoke can only enqueue after every latch
+        // cancel, and the armed interrupt stays live until the
+        // worker FIFO processes that clear. A sweep deferred
+        // past lock release could lose both races: the fresh
+        // clear advances the worker watermark (refusing the
+        // delayed arm) and the cancel queues behind fresh work,
+        // leaving a tainted continuation free to enter a
+        // synchronous loop nothing can reach.
+        self.coordinator.latch_shared_integrity_with_sweep(
+            cause,
+            evidence,
+            |snapshot, in_flight| {
+                // Interrupt first (lock-free atomic, reaches synchronous
+                // JS the message queue cannot), then cancel async work.
+                for worker in &self.workers {
+                    worker.request_latch_interrupt(Instant::now(), snapshot.epoch);
+                }
+                for &(invocation_id, worker_index) in in_flight {
+                    if ownership.claim_cancel_on(invocation_id, worker_index) {
+                        self.cancel_worker(worker_index, invocation_id);
+                    }
+                }
+            },
+        )
     }
 
     pub fn integrity_latch(&self) -> Option<q_capabilities::IntegrityLatchSnapshot> {
