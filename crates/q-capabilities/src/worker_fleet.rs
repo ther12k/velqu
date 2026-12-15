@@ -3331,21 +3331,19 @@ mod tests {
 
     #[test]
     fn unknown_and_host_bug_latches_fail_closed() {
-        for (cause, proof) in [
-            (IntegrityCauseScope::Unknown, RevalidationProof::Unknown),
-            (
-                IntegrityCauseScope::HostBug,
-                RevalidationProof::HostBug {
-                    latch_epoch: 1,
-                    coordinator_id: c.coordinator_id(),
-                    generation_set: [0, 0, 0, 1, 0],
+        for cause in [IntegrityCauseScope::Unknown, IntegrityCauseScope::HostBug] {
+            let c = AdmissionCoordinator::new(1, 10);
+            let latch = c.latch_shared_integrity_at(cause, "test", 0);
+            let proof = match cause {
+                IntegrityCauseScope::Unknown => RevalidationProof::Unknown,
+                _ => RevalidationProof::HostBug {
+                    latch_epoch: latch.epoch,
+                    coordinator_id: latch.coordinator_id,
+                    generation_set: latch.generation_set(),
                     patched_build_attested: true,
                     regression_self_check_passed: true,
                 },
-            ),
-        ] {
-            let c = AdmissionCoordinator::new(1, 10);
-            c.latch_shared_integrity_at(cause, "test", 0);
+            };
             assert_eq!(
                 c.revalidate_shared_integrity_at(proof, true, 10),
                 Err(RevalidationError::RequiresRestart),
