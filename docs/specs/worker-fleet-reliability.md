@@ -235,7 +235,12 @@ reported explicitly as incomplete teardown
 thread is detached and never re-joined, the process exits without
 unwinding into unbounded joins, and its physical charge stays on
 the books — logical settlement is never equated with worker exit,
-and physical accounting is never released early.
+and physical accounting is never released early. The worker join
+itself runs on a separate joiner thread with a bounded channel
+wait: `is_finished()` can precede thread-local destructor
+completion, so joining on the teardown caller could still block
+past the deadline; on expiry the joiner and worker detach and
+teardown reports incomplete.
 
 Connection cleanup is a fourth separate fact: aborting straggler
 connections at the force boundary runs their cleanup drops on
@@ -253,7 +258,11 @@ timeout. Operator exit contract: `0` only when logical
 settlement, engine exit, and connection cleanup all complete;
 `2` startup rejected; `3` bundle-load failure; `4`
 bounded-but-incomplete shutdown — a supervisor must not read `4`
-as graceful success. Detector/operator wiring for the
+as graceful success. The forced exit does not depend on stdout
+being read: a watchdog is armed before the `shutdown.complete`
+report is written and exits the process after a short report
+grace even if the report write/flush blocks on a full pipe (the
+report is best-effort within that grace). Detector/operator wiring for the
 shared-integrity latch remains unimplemented; no
 production-readiness claim follows from this contract.
 

@@ -170,17 +170,62 @@ impl ShutdownOutcome {
     }
 }
 
+/// Grace for the `shutdown.complete` report to reach stdout before
+/// the forced exit fires regardless. Bounded shutdown must not
+/// depend on a supervisor reading stdout: a full pipe (or a
+/// supervisor that stopped reading) would otherwise block the
+/// report `println!`/`flush()` before `process::exit` is reached.
+pub const SHUTDOWN_REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Arm a watchdog thread that force-exits with the outcome's code
+/// after `grace`, independent of stdout. Returns `false` if the
+/// watchdog could not be spawned — callers then exit immediately
+/// without attempting blocking output (fail closed, still bounded).
+pub fn arm_forced_exit_watchdog(outcome: ShutdownOutcome, grace: std::time::Duration) -> bool {
+    std::thread::Builder::new()
+        .name("velqu-forced-exit-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(grace);
+            std::process::exit(outcome.exit_code());
+        })
+        .is_ok()
+}
+
+/// Emit the `shutdown.complete` report and, for an incomplete
+/// outcome, force-exit boundedly. The watchdog is armed BEFORE
+/// the report is written, so a blocked stdout (full pipe, dead
+/// supervisor) cannot delay the exit past
+/// [`SHUTDOWN_REPORT_GRACE`]; the report is best-effort within
+/// that grace. A complete outcome just prints and returns.
+pub fn emit_shutdown_report(report: &str, outcome: ShutdownOutcome) {
+    if outcome.complete() {
+        println!("{report}");
+        return;
+    }
+    if !arm_forced_exit_watchdog(outcome, SHUTDOWN_REPORT_GRACE) {
+        // No watchdog: do not risk blocking on stdout at all.
+        std::process::exit(outcome.exit_code());
+    }
+    println!("{report}");
+    exit_for_incomplete_shutdown(outcome);
+}
+
 /// Forced-exit half of the bounded-shutdown policy: flush stdout (the
 /// `shutdown.complete` report) and exit with the outcome's code
 /// WITHOUT unwinding — unwinding would drop the Tokio runtime and
 /// engine handles, either of which can wait without bound on the
-/// very cleanup/worker that already missed its deadline. Callers
-/// invoke this only for an incomplete outcome; a complete outcome
-/// returns normally and the runtime is shut down with a timeout.
+/// very cleanup/worker that already missed its deadline. The flush
+/// itself is watchdog-bounded: if stdout is blocked, the watchdog
+/// exits the process within [`SHUTDOWN_REPORT_GRACE`] anyway.
+/// Callers invoke this only for an incomplete outcome; a complete
+/// outcome returns normally and the runtime is shut down with a
+/// timeout.
 pub fn exit_for_incomplete_shutdown(outcome: ShutdownOutcome) -> ! {
     debug_assert!(!outcome.complete());
-    use std::io::Write as _;
-    let _ = std::io::stdout().flush();
+    if arm_forced_exit_watchdog(outcome, SHUTDOWN_REPORT_GRACE) {
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+    }
     std::process::exit(outcome.exit_code());
 }
 
@@ -1074,7 +1119,9 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     "exitCode": outcome.exit_code(),
                 },
             });
-            println!("{done}");
+            // Watchdog-armed emit: a blocked stdout cannot delay
+            // the forced exit for an incomplete outcome.
+            emit_shutdown_report(&done.to_string(), outcome);
             if !outcome.complete() {
                 // Supervisor-owned forced exit for EITHER
                 // incomplete kind: a detached engine worker, a

@@ -510,27 +510,49 @@ impl Engine for QuickJsEngine {
             // it never upgrades to success on a later call.
             return !self.teardown_detached;
         };
-        loop {
-            if handle.is_finished() {
-                let _ = handle.join();
-                return true;
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                // Incomplete teardown: drop the JoinHandle WITHOUT
-                // joining — the worker thread detaches and keeps
-                // whatever physical resources it holds. `Drop` for
-                // this engine then cannot re-join (handle is gone),
-                // so process teardown stays bounded; the caller
-                // reports the incomplete state explicitly and must
-                // not release physical accounting early.
-                drop(handle);
-                self.teardown_detached = true;
-                return false;
-            }
-            std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(2)));
+        // The join itself runs on a SEPARATE thread: `is_finished()`
+        // can report true while thread-local destructors still run,
+        // and a `join()` on this caller could then block past the
+        // teardown deadline if a destructor is held. The caller
+        // only waits on a channel until `deadline`; on expiry the
+        // joiner (and worker) detach and teardown reports
+        // incomplete — `Drop` cannot re-join (handle is gone), so
+        // process teardown stays bounded and physical accounting
+        // must not be released early.
+        if join_bounded(handle, deadline) {
+            true
+        } else {
+            self.teardown_detached = true;
+            false
         }
     }
+}
+
+/// Join `handle` on a dedicated joiner thread, waiting on the
+/// caller only until `deadline`. Returns `true` iff the join
+/// completed by the deadline. On expiry (or joiner spawn failure)
+/// the worker detaches and `false` is returned at/before the
+/// deadline — the caller never blocks in `join()` itself, so a
+/// held thread-local destructor cannot stretch teardown.
+fn join_bounded(handle: JoinHandle<()>, deadline: std::time::Instant) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("velqu-engine-joiner".into())
+        .spawn(move || {
+            let _ = handle.join();
+            let _ = tx.send(());
+        });
+    if spawned.is_err() {
+        // Fail closed: without a joiner we cannot prove exit by
+        // the deadline. The failed spawn drops the closure and
+        // its handle, detaching the worker; report incomplete.
+        return false;
+    }
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return rx.try_recv().is_ok();
+    }
+    rx.recv_timeout(deadline - now).is_ok()
 }
 
 impl Drop for QuickJsEngine {
@@ -565,5 +587,34 @@ mod state_ownership_tests {
         // owner thread through channels, never through runtime pointers.
         // (WorkerMsg must be Send for it to be Send at all.)
         assert_send_sync::<QuickJsEngine>();
+    }
+
+    #[test]
+    fn join_bounded_returns_at_deadline_for_held_thread() {
+        // Simulates a worker whose exit is held (e.g. a blocked
+        // thread-local destructor after the closure returned):
+        // the caller must return false at the deadline, never
+        // block inside join() itself.
+        let handle = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+        let started = std::time::Instant::now();
+        let joined = join_bounded(handle, started + std::time::Duration::from_millis(300));
+        assert!(!joined, "held thread is not joined by the deadline");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(290)
+                && started.elapsed() < std::time::Duration::from_secs(2),
+            "caller returns at the deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn join_bounded_reports_true_for_exited_thread() {
+        let handle = std::thread::spawn(|| {});
+        assert!(join_bounded(
+            handle,
+            std::time::Instant::now() + std::time::Duration::from_secs(5)
+        ));
     }
 }
