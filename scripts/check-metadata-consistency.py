@@ -9,7 +9,11 @@ Asserts, without any network/registry access:
 - npm packages match the explicit owner-approved inventory below exactly:
   publishable ones are non-private with license=MIT, internal ones stay
   `private: true`; any status change or unknown package fails closed;
-- KNOWN-LIMITATIONS carries no stale pre-decision wording.
+- KNOWN-LIMITATIONS carries no stale pre-decision wording;
+- the narrowed startup claim (#1428) stays honest in AGENTS.md,
+  docs/beta/ARCHITECTURE.md, and docs/beta/KNOWN-LIMITATIONS.md: schema
+  codec derivation at startup is disclosed, the startup window is
+  defined, and the old zero-schema-compilation wording does not return.
 
 MIT licensing is not permission to publish: flipping publish or removing
 `private: true` requires an explicit owner publication decision, and this
@@ -139,6 +143,27 @@ def check(root: pathlib.Path) -> list[str]:
         for stale in STALE:
             if stale in text:
                 errors.append(f"KNOWN-LIMITATIONS.md contains stale wording: {stale!r}")
+
+    # Narrowed startup claim (#1428): codec tables ARE derived at startup
+    # on the default v1 path, so no doc may re-claim zero schema
+    # compilation, and each claim doc must disclose the derivation plus
+    # the startup window definition.
+    for rel in ("AGENTS.md", "docs/beta/ARCHITECTURE.md", "docs/beta/KNOWN-LIMITATIONS.md"):
+        doc = root / rel
+        if not doc.exists():
+            errors.append(f"{rel}: missing; startup-claim guard cannot verify it")
+            continue
+        text = doc.read_text()
+        if "zero route/schema/OpenAPI/plugin compilation" in text:
+            errors.append(
+                f"{rel}: stale zero-schema-compilation claim; codec derivation "
+                "at startup must stay disclosed (#1428)"
+            )
+        if "codec" not in text or "first accepted request" not in text:
+            errors.append(
+                f"{rel}: must disclose startup codec derivation and define "
+                "startup as process start to first accepted request (#1428)"
+            )
     return errors
 
 

@@ -19,6 +19,18 @@ is evidenced. This is a public beta: non-SLA, no production-readiness claim.
    tests but is not the default production load path, so the
    route-count-scaled cold-start limitation of the JSON pack load remains
    (owner decision pending; carried in both packet indexes).
+25. **Schema codec tables are derived at startup (default v1 path).**
+   Production startup performs zero route/OpenAPI/plugin compilation and
+   zero TypeScript transpilation, but decoder/encoder programs are
+   compiled from the pack's `SchemaIr` on every start, after the ready
+   line — so `startupMs` excludes them and "startup" claims must state
+   their window (process start to first accepted request is the honest
+   one). Measured ~0.18µs/schema, linear (1.77ms p50 total at 10,000
+   schemas vs 1216.71ms p50 `pack.load` on the same packs;
+   `docs/reports/codec-table-startup-cost.md`, raw rows in
+   `benchmarks/raw/codec-table-startup/`, #1428). Zero schema
+   compilation awaits precompiled tables in the pack (owner/ADR
+   decision pending); it is not claimed today.
 
 ## Performance boundaries (measured, fixture-specific)
 

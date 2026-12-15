@@ -16,8 +16,17 @@ only after local gates pass.
 3. Exactly one QuickJS worker for M1/M2.
 4. The compiler never dry-runs the application: no service factories, no side
    effects during route discovery.
-5. Production startup performs zero route/schema/OpenAPI/plugin compilation and
-   zero TypeScript transpilation.
+5. Production startup performs zero route/OpenAPI/plugin compilation and
+   zero TypeScript transpilation. Schema codec tables are the disclosed
+   exception: on the default v1 load path the runtime derives
+   decoder/encoder programs from the pack's `SchemaIr` at startup
+   (measured ~0.18µs/schema, linear in schema count;
+   `docs/reports/codec-table-startup-cost.md`, #1428). Zero schema
+   compilation is a target pending precompiled tables in the pack
+   (owner/ADR decision), not a current claim. "Startup" means process
+   start to first accepted request; the ready line / `startupMs` covers
+   recorded stages only and excludes post-ready-line derivation, so any
+   startup claim must state which window it measures.
 6. Handler references resolve once after application load and stay cached.
 7. Request data crossing into JS is lazy; unread fields are never materialized.
 8. Native handles are opaque, generation-checked, and expire at settlement.

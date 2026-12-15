@@ -35,9 +35,12 @@ def make_tree(root: pathlib.Path, publish: bool = False, stale: bool = False) ->
         (pkg / "package.json").write_text(json.dumps({"name": name, "private": True}))
     docs = root / "docs/beta"
     docs.mkdir(parents=True)
+    claim = "schema codec tables derived at startup; first accepted request\n"
     (docs / "KNOWN-LIMITATIONS.md").write_text(
-        "npm packages are private\n" if stale else "npm beta is published\n"
+        ("npm packages are private\n" if stale else "npm beta is published\n") + claim
     )
+    (docs / "ARCHITECTURE.md").write_text(claim)
+    (root / "AGENTS.md").write_text(claim)
 
 
 class GuardTest(unittest.TestCase):
@@ -96,6 +99,28 @@ class GuardTest(unittest.TestCase):
             make_tree(root)
             (root / "crates/a/Cargo.toml").unlink()
             self.assertTrue(any("missing" in e for e in guard.check(root)))
+
+    def test_zero_schema_compilation_claim_fails(self):
+        # #1428: re-claiming zero schema compilation in any claim doc
+        # must fail closed; codec derivation stays disclosed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            make_tree(root)
+            agents = root / "AGENTS.md"
+            agents.write_text(
+                agents.read_text()
+                + "zero route/schema/OpenAPI/plugin compilation\n"
+            )
+            errors = guard.check(root)
+            self.assertTrue(any("zero-schema" in e for e in errors), errors)
+
+    def test_missing_codec_disclosure_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            make_tree(root)
+            (root / "docs/beta/ARCHITECTURE.md").write_text("startup is fast\n")
+            errors = guard.check(root)
+            self.assertTrue(any("ARCHITECTURE" in e for e in errors), errors)
 
     def test_stale_limitations_wording_fails(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -16,8 +16,14 @@ matched raw evidence under `benchmarks/raw/` (none is implied here).
 The compiler derives everything from the contract without dry-running
 the application: route discovery has no side effects, no service
 factories run, and no handler executes at compile time. Production
-startup performs zero route/schema/OpenAPI/plugin compilation and zero
-TypeScript transpilation — it loads and verifies the pack.
+startup performs zero route/OpenAPI/plugin compilation and zero
+TypeScript transpilation — it loads and verifies the pack. One disclosed
+exception: on the default v1 load path the runtime derives schema codec
+tables (decoder/encoder programs) from the pack's `SchemaIr` at startup,
+after the ready line (measured ~0.18µs/schema, linear;
+`docs/reports/codec-table-startup-cost.md`, #1428). "Startup" here means
+process start to first accepted request; `startupMs` covers recorded
+stages only and excludes that post-ready-line derivation.
 
 ## Request path
 
