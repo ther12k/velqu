@@ -1491,10 +1491,16 @@ impl AdmissionCoordinator {
         // mints a fresh epoch.
         let generation = g.next_latch_generation;
         g.next_latch_generation = g.next_latch_generation.saturating_add(1);
+        // Monotonic state epoch: EVERY latch mutation (new
+        // episode, added/coalesced cause, partial clear below)
+        // mints a fresh epoch, so a proof can never match again
+        // after the latch state returns to a look-alike shape
+        // (ABA). Saturation mints u64::MAX, which revalidation
+        // rejects fail-closed instead of wrapping/repeating.
+        let epoch = g.next_latch_epoch;
+        g.next_latch_epoch = g.next_latch_epoch.saturating_add(1);
         match &mut g.integrity_latch {
             None => {
-                let epoch = g.next_latch_epoch;
-                g.next_latch_epoch = g.next_latch_epoch.saturating_add(1);
                 g.integrity_latch = Some(LatchRecord {
                     epoch,
                     causes: vec![LatchedCauseSnapshot {
@@ -1509,6 +1515,7 @@ impl AdmissionCoordinator {
                 });
             }
             Some(latch) => {
+                latch.epoch = epoch;
                 match latch.causes.iter_mut().find(|c| c.scope == cause) {
                     Some(existing) => {
                         existing.generation = generation;
@@ -1629,15 +1636,28 @@ impl AdmissionCoordinator {
             current_set[c.scope.index()] = c.generation;
         }
         match proof.latch_binding() {
+            // u64::MAX is the saturation sentinel: never a valid
+            // binding, so exhausted counters fail closed rather
+            // than letting a stale proof match a repeated value.
             Some((epoch, generation_set))
-                if epoch == latch.epoch && generation_set == current_set => {}
+                if epoch != u64::MAX
+                    && !current_set.contains(&u64::MAX)
+                    && epoch == latch.epoch
+                    && generation_set == current_set => {}
             _ => return Err(RevalidationError::StaleProof),
         }
         if !proof.is_complete() {
             return Err(RevalidationError::IncompleteProof);
         }
+        // Partial clear is a latch-state mutation: bump the
+        // monotonic epoch so proof produced before it (even for
+        // a remaining cause, even if the cause set later returns
+        // to the same shape) is stale.
+        let bumped_epoch = g.next_latch_epoch;
+        g.next_latch_epoch = g.next_latch_epoch.saturating_add(1);
         let latch = g.integrity_latch.as_mut().expect("checked above");
         latch.causes.retain(|c| c.scope != proof.scope());
+        latch.epoch = bumped_epoch;
         if latch.causes.is_empty() {
             let duration = now_ms.saturating_sub(latch.latched_at_ms);
             g.integrity_latch = None;
@@ -1659,11 +1679,26 @@ impl AdmissionCoordinator {
         admission_id: u64,
         outcome: TerminalOutcome,
     ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
-        self.inner.lock().unwrap().settle_record_locked(
-            admission_id,
-            outcome,
-            SettleKind::Completed,
-        )
+        let mut g = self.inner.lock().unwrap();
+        let now = g.now_ms();
+        g.poll_drain_locked(now);
+        g.settle_record_locked(admission_id, outcome, SettleKind::Completed)
+    }
+
+    /// `settle_terminal` on an injectable clock: drain expiry
+    /// at `now_ms` linearizes BEFORE the caller's outcome, so a
+    /// settlement racing past the logical deadline observes the
+    /// forced `Cancelled` (counted aborted) instead of winning
+    /// as a late completion merely because nobody polled.
+    pub fn settle_terminal_at(
+        &self,
+        admission_id: u64,
+        outcome: TerminalOutcome,
+        now_ms: u64,
+    ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
+        let mut g = self.inner.lock().unwrap();
+        g.poll_drain_locked(now_ms);
+        g.settle_record_locked(admission_id, outcome, SettleKind::Completed)
     }
 
     /// Publication linearization point (spec R1): deliver only
@@ -1672,6 +1707,11 @@ impl AdmissionCoordinator {
     /// rewritten by suppression.
     pub fn try_publish(&self, admission_id: u64) -> PublicationDecision {
         let mut g = self.inner.lock().unwrap();
+        // Expiry linearizes before publication too: a result
+        // settled/published after the logical deadline without
+        // an intervening poll is drain-aborted, never delivered.
+        let now = g.now_ms();
+        g.poll_drain_locked(now);
         let latched = g.latched();
         let mut count_delivered = false;
         let mut count_suppressed = false;
@@ -2044,11 +2084,23 @@ impl Admission {
         &self,
         outcome: TerminalOutcome,
     ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
-        self.inner.lock().unwrap().settle_record_locked(
-            self.admission_id,
-            outcome,
-            SettleKind::Completed,
-        )
+        AdmissionCoordinator {
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+        .settle_terminal(self.admission_id, outcome)
+    }
+
+    /// Injectable-clock `settle_terminal` (drain expiry at
+    /// `now_ms` linearizes first; see coordinator variant).
+    pub fn settle_terminal_at(
+        &self,
+        outcome: TerminalOutcome,
+        now_ms: u64,
+    ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
+        AdmissionCoordinator {
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+        .settle_terminal_at(self.admission_id, outcome, now_ms)
     }
 
     /// Publication linearization point (spec R1): `Delivered`
@@ -2182,7 +2234,26 @@ impl Drop for Admission {
                 );
                 g.abandon_delivery_locked(self.admission_id);
             }
-            AdmissionPhase::Released => {}
+            AdmissionPhase::Released => {
+                // Ack-before-settle: the physical unit is already
+                // released but the record may still be unsettled
+                // with unpublished delivery. Caller gone now, so
+                // complete the logical settlement here — otherwise
+                // the record (and logical drain pending) leaks
+                // forever, since no ack/settle will ever arrive.
+                let unsettled = g
+                    .records
+                    .get(&self.admission_id)
+                    .is_some_and(|r| r.terminal.is_none());
+                if unsettled {
+                    let _ = g.settle_record_locked(
+                        self.admission_id,
+                        TerminalOutcome::Cancelled,
+                        SettleKind::Aborted,
+                    );
+                }
+                g.abandon_delivery_locked(self.admission_id);
+            }
         }
         g.cleanup_record_locked(self.admission_id);
         g.maybe_settle_drain_locked();
@@ -3290,7 +3361,10 @@ mod tests {
         };
         let second =
             c.latch_shared_integrity_at(IntegrityCauseScope::ArtifactIdentity, "pack v2", 10);
-        assert_eq!(second.epoch, first.epoch, "same latch episode");
+        assert!(
+            second.epoch > first.epoch,
+            "monotonic epoch bumps on re-fault"
+        );
         assert_eq!(second.causes, vec![IntegrityCauseScope::ArtifactIdentity]);
         assert_ne!(
             second.generation_set(),
@@ -3434,5 +3508,105 @@ mod tests {
         assert_eq!(snap.physical_live, 1, "charged until worker ack");
         a.acknowledge_terminal();
         assert_eq!(c.ledger().live, 0);
+    }
+
+    #[test]
+    fn stale_proof_aba_epoch_never_matches_again() {
+        // ABA: artifact-only latch, then registry added and
+        // partially cleared back to artifact-only. The cause set
+        // returns to a look-alike shape, but the monotonic epoch
+        // moved on every mutation, so the original proof is stale.
+        let c = AdmissionCoordinator::new(1, 10);
+        let first = c.latch_shared_integrity_at(IntegrityCauseScope::ArtifactIdentity, "pack", 0);
+        let stale_proof = RevalidationProof::ArtifactIdentity {
+            latch_epoch: first.epoch,
+            generation_set: first.generation_set(),
+            artifact_reverified: true,
+            generations_replaced_self_checked: true,
+        };
+        let both = c.latch_shared_integrity_at(IntegrityCauseScope::SharedRegistry, "reg", 10);
+        assert!(both.epoch > first.epoch, "added cause bumps epoch");
+        let outcome = c
+            .revalidate_shared_integrity_at(
+                RevalidationProof::SharedRegistry {
+                    latch_epoch: both.epoch,
+                    generation_set: both.generation_set(),
+                    registry_rebuilt_checksum_verified: true,
+                    cross_worker_consistency_verified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+                20,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            RevalidationOutcome::PartiallyCleared {
+                remaining: vec![IntegrityCauseScope::ArtifactIdentity]
+            }
+        );
+        let now = c.integrity_latch().unwrap();
+        assert_eq!(now.causes, vec![IntegrityCauseScope::ArtifactIdentity]);
+        assert!(now.epoch > both.epoch, "partial clear bumps epoch");
+        assert_eq!(
+            c.revalidate_shared_integrity_at(stale_proof, true, 30),
+            Err(RevalidationError::StaleProof),
+            "ABA: original proof must not match the look-alike state"
+        );
+        assert!(c.is_shared_integrity_latched());
+        // Fresh proof against the current epoch/set still clears.
+        c.revalidate_shared_integrity_at(
+            RevalidationProof::ArtifactIdentity {
+                latch_epoch: now.epoch,
+                generation_set: now.generation_set(),
+                artifact_reverified: true,
+                generations_replaced_self_checked: true,
+            },
+            true,
+            40,
+        )
+        .unwrap();
+        assert!(!c.is_shared_integrity_latched());
+    }
+
+    #[test]
+    fn settle_after_logical_deadline_without_poll_is_forced() {
+        // Settle-expiry race: no poll_drain call; the settlement
+        // itself must linearize expiry first past the deadline.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        c.begin_drain_at(0);
+        assert_eq!(
+            a.settle_terminal_at(TerminalOutcome::Success, 12_000),
+            Some(Err(TerminalOutcome::Cancelled)),
+            "forced outcome wins at the logical deadline"
+        );
+        let snap = c.drain_snapshot();
+        assert_eq!((snap.completed, snap.aborted), (0, 1));
+        assert_eq!(snap.logical_pending, 0);
+        assert_eq!(a.try_publish(), PublicationDecision::DrainAborted);
+        a.acknowledge_terminal();
+        assert_eq!(a.snapshot(), None);
+    }
+
+    #[test]
+    fn ack_before_settle_then_drop_cleans_record() {
+        // Record leak: ack releases the unit before any settle;
+        // dropping the handle must complete logical settlement
+        // and clean the record instead of leaking it forever.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        let id = a.admission_id();
+        assert_eq!(a.start(), Ok(()));
+        a.acknowledge_terminal();
+        assert_eq!(c.ledger().committed(), 0);
+        assert!(a.snapshot().unwrap().terminal.is_none());
+        drop(a);
+        assert_eq!(c.invocation_snapshot(id), None, "record cleaned on drop");
+        // Drain settles immediately: no leaked logical pending.
+        let snap = c.begin_drain_at(0);
+        assert_eq!(snap.logical_pending, 0);
+        assert_eq!(snap.phase, DrainPhase::LogicalSettled);
     }
 }
