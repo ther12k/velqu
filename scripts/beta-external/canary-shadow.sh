@@ -16,7 +16,10 @@
 #   scripts/beta-external/canary-shadow.sh BASE_URL CAND_URL MANIFEST.json [passes]
 #
 # Manifest: [{"method":"GET","path":"/health/live","body":null,"headers":{}}, ...]
-# Comparison: status (exact), content-type (normalized, exact), body
+# Comparison: status (exact), content-type (normalized, exact), Location
+# header (exact; redirects are NOT followed — a 3xx is itself the response
+# under comparison, so differing redirect status/target can never be
+# masked by both sides landing on an equivalent final page), body
 # (RAW BYTES exact, after masking the top-level RFC 9457 `instance`
 # member of application/problem+json responses ONLY — it is
 # request-scoped by definition and can never match across two services.
@@ -187,11 +190,19 @@ const hexPreview = (bytes) =>
 const one = async (root, req) => {
   const res = await fetch(root + req.path, {
     method: req.method ?? "GET",
+    // Manual: never follow. Following would compare the final landing
+    // responses and could PASS two services whose redirect status/target
+    // diverge (Astra #1431 89).
+    redirect: "manual",
     headers: { ...(req.body ? { "content-type": "application/json" } : {}), ...(req.headers ?? {}) },
     body: req.body ? JSON.stringify(req.body) : undefined,
   });
   const { ctype, charset } = parseCtype(res.headers.get("content-type"));
-  return { status: res.status, ctype, charset, bytes: new Uint8Array(await res.arrayBuffer()) };
+  return {
+    status: res.status, ctype, charset,
+    location: res.headers.get("location"),
+    bytes: new Uint8Array(await res.arrayBuffer()),
+  };
 };
 
 let divergences = 0, unhandled5xx = 0, compared = 0, inconclusive = 0;
@@ -210,15 +221,28 @@ for (let p = 1; p <= passes; p++) {
       console.error(`DIVERGENCE ${label}: unhandled 5xx (baseline ${b.status}, candidate ${c.status})`);
       unhandled5xx++; divergences++; continue;
     }
-    const bBytes = comparableBytes(b), cBytes = comparableBytes(c);
-    if (bBytes === null || cBytes === null) {
-      console.error(`INCONCLUSIVE ${label}: unsupported encoding (baseline charset=${b.charset}, candidate charset=${c.charset}), body not strictly decodable UTF-8 problem JSON`);
-      inconclusive++; continue;
-    }
-    compared++;
+    // Metadata divergence is a confirmed FAIL and takes precedence over
+    // body-encoding INCONCLUSIVE (Astra #1431 89): status/content-type/
+    // Location are comparable regardless of body encoding, so an
+    // unsupported-encoding body must never downgrade a proven mismatch
+    // to inconclusive. Encoding only decides when metadata matches.
     const fields = [];
     if (b.status !== c.status) fields.push(`status ${b.status} vs ${c.status}`);
     if (b.ctype !== c.ctype) fields.push(`ctype ${b.ctype} vs ${c.ctype}`);
+    if (b.location !== c.location) fields.push(`location ${b.location} vs ${c.location}`);
+    const bBytes = comparableBytes(b), cBytes = comparableBytes(c);
+    if (bBytes === null || cBytes === null) {
+      if (fields.length) {
+        compared++;
+        console.error(`DIVERGENCE ${label}: ${fields.join("; ")} (body encoding unsupported, not compared)`);
+        divergences++;
+      } else {
+        console.error(`INCONCLUSIVE ${label}: unsupported encoding (baseline charset=${b.charset}, candidate charset=${c.charset}), body not strictly decodable UTF-8 problem JSON`);
+        inconclusive++;
+      }
+      continue;
+    }
+    compared++;
     if (!bytesEqual(bBytes, cBytes)) fields.push(`body ${hexPreview(bBytes)} vs ${hexPreview(cBytes)}`);
     if (fields.length) {
       console.error(`DIVERGENCE ${label}: ${fields.join("; ")}`);

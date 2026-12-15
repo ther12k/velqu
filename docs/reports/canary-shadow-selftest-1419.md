@@ -54,11 +54,26 @@ codes are superseded and must not be quoted as current harness behavior:
   collapsed values JS numbers cannot represent (integers beyond 2^53,
   exponent overflow such as `1e999`, duplicate members), so different
   problem bodies could compare equal — a false PASS.
-- Regression coverage is now thirteen cases in
-  `scripts/beta-external/canary-shadow.test.ts`: the five mask-scope
-  cases, four lossless-mask cases (differing >2^53 integer, differing
+- Bodies are compared as raw bytes; the textual mask runs only on a
+  strictly decoded UTF-8 problem body. Invalid UTF-8 in a problem body
+  or a declared non-UTF-8 charset is INCONCLUSIVE, never a lossy
+  comparison that could collapse distinct byte sequences into equality.
+- Redirects are not followed (`redirect: "manual"`) and the `Location`
+  header is compared exactly, so differing redirect status/target is a
+  divergence even when both landing pages are equivalent. A confirmed
+  status/content-type/Location mismatch is FAIL and takes precedence
+  over body-encoding INCONCLUSIVE; encoding only decides when the
+  metadata matches.
+- Regression coverage is now twenty-two cases in
+  `scripts/beta-external/canary-shadow.test.ts`: five mask-scope cases,
+  four lossless-mask cases (differing >2^53 integer, differing
   exponent-overflow number, identical unrepresentable numbers still
-  passing with only `instance` masked, duplicate members preserved), and
+  passing with only `instance` masked, duplicate members preserved),
+  five byte-level cases (differing/identical invalid UTF-8, invalid
+  UTF-8 problem body, unsupported charset, explicit charset=utf-8),
   four verdict cases (empty manifest, transport error, PASS/FAIL, and
-  FAIL taking precedence over INCONCLUSIVE in the same run).
+  FAIL taking precedence over INCONCLUSIVE in the same run), and four
+  redirect/metadata-precedence cases (differing/identical redirect
+  targets, status and content-type mismatch under unsupported
+  encoding).
 

@@ -322,3 +322,51 @@ describe("canary-shadow verdict fail-closed (Packet 3C)", () => {
     expect(res.out).toContain("1 inconclusive");
   });
 });
+
+describe("canary-shadow redirect + metadata precedence (Astra #1431 89)", () => {
+  // fetch must not follow redirects: following compares landing pages and
+  // PASSes services whose redirect status/target diverge.
+  const redirector = (target: string) =>
+    stub((req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/old")
+        return new Response(null, { status: 302, headers: { location: target } });
+      return json(200, "application/json", { ok: true }); // identical landing page
+    });
+
+  it("differing redirect targets are divergence even with identical landing pages", async () => {
+    const res = await run(redirector("/a"), redirector("/b"), [{ method: "GET", path: "/old" }]);
+    expect(res.exit).toBe(1);
+    expect(res.out).toContain("verdict=FAIL");
+    expect(res.err).toContain("location /a vs /b");
+  });
+
+  it("identical redirects stay equivalent (not followed)", async () => {
+    const res = await run(redirector("/a"), redirector("/a"), [{ method: "GET", path: "/old" }]);
+    expect(res.exit).toBe(0);
+    expect(res.out).toContain("verdict=PASS");
+  });
+
+  it("status mismatch is FAIL even when body encoding is unsupported", async () => {
+    const body = '{"title":"Validation","status":422,"instance":"/x/base"}';
+    const base = stub(() => raw(422, "application/problem+json; charset=utf-16", body));
+    const cand = stub(() => raw(404, "application/problem+json; charset=utf-16", body));
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(1);
+    expect(res.out).toContain("verdict=FAIL");
+    expect(res.out).toContain("1 divergences");
+    expect(res.out).toContain("0 inconclusive");
+    expect(res.err).toContain("status 422 vs 404");
+  });
+
+  it("content-type mismatch is FAIL even when body encoding is unsupported", async () => {
+    const body = '{"title":"Validation","status":422,"instance":"/x/base"}';
+    const base = stub(() => raw(422, "application/problem+json; charset=utf-16", body));
+    const cand = stub(() => raw(422, "application/json; charset=utf-16", body));
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(1);
+    expect(res.out).toContain("verdict=FAIL");
+    expect(res.out).toContain("0 inconclusive");
+    expect(res.err).toContain("ctype application/problem+json vs application/json");
+  });
+});
