@@ -235,8 +235,26 @@ reported explicitly as incomplete teardown
 thread is detached and never re-joined, the process exits without
 unwinding into unbounded joins, and its physical charge stays on
 the books — logical settlement is never equated with worker exit,
-and physical accounting is never released early. Detector/operator
-wiring for the shared-integrity latch remains unimplemented; no
+and physical accounting is never released early.
+
+Connection cleanup is a fourth separate fact: aborting straggler
+connections at the force boundary runs their cleanup drops on
+Tokio worker tasks, and the host reap wait is capped
+(`FORCE_REAP_BUDGET`). Cleanup still unfinished at the cap is
+reported explicitly (`connectionCleanup.complete=false` +
+`unfinished` count in `shutdown.complete`, propagated from
+`ServeDrain.reap_complete`/`reap_unfinished`) — it is never
+silently detached. Either incomplete kind (engine teardown OR
+connection cleanup) triggers the same bounded forced exit after
+the report, because normal Tokio runtime drop can wait on a
+blocked cleanup worker even when every engine exited cleanly; a
+complete shutdown instead shuts the runtime down with a bounded
+timeout. Operator exit contract: `0` only when logical
+settlement, engine exit, and connection cleanup all complete;
+`2` startup rejected; `3` bundle-load failure; `4`
+bounded-but-incomplete shutdown — a supervisor must not read `4`
+as graceful success. Detector/operator wiring for the
+shared-integrity latch remains unimplemented; no
 production-readiness claim follows from this contract.
 
 Physical resource accounting (R2), tracked separately per generation:

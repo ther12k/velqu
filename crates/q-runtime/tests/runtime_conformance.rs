@@ -2275,6 +2275,25 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
         serde_json::json!([]),
         "no incomplete workers: {complete}"
     );
+    // Connection cleanup is reported separately from engine exit;
+    // this cooperative straggler joins before the reap cap, so the
+    // shutdown outcome is complete and the exit contract is 0.
+    assert_eq!(
+        straggler_report["connectionCleanup"]["complete"], true,
+        "connection cleanup complete: {complete}"
+    );
+    assert_eq!(
+        straggler_report["connectionCleanup"]["unfinished"], 0,
+        "no unfinished cleanup: {complete}"
+    );
+    assert_eq!(
+        straggler_report["shutdownOutcome"]["complete"], true,
+        "shutdown outcome complete: {complete}"
+    );
+    assert_eq!(
+        straggler_report["shutdownOutcome"]["exitCode"], 0,
+        "complete shutdown exits 0: {complete}"
+    );
     // M3-007-D: interruption is THROUGH ownership — the driver
     // cancels the exact owning invocation exactly once, so the
     // report pins pending:0 deterministically (no orphan).

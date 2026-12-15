@@ -1,0 +1,248 @@
+//! Spec B3 process-level shutdown contract: logical settlement,
+//! engine exit, and connection cleanup are separate facts, and the
+//! process exit is bounded for EITHER incomplete kind.
+//!
+//! Regression (Dot P2, #1453): the HTTP reap cap detached unfinished
+//! connection cleanup on the same Tokio runtime without telling the
+//! caller. With every engine exited cleanly, the forced-exit branch
+//! was skipped and normal runtime drop could wait on the blocked
+//! cleanup worker — full process shutdown was unbounded, and the
+//! incomplete teardown still exited 0.
+//!
+//! This test re-executes itself as a child process: the child exits
+//! a healthy engine cleanly, then leaves connection cleanup
+//! deliberately unfinished (30s blocked drop) past the reap cap, and
+//! applies the same `ShutdownOutcome` policy `run()` uses. The
+//! parent asserts the child process exits bounded with
+//! `EXIT_SHUTDOWN_INCOMPLETE`, not 0 and not after the cleanup.
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use velqu_runtime::{ShutdownOutcome, EXIT_SHUTDOWN_INCOMPLETE};
+
+const CHILD_ENV: &str = "VELQU_SHUTDOWN_EXIT_CHILD";
+
+#[test]
+fn exit_contract_mapping() {
+    let complete = ShutdownOutcome {
+        engine_complete: true,
+        connection_cleanup_complete: true,
+        connection_cleanup_unfinished: 0,
+    };
+    assert!(complete.complete());
+    assert_eq!(complete.exit_code(), 0, "only complete shutdown exits 0");
+
+    for outcome in [
+        ShutdownOutcome {
+            engine_complete: false,
+            connection_cleanup_complete: true,
+            connection_cleanup_unfinished: 0,
+        },
+        ShutdownOutcome {
+            engine_complete: true,
+            connection_cleanup_complete: false,
+            connection_cleanup_unfinished: 1,
+        },
+        ShutdownOutcome {
+            engine_complete: false,
+            connection_cleanup_complete: false,
+            connection_cleanup_unfinished: 2,
+        },
+    ] {
+        assert!(!outcome.complete());
+        assert_eq!(
+            outcome.exit_code(),
+            EXIT_SHUTDOWN_INCOMPLETE,
+            "either incomplete kind exits {EXIT_SHUTDOWN_INCOMPLETE}, never 0: {outcome:?}"
+        );
+    }
+    assert_ne!(EXIT_SHUTDOWN_INCOMPLETE, 0);
+    assert_ne!(
+        EXIT_SHUTDOWN_INCOMPLETE, 2,
+        "distinct from startup rejection"
+    );
+    assert_ne!(
+        EXIT_SHUTDOWN_INCOMPLETE, 3,
+        "distinct from bundle-load failure"
+    );
+}
+
+struct BlockedCleanupGuard;
+impl Drop for BlockedCleanupGuard {
+    fn drop(&mut self) {
+        // Deliberately unfinished connection cleanup: synchronous
+        // block far beyond force deadline + reap cap + any runtime
+        // drop grace. If process shutdown waited on this, the
+        // parent-side bound below would blow.
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+fn child_scenario() -> ! {
+    use q_engine::Engine as _;
+    use q_http::{HttpHost, Limits, PlainResponse};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("child runtime");
+    let outcome = rt.block_on(async {
+        // Clean engine exit: healthy worker, bounded teardown
+        // completes — engine_complete is genuinely true here.
+        let mut engine = q_engine_quickjs::QuickJsEngine::spawn(
+            q_engine_quickjs::QuickJsConfig::default(),
+            tokio::runtime::Handle::current(),
+            Arc::new(q_engine_quickjs::IdentityMapper),
+        );
+        let engine_complete = engine.shutdown_bounded(Instant::now() + Duration::from_secs(5));
+        assert!(engine_complete, "healthy engine exits cleanly");
+        drop(engine);
+
+        // Unfinished connection cleanup: handler guard blocks 30s
+        // in Drop when the straggler is force-aborted.
+        let host = HttpHost::new(Limits::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown_rx) = watch::channel(None::<Instant>);
+        let started = Arc::new(AtomicUsize::new(0));
+        let handler = {
+            let started = Arc::clone(&started);
+            move |_req: q_http::NativeRequest| {
+                let started = Arc::clone(&started);
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let _guard = BlockedCleanupGuard;
+                    std::future::pending::<()>().await;
+                    (
+                        Ok(PlainResponse {
+                            status: 200,
+                            headers: vec![],
+                            body: b"{}".to_vec(),
+                            head_only: false,
+                        }),
+                        "shutdown-exit-test".to_string(),
+                        "shutdown-exit-test",
+                    )
+                }
+            }
+        };
+        let serve = tokio::spawn(async move {
+            host.serve(listener, handler, shutdown_rx, Duration::from_secs(10))
+                .await
+        });
+        let mut sock = TcpStream::connect(addr).await.expect("connect");
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < deadline, "handler did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shutdown_tx
+            .send(Some(Instant::now() + Duration::from_millis(300)))
+            .expect("publish force deadline");
+        let drain = serve.await.expect("join serve").expect("serve ok");
+        assert_eq!(drain.aborted, 1);
+        assert!(
+            !drain.reap_complete && drain.reap_unfinished == 1,
+            "unfinished cleanup is explicit: {drain:?}"
+        );
+        ShutdownOutcome {
+            engine_complete,
+            connection_cleanup_complete: drain.reap_complete,
+            connection_cleanup_unfinished: drain.reap_unfinished,
+        }
+    });
+    // Same report + policy as run(): print, then forced exit for
+    // either incomplete kind instead of dropping the runtime (which
+    // would wait on the blocked cleanup worker).
+    println!(
+        "{}",
+        serde_json::json!({
+            "event": "shutdown.complete",
+            "engineTeardown": { "complete": outcome.engine_complete },
+            "connectionCleanup": {
+                "complete": outcome.connection_cleanup_complete,
+                "unfinished": outcome.connection_cleanup_unfinished,
+            },
+            "shutdownOutcome": {
+                "complete": outcome.complete(),
+                "exitCode": outcome.exit_code(),
+            },
+        })
+    );
+    if outcome.complete() {
+        std::process::exit(0);
+    }
+    velqu_runtime::exit_for_incomplete_shutdown(outcome);
+}
+
+#[test]
+fn clean_engine_exit_with_unfinished_cleanup_exits_bounded_nonzero() {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        child_scenario();
+    }
+    let exe = std::env::current_exe().expect("current exe");
+    let started = Instant::now();
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "clean_engine_exit_with_unfinished_cleanup_exits_bounded_nonzero",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+    // Cleanup blocks 30s in the child; bounded shutdown must exit
+    // far sooner (force 300ms + reap cap 1s + engine teardown).
+    let bound = Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => break status,
+            None => {
+                if started.elapsed() > bound {
+                    let _ = child.kill();
+                    panic!(
+                        "child process shutdown exceeded {bound:?} — runtime drop \
+                         waited on unfinished connection cleanup"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    let elapsed = started.elapsed();
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    assert_eq!(
+        status.code(),
+        Some(EXIT_SHUTDOWN_INCOMPLETE),
+        "clean engine + unfinished cleanup exits {EXIT_SHUTDOWN_INCOMPLETE}, \
+         not graceful 0; stdout: {stdout}"
+    );
+    assert!(
+        elapsed < bound,
+        "process exit bounded well before the 30s cleanup: {elapsed:?}"
+    );
+    assert!(
+        stdout.contains("\"engineTeardown\":{\"complete\":true}"),
+        "engine exit reported complete separately: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"connectionCleanup\":{\"complete\":false,\"unfinished\":1}"),
+        "connection cleanup reported incomplete separately: {stdout}"
+    );
+}

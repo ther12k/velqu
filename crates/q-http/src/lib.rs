@@ -45,6 +45,19 @@ pub struct ServeDrain {
     pub completed: usize,
     pub aborted: usize,
     pub reaped_while_serving: u64,
+    /// Connection-cleanup outcome, reported separately from logical
+    /// settlement and engine exit: `true` only when every aborted
+    /// connection task was actually joined (its cleanup drops ran to
+    /// completion) before the reap cap. `false` means cleanup was
+    /// still unfinished when `serve` stopped waiting — the detached
+    /// task still belongs to the caller's Tokio runtime, so the
+    /// caller must apply a bounded runtime-shutdown / forced-exit
+    /// policy instead of dropping the runtime and waiting on it.
+    /// The `Default` is fail-closed (`false`).
+    pub reap_complete: bool,
+    /// Aborted connection tasks not yet joined when the reap cap
+    /// fired (snapshot at the cap; 0 when `reap_complete`).
+    pub reap_unfinished: usize,
 }
 
 /// Admission/body limits (RUN-005). Defaults per docs/specs/pack-format-v1.md.
@@ -514,24 +527,40 @@ impl HttpHost {
                 // detached (dropping its JoinHandle), there is no
                 // background reaper, and the aborted tasks finish
                 // on their own threads.
-                let reap_task =
-                    tokio::spawn(async move { while connections.join_next().await.is_some() {} });
+                // Count joins so the cap outcome is explicit: the
+                // caller learns whether connection cleanup actually
+                // finished or was left unfinished on its runtime.
+                let joined = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let joined_reap = Arc::clone(&joined);
+                let reap_task = tokio::spawn(async move {
+                    while connections.join_next().await.is_some() {
+                        joined_reap.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
                 let (cap_tx, cap_rx) = tokio::sync::oneshot::channel::<()>();
                 std::thread::spawn(move || {
                     std::thread::sleep(FORCE_REAP_BUDGET);
                     let _ = cap_tx.send(());
                 });
-                tokio::select! {
-                    _ = reap_task => {}
+                let reap_task_finished = tokio::select! {
+                    _ = reap_task => true,
                     _ = cap_rx => {
                         // Cap reached: reap_task's JoinHandle drops
-                        // here, detaching it; serve() returns now.
+                        // here, detaching it; serve() returns now and
+                        // reports the unfinished cleanup below.
+                        false
                     }
-                }
+                };
+                let reap_unfinished = aborted.saturating_sub(joined.load(Ordering::SeqCst));
                 return Ok(ServeDrain {
                     completed,
                     aborted,
                     reaped_while_serving,
+                    // Complete only when every aborted task was
+                    // joined; a finished reap task with all joins
+                    // counted is the same fact from the other side.
+                    reap_complete: reap_task_finished || reap_unfinished == 0,
+                    reap_unfinished,
                 });
             }
         }
@@ -539,6 +568,10 @@ impl HttpHost {
             completed,
             aborted: 0,
             reaped_while_serving,
+            // Drain finished inside the budget: every connection
+            // task was joined above, cleanup is complete.
+            reap_complete: true,
+            reap_unfinished: 0,
         })
     }
 

@@ -290,6 +290,10 @@ async fn mixed_drain_counts_completed_and_aborted_separately() {
         "normal drain completion must not be counted as aborted"
     );
     assert_eq!(drain.reaped_while_serving, 0);
+    assert!(
+        drain.reap_complete && drain.reap_unfinished == 0,
+        "cooperative cleanup joins before the cap: reap complete"
+    );
     assert_eq!(fast_settled.load(Ordering::SeqCst), 1, "fast settles once");
     assert_eq!(slow_settled.load(Ordering::SeqCst), 1, "slow settles once");
     drop(slow);
@@ -454,5 +458,12 @@ async fn force_deadline_blocked_cleanup_reap_is_bounded() {
         0,
         "serve returned before blocked cleanup finished (detached, not awaited)"
     );
+    // The unfinished cleanup is explicit in the outcome — the
+    // caller must not drop its runtime expecting a bounded wait.
+    assert!(
+        !drain.reap_complete,
+        "blocked cleanup at the reap cap reports reap_complete=false"
+    );
+    assert_eq!(drain.reap_unfinished, 1);
     drop(sock);
 }

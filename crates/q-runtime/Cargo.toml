@@ -52,6 +52,10 @@ http-body-util = { workspace = true }
 tower-service = "0.3"
 
 [dev-dependencies]
+q-engine = { workspace = true }
+q-engine-quickjs = { workspace = true }
+q-http = { workspace = true }
+tokio = { workspace = true }
 sha2 = { workspace = true }
 rquickjs = { workspace = true }
 sourcemap = { workspace = true }

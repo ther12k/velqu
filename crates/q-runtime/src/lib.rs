@@ -124,6 +124,66 @@ pub fn print_fingerprint(source: &PackSource) -> i32 {
     }
 }
 
+/// Operator-facing process exit contract (spec B3):
+///
+/// - `0` — graceful shutdown complete: logical settlement, engine
+///   worker exit, AND connection cleanup all finished.
+/// - `2` — startup rejected before serving (pack/config/profile).
+/// - `3` — bundle load failed at startup.
+/// - `4` ([`EXIT_SHUTDOWN_INCOMPLETE`]) — shutdown was bounded but
+///   INCOMPLETE: an engine worker did not exit by the teardown
+///   deadline and/or connection cleanup was still unfinished at the
+///   HTTP reap cap. The process exits forcibly after printing the
+///   `shutdown.complete` report instead of unwinding into unbounded
+///   joins (engine Drop, Tokio runtime drop waiting on a blocked
+///   connection-cleanup worker). A supervisor must not read `4` as
+///   graceful success.
+pub const EXIT_SHUTDOWN_INCOMPLETE: i32 = 4;
+
+/// Shutdown completeness across the three separate facts of spec B3.
+/// Logical settlement is reported in the drain accounting and never
+/// substitutes for either field here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownOutcome {
+    /// Every engine worker thread actually exited by the teardown
+    /// deadline (not merely logically settled).
+    pub engine_complete: bool,
+    /// Every aborted connection task was joined — its cleanup drops
+    /// ran to completion — before the HTTP reap cap.
+    pub connection_cleanup_complete: bool,
+    /// Connection tasks still unjoined at the reap cap (snapshot).
+    pub connection_cleanup_unfinished: usize,
+}
+
+impl ShutdownOutcome {
+    pub fn complete(&self) -> bool {
+        self.engine_complete && self.connection_cleanup_complete
+    }
+
+    /// Exit code per the contract above: `0` only when complete.
+    pub fn exit_code(&self) -> i32 {
+        if self.complete() {
+            0
+        } else {
+            EXIT_SHUTDOWN_INCOMPLETE
+        }
+    }
+}
+
+/// Forced-exit half of the bounded-shutdown policy: flush stdout (the
+/// `shutdown.complete` report) and exit with the outcome's code
+/// WITHOUT unwinding — unwinding would drop the Tokio runtime and
+/// engine handles, either of which can wait without bound on the
+/// very cleanup/worker that already missed its deadline. Callers
+/// invoke this only for an incomplete outcome; a complete outcome
+/// returns normally and the runtime is shut down with a timeout.
+pub fn exit_for_incomplete_shutdown(outcome: ShutdownOutcome) -> ! {
+    debug_assert!(!outcome.complete());
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    std::process::exit(outcome.exit_code());
+}
+
 /// Run the server to completion; returns the process exit code.
 #[allow(clippy::needless_return)]
 pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
@@ -227,7 +287,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         .build()
         .expect("tokio runtime");
 
-    rt.block_on(async move {
+    let code = rt.block_on(async move {
         // ---- stage: engine.spawn + bundle.load (one QuickJS worker)
         let t = Instant::now();
         let mapper = source_map::mapper_for(&pack);
@@ -766,9 +826,26 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 std::time::Duration::from_millis(drain_config.total_ms()),
             )
             .await;
-        let (drain_completed, drain_reaped, mut drain_aborted) = match serve_drain {
-            Ok(d) => (d.completed, d.reaped_while_serving, d.aborted),
-            Err(_) => (0, 0, 0),
+        // Connection cleanup is its own fact: a reap-cap timeout
+        // leaves detached cleanup on this Tokio runtime even when
+        // every engine exits cleanly, so it must reach the shutdown
+        // outcome below. A serve error means cleanup state is
+        // unknown — fail closed as incomplete, never as complete.
+        let (
+            drain_completed,
+            drain_reaped,
+            mut drain_aborted,
+            connection_cleanup_complete,
+            connection_cleanup_unfinished,
+        ) = match serve_drain {
+            Ok(d) => (
+                d.completed,
+                d.reaped_while_serving,
+                d.aborted,
+                d.reap_complete,
+                d.reap_unfinished,
+            ),
+            Err(_) => (0, 0, 0, false, 0),
         };
         // M3-007-D: defensive ownership sweep. Every aborted connection's
         // CancelOnDrop guard already settled its binding during the
@@ -909,8 +986,18 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // every admission reached a terminal transition.
             let ownership = state.ownership.stats();
             let teardown_complete = incomplete_workers.is_empty();
+            // Bounded shutdown covers BOTH incomplete kinds: engine
+            // teardown and connection cleanup are separate facts,
+            // and either one unfinished forces the bounded exit
+            // below (runtime drop could otherwise wait on a blocked
+            // cleanup worker even with every engine exited).
+            let outcome = ShutdownOutcome {
+                engine_complete: teardown_complete,
+                connection_cleanup_complete,
+                connection_cleanup_unfinished,
+            };
             let done = serde_json::json!({
-                "level": "info",
+                "level": if outcome.complete() { "info" } else { "warn" },
                 "event": "shutdown.complete",
                 "stats": combined_stats,
                 "stageMetrics": state.metrics.snapshot(),
@@ -970,22 +1057,46 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     "complete": teardown_complete,
                     "incompleteWorkers": incomplete_workers,
                 },
+                // Connection cleanup, separate from logical
+                // settlement and engine exit: complete only when
+                // every aborted connection task was joined before
+                // the HTTP reap cap.
+                "connectionCleanup": {
+                    "complete": connection_cleanup_complete,
+                    "unfinished": connection_cleanup_unfinished,
+                },
+                // Operator exit contract: exitCode 0 only when
+                // shutdown is complete; EXIT_SHUTDOWN_INCOMPLETE
+                // (4) when bounded-but-incomplete, so a supervisor
+                // never reads a forced exit as graceful success.
+                "shutdownOutcome": {
+                    "complete": outcome.complete(),
+                    "exitCode": outcome.exit_code(),
+                },
             });
             println!("{done}");
-            if !teardown_complete {
-                // Supervisor-owned forced exit: a detached worker
-                // (or a contended engine mutex whose Drop would
-                // join unbounded) must not keep the process alive
-                // past the bounded teardown. The report above is
-                // the explicit incomplete state; exit now instead
-                // of unwinding into unbounded joins.
-                use std::io::Write as _;
-                let _ = std::io::stdout().flush();
-                std::process::exit(0);
+            if !outcome.complete() {
+                // Supervisor-owned forced exit for EITHER
+                // incomplete kind: a detached engine worker, a
+                // contended engine mutex whose Drop would join
+                // unbounded, or connection cleanup still blocked
+                // on a Tokio worker must not keep the process alive
+                // past the bounded shutdown — normal runtime drop
+                // can wait on that blocked worker. The report above
+                // is the explicit incomplete state; exit now with
+                // EXIT_SHUTDOWN_INCOMPLETE instead of unwinding.
+                exit_for_incomplete_shutdown(outcome);
             }
         }
         0
-    })
+    });
+    // Bounded runtime shutdown even on the complete path: leftover
+    // spawned tasks (signal/drain drivers) get a short grace, then
+    // the runtime is dropped forcibly — process exit never waits
+    // without bound on runtime teardown. (The incomplete path
+    // never reaches here; it exits forcibly after its report.)
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    code
 }
 
 /// ADR-0045: derive a route's context construction plan from compiled
