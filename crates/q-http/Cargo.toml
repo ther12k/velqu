@@ -3,6 +3,8 @@ name = "q-http"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 tokio = { workspace = true }

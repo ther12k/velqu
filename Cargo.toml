@@ -25,8 +25,11 @@ exclude = ["fuzz"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "UNLICENSED-BEFORE-OWNER-DECISION"
-repository = "private-until-owner-decision"
+# MIT decided OD-004; publish=false is the D4 fail-closed default:
+# MIT licensing is not permission to publish crates to crates.io.
+license = "MIT"
+repository = "https://github.com/ther12k/velqu"
+publish = false
 
 [workspace.dependencies]
 q-runtime = { path = "crates/q-runtime" }

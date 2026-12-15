@@ -3,6 +3,8 @@ name = "q-bench-support"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "q-bridge-bench"
