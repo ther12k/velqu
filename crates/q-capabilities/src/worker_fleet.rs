@@ -983,6 +983,19 @@ struct CoordinatorInner {
     /// instant — arbitrarily late under coordinator-lock
     /// contention — instead of the plan's.
     drain_signalled: bool,
+    /// Published-plan fence (Dot P2): the signal thread stores
+    /// the trusted shutdown plan here BEFORE publishing the host
+    /// deadline and before `begin_drain_plan` takes this mutex.
+    /// The store is lock-free (`OnceLock`), so publication never
+    /// blocks on coordinator contention; every expiry-sensitive
+    /// mutation that later acquires this mutex installs the
+    /// drain record from the published plan first
+    /// (`install_published_plan_locked`), so a latch/settle that
+    /// wins the lock after the force deadline — before either
+    /// `begin_drain_plan` caller — still linearizes against the
+    /// plan's deadlines instead of settling queued work as if
+    /// no drain existed.
+    plan_fence: std::sync::Arc<std::sync::OnceLock<ShutdownPlan>>,
     integrity_latch: Option<LatchRecord>,
     /// Next latch-incident generation. Minted per incident (never
     /// reused in-process, starts at 1 so 0 is never a valid proof
@@ -1085,12 +1098,30 @@ impl CoordinatorInner {
         self.drain_snapshot()
     }
 
+    /// Install the drain record from the published shutdown
+    /// plan, if one was published and no drain record exists
+    /// yet. Anchored at the plan's start instant, never at the
+    /// installing call's instant. Idempotent.
+    fn install_published_plan_locked(&mut self) {
+        if self.drain.is_none() {
+            if let Some(plan) = self.plan_fence.get() {
+                let started_ns = self.ns_at(plan.started_at());
+                self.begin_drain_locked(started_ns);
+            }
+        }
+    }
+
     /// Advance drain expiry without building a snapshot. Hot
     /// paths (settle/publish) call this: snapshot construction
     /// scans records for stuck generations, and doing that per
     /// settlement during the interrupt budget is O(N^2) under
     /// the coordinator mutex.
     fn advance_drain_locked(&mut self, now_ns: u64) {
+        // A published plan is visible here even if neither
+        // begin_drain_plan caller has linearized yet (Dot P2):
+        // install it so expiry below force-settles at the
+        // plan's deadlines.
+        self.install_published_plan_locked();
         let (drain_deadline, logical_deadline, settled, armed) = match &self.drain {
             None => return,
             Some(d) => (
@@ -1310,6 +1341,9 @@ impl CoordinatorInner {
 /// guarantee every rejection reason relies on.
 pub struct AdmissionCoordinator {
     inner: std::sync::Arc<Mutex<CoordinatorInner>>,
+    /// Lock-free published-plan fence, shared with the inner
+    /// state and every Admission handle (see CoordinatorInner).
+    plan_fence: std::sync::Arc<std::sync::OnceLock<ShutdownPlan>>,
 }
 
 /// Mint a process-unique coordinator identity. Never 0, never
@@ -1352,7 +1386,9 @@ impl AdmissionCoordinator {
                 std::sync::Arc::new(slot)
             })
             .collect();
+        let plan_fence = std::sync::Arc::new(std::sync::OnceLock::new());
         AdmissionCoordinator {
+            plan_fence: std::sync::Arc::clone(&plan_fence),
             inner: std::sync::Arc::new(Mutex::new(CoordinatorInner {
                 coordinator_id: mint_coordinator_id(),
                 slots,
@@ -1360,6 +1396,7 @@ impl AdmissionCoordinator {
                 drain_config,
                 drain: None,
                 drain_signalled: false,
+                plan_fence,
                 integrity_latch: None,
                 next_latch_generation: 1,
                 next_latch_epoch: 1,
@@ -1501,6 +1538,19 @@ impl AdmissionCoordinator {
         self.begin_drain_at_instant(std::time::Instant::now())
     }
 
+    /// Publish the trusted shutdown plan into the lock-free
+    /// fence WITHOUT taking the coordinator mutex. The signal
+    /// thread calls this before publishing the host deadline:
+    /// coordinator contention past the force deadline can then
+    /// no longer hide the plan from a latch/settle that wins
+    /// the mutex before either `begin_drain_plan` caller —
+    /// that mutation installs the drain record from the fence
+    /// and force-settles at the plan's deadlines (Dot P2).
+    /// First publication wins; returns whether this call won.
+    pub fn publish_shutdown_plan(&self, plan: ShutdownPlan) -> bool {
+        self.plan_fence.set(plan).is_ok()
+    }
+
     /// Begin drain from the one trusted shutdown plan: the
     /// coordinator deadlines derive from `plan.started_at()`, the
     /// same instant that drives the interrupt request and the host
@@ -1511,6 +1561,10 @@ impl AdmissionCoordinator {
             plan.config(),
             "shutdown plan and coordinator must share one drain config"
         );
+        // Fence first: while this call waits on the coordinator
+        // mutex, expiry-sensitive mutations must already see
+        // the plan.
+        self.publish_shutdown_plan(plan);
         self.begin_drain_at_instant(plan.started_at())
     }
 
@@ -1955,6 +2009,9 @@ impl AdmissionCoordinator {
     /// flip after the re-read linearizes after this decision:
     /// that work is in-flight work the drain then waits on.
     fn apply_gates_locked(g: &mut CoordinatorInner, draining: bool, quarantined: &[bool]) {
+        // Published plan first: admission/start refuse from the
+        // fence even if the gate flip has not been sampled.
+        g.install_published_plan_locked();
         for (i, slot) in g.slots.iter().enumerate() {
             if quarantined.get(i).copied().unwrap_or(false)
                 && matches!(slot.state(), WorkerState::Ready | WorkerState::Saturated)
@@ -2008,6 +2065,9 @@ impl AdmissionCoordinator {
         g: &mut CoordinatorInner,
         invocation_id: u64,
     ) -> Result<Admission, AdmissionRejection> {
+        // A published plan closes admission even before the
+        // gate flip / begin_drain_plan linearizes.
+        g.install_published_plan_locked();
         let states = g.states();
         let healthy = states.iter().filter(|s| s.is_healthy()).count();
         let eligible: Vec<usize> = states
@@ -2081,6 +2141,7 @@ impl AdmissionCoordinator {
             admission_id,
             owner,
             inner: std::sync::Arc::clone(&self.inner),
+            plan_fence: std::sync::Arc::clone(&self.plan_fence),
             phase: Mutex::new(AdmissionPhase::Reserved),
         })
     }
@@ -2114,6 +2175,7 @@ pub struct Admission {
     admission_id: u64,
     owner: InvocationOwner,
     inner: std::sync::Arc<Mutex<CoordinatorInner>>,
+    plan_fence: std::sync::Arc<std::sync::OnceLock<ShutdownPlan>>,
     phase: Mutex<AdmissionPhase>,
 }
 
@@ -2303,6 +2365,7 @@ impl Admission {
     ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
         AdmissionCoordinator {
             inner: std::sync::Arc::clone(&self.inner),
+            plan_fence: std::sync::Arc::clone(&self.plan_fence),
         }
         .settle_terminal(self.admission_id, outcome)
     }
@@ -2315,6 +2378,7 @@ impl Admission {
     ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
         AdmissionCoordinator {
             inner: std::sync::Arc::clone(&self.inner),
+            plan_fence: std::sync::Arc::clone(&self.plan_fence),
         }
         .settle_terminal_aborted(self.admission_id, outcome)
     }
@@ -2328,6 +2392,7 @@ impl Admission {
     ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
         AdmissionCoordinator {
             inner: std::sync::Arc::clone(&self.inner),
+            plan_fence: std::sync::Arc::clone(&self.plan_fence),
         }
         .settle_terminal_at(self.admission_id, outcome, now_ms)
     }
@@ -2342,6 +2407,7 @@ impl Admission {
         // publication share one linearization.
         AdmissionCoordinator {
             inner: std::sync::Arc::clone(&self.inner),
+            plan_fence: std::sync::Arc::clone(&self.plan_fence),
         }
         .try_publish(self.admission_id)
     }
@@ -2359,6 +2425,7 @@ impl Admission {
     pub fn snapshot(&self) -> Option<InvocationSnapshot> {
         AdmissionCoordinator {
             inner: std::sync::Arc::clone(&self.inner),
+            plan_fence: std::sync::Arc::clone(&self.plan_fence),
         }
         .invocation_snapshot(self.admission_id)
     }
@@ -3309,6 +3376,45 @@ mod tests {
         assert_eq!(record.terminal, Some(TerminalOutcome::Cancelled));
         assert!(record.drain_forced);
         assert_eq!(latch.queued_settled, 0);
+    }
+
+    #[test]
+    fn late_latch_before_begin_drain_sees_published_plan() {
+        // Dot P2 ordering: plan published to the fence, then
+        // coordinator contention carries past the force
+        // deadline and the LATCH wins the mutex before either
+        // begin_drain_plan caller. The latch must install the
+        // drain from the published plan and force-settle queued
+        // work Cancelled — not settle it
+        // SharedIntegrityFailure as if no drain existed, which
+        // a later begin_drain_plan could never rewrite.
+        let config = DrainConfig::new(30, 20);
+        let c = AdmissionCoordinator::with_drain_config(1, 10, config);
+        let a = c.admit(1).unwrap();
+        let plan = ShutdownPlan::start_now(config);
+        assert!(c.publish_shutdown_plan(plan));
+        assert!(!c.publish_shutdown_plan(plan), "first publication wins");
+        // Contention window: nobody calls begin_drain_plan and
+        // nobody polls while the force deadline passes.
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        let latch = c.latch_shared_integrity(IntegrityCauseScope::Unknown, "late latch");
+        let record = a.snapshot().unwrap();
+        assert_eq!(record.terminal, Some(TerminalOutcome::Cancelled));
+        assert!(record.drain_forced, "force-settled at plan deadline");
+        assert_eq!(latch.queued_settled, 0, "latch settled nothing itself");
+        let snap = c.drain_snapshot();
+        assert_eq!(snap.phase, DrainPhase::LogicalSettled);
+        assert_eq!((snap.completed, snap.aborted), (0, 1));
+        // The begin_drain_plan caller arriving afterwards is
+        // idempotent and cannot rewrite the outcome.
+        let snap = c.begin_drain_plan(plan);
+        assert_eq!(snap.phase, DrainPhase::LogicalSettled);
+        assert_eq!(
+            a.snapshot().unwrap().terminal,
+            Some(TerminalOutcome::Cancelled)
+        );
+        // Admission refuses from the installed drain.
+        assert_eq!(c.admit(2).err(), Some(AdmissionRejection::SharedIntegrity));
     }
 
     #[test]

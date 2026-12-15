@@ -802,6 +802,13 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // drain-signalled flag without starting the drain
             // clock; deadlines anchor only at `begin_drain(plan)`
             // below (or the driver's idempotent call).
+            // Publish the plan into the coordinator fence
+            // (lock-free) BEFORE the gate flip and host
+            // publication: a latch/settle winning the
+            // coordinator mutex after the force deadline, before
+            // begin_drain below linearizes, must still
+            // force-settle at this plan's deadlines (Dot P2).
+            sig_health.publish_shutdown_plan(plan);
             sig_drain_gate.begin();
             // Pre-arm the worker interrupt deadline NOW, at signal
             // time: the atomic deadline is in the future (plan

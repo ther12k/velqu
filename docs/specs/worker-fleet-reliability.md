@@ -330,10 +330,18 @@ only starvation-proof bound — then flips the lock-free drain
 gate and publishes the plan and host force deadline BEFORE
 taking the coordinator drain lock, so a contended coordinator
 mutex cannot delay the host cutoff or leave host joins
-classified with no deadline published. A racing admit/start
-sampling the drain signal in that window refuses without
-starting the coordinator drain clock; deadlines anchor only at
-the plan. The watchdog exits incomplete at `force_at + 13s`
+classified with no deadline published. Before the gate flip it
+also stores the plan in the coordinator's lock-free
+published-plan fence: every expiry-sensitive coordinator
+mutation (latch, settle, publish, admit/start, dispatch)
+installs the drain record from that fence under the
+coordinator mutex before deciding, so contention carrying
+past the force deadline cannot let a latch that wins the mutex
+before either `begin_drain` caller settle queued work as
+shared-integrity instead of forced-cancelled. A racing
+admit/start sampling the drain signal in that window refuses
+without starting the coordinator drain clock; deadlines anchor
+only at the plan. The watchdog exits incomplete at `force_at + 13s`
 (reap cap + fetch-pool drain + engine teardown + report grace
 + bounded runtime shutdown + slack) if the process has not
 already exited: every Tokio worker stuck before the force

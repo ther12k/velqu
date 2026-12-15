@@ -396,6 +396,15 @@ impl MultiEngineHealth {
         self.coordinator.begin_drain_plan(plan);
     }
 
+    /// Publish the trusted plan into the coordinator's lock-free
+    /// fence (Dot P2): expiry-sensitive coordinator mutations
+    /// see the plan's deadlines even while `begin_drain` waits
+    /// on a contended coordinator mutex past the force
+    /// deadline. Never blocks on that mutex.
+    pub fn publish_shutdown_plan(&self, plan: q_capabilities::ShutdownPlan) {
+        self.coordinator.publish_shutdown_plan(plan);
+    }
+
     /// Lock-free cancel delivery to one worker (no engine mutex):
     /// connection-drop and force-abort cleanup must never block on
     /// a contended engine lock past the shutdown force deadline.
