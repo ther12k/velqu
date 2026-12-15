@@ -974,6 +974,13 @@ struct CoordinatorInner {
     /// units plus acked invocations whose caller has not yet
     /// published or abandoned delivery.
     records: std::collections::HashMap<u64, InvocationRecord>,
+    /// Incremental count of records with no terminal outcome.
+    /// Maintained at record creation (+1) and at the single
+    /// terminal transition in `settle_record_locked` (-1), so
+    /// drain settlement checks are O(1) instead of rescanning
+    /// every record per settlement — force-settling N stragglers
+    /// under this mutex is O(N), not O(N^2).
+    logical_pending_count: u64,
     delivered_count: u64,
     suppressed_count: u64,
     /// Monotonic epoch for the no-argument drain/latch entry
@@ -1084,10 +1091,7 @@ impl CoordinatorInner {
     }
 
     fn logical_pending(&self) -> u64 {
-        self.records
-            .values()
-            .filter(|r| r.terminal.is_none())
-            .count() as u64
+        self.logical_pending_count
     }
 
     fn drain_snapshot(&self) -> DrainSnapshot {
@@ -1181,6 +1185,7 @@ impl CoordinatorInner {
             return Some(Err(existing));
         }
         record.terminal = Some(outcome);
+        self.logical_pending_count = self.logical_pending_count.saturating_sub(1);
         let pending_at_drain = record.pending_at_drain;
         // Work still unsettled at drain-window expiry had worker
         // interruption requested: even if the worker then settles it
@@ -1303,6 +1308,7 @@ impl AdmissionCoordinator {
                 next_latch_generation: 1,
                 next_latch_epoch: 1,
                 records: std::collections::HashMap::new(),
+                logical_pending_count: 0,
                 delivered_count: 0,
                 suppressed_count: 0,
                 epoch: std::time::Instant::now(),
@@ -1727,6 +1733,22 @@ impl AdmissionCoordinator {
         g.settle_record_locked(admission_id, outcome, SettleKind::Completed)
     }
 
+    /// Caller-abandoned settlement (client disconnect / response
+    /// future drop): the outcome linearizes exactly like
+    /// `settle_terminal`, but drain accounting counts it aborted,
+    /// never completed — the caller left before delivery, even
+    /// inside the drain window and before any interrupt request.
+    pub fn settle_terminal_aborted(
+        &self,
+        admission_id: u64,
+        outcome: TerminalOutcome,
+    ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
+        let mut g = self.inner.lock().unwrap();
+        let now = g.now_ms();
+        g.poll_drain_locked(now);
+        g.settle_record_locked(admission_id, outcome, SettleKind::Aborted)
+    }
+
     /// `settle_terminal` on an injectable clock: drain expiry
     /// at `now_ms` linearizes BEFORE the caller's outcome, so a
     /// settlement racing past the logical deadline observes the
@@ -1931,6 +1953,7 @@ impl AdmissionCoordinator {
             identity: g.slots[chosen].identity(),
             invocation_id,
         };
+        g.logical_pending_count += 1;
         g.records.insert(
             admission_id,
             InvocationRecord {
@@ -2130,6 +2153,18 @@ impl Admission {
             inner: std::sync::Arc::clone(&self.inner),
         }
         .settle_terminal(self.admission_id, outcome)
+    }
+
+    /// Caller-abandoned settlement: drain accounting counts
+    /// aborted, never completed (see coordinator variant).
+    pub fn settle_terminal_aborted(
+        &self,
+        outcome: TerminalOutcome,
+    ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
+        AdmissionCoordinator {
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+        .settle_terminal_aborted(self.admission_id, outcome)
     }
 
     /// Injectable-clock `settle_terminal` (drain expiry at
@@ -3698,6 +3733,66 @@ mod tests {
         assert_eq!(a.try_publish(), PublicationDecision::DrainAborted);
         a.acknowledge_terminal();
         assert_eq!(a.snapshot(), None);
+    }
+
+    #[test]
+    fn caller_abandoned_settlement_counts_aborted_not_completed() {
+        // Client disconnect during drain, before the interrupt
+        // boundary: CancelOnDrop settles Cancelled through the
+        // aborted path, so drain accounting is aborted=1,
+        // completed=0 — never a phantom completion.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        c.begin_drain_at(0);
+        assert_eq!(
+            a.settle_terminal_aborted(TerminalOutcome::Cancelled),
+            Some(Ok(TerminalOutcome::Cancelled))
+        );
+        a.abandon_delivery();
+        let snap = c.drain_snapshot();
+        assert_eq!((snap.completed, snap.aborted), (0, 1));
+        assert_eq!(snap.logical_pending, 0);
+        assert_eq!(snap.phase, DrainPhase::LogicalSettled);
+        // Physical unit still held until the worker ack.
+        assert_eq!(snap.physical_live, 1);
+        a.acknowledge_terminal();
+        assert_eq!(c.ledger().live, 0);
+    }
+
+    #[test]
+    fn force_settlement_many_stragglers_pending_counter_consistent() {
+        // Force-settling N stragglers under the coordinator mutex
+        // must stay O(N): the pending count is incremental, so
+        // each settlement's drain check is O(1), not a rescan.
+        const N: u64 = 2_000;
+        let c = AdmissionCoordinator::new(1, N);
+        let mut admissions = Vec::new();
+        for i in 0..N {
+            let a = c.admit(i + 1).unwrap();
+            assert_eq!(a.start(), Ok(()));
+            admissions.push(a);
+        }
+        let snap = c.begin_drain_at(0);
+        assert_eq!(snap.logical_pending, N);
+        // Half complete inside the window.
+        for a in admissions.iter().take((N / 2) as usize) {
+            assert_eq!(
+                a.settle_terminal(TerminalOutcome::Success),
+                Some(Ok(TerminalOutcome::Success))
+            );
+        }
+        assert_eq!(c.drain_snapshot().logical_pending, N / 2);
+        // The rest are force-settled at the logical deadline.
+        let snap = c.poll_drain_at(12_000);
+        assert_eq!(snap.logical_pending, 0);
+        assert_eq!((snap.completed, snap.aborted), (N / 2, N / 2));
+        assert_eq!(snap.phase, DrainPhase::LogicalSettled);
+        assert_eq!(snap.physical_live, N, "all units charged until ack");
+        for a in &admissions {
+            a.acknowledge_terminal();
+        }
+        assert_eq!(c.ledger().live, 0);
     }
 
     #[test]

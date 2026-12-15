@@ -2174,7 +2174,10 @@ impl Drop for CancelOnDrop<'_> {
                 // awaits the worker ack. Delivery is abandoned:
                 // the caller is gone, nothing will publish.
                 if let Some((_, admission)) = &self.ack_waiter {
-                    let _ = admission.settle_terminal(q_capabilities::TerminalOutcome::Cancelled);
+                    // Caller abandoned: aborted accounting, never
+                    // completed, even inside the drain window.
+                    let _ = admission
+                        .settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
                     admission.abandon_delivery();
                 }
                 let owner_idx = self.owner.identity.worker_index;

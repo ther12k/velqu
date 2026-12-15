@@ -1797,6 +1797,36 @@ async fn external_interrupt_request_kills_stuck_sync_handler() {
 }
 
 #[tokio::test]
+async fn prearmed_future_interrupt_fires_at_deadline_not_before() {
+    // Bounded shutdown pre-arms the interrupt deadline at signal
+    // time (T+drain) so a late-scheduled driver cannot miss it.
+    // The future deadline must not kill in-flight synchronous JS
+    // early, and must still fire at the boundary.
+    let mut eng = engine();
+    load_default(&mut eng).unwrap();
+    let health = eng.health();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    eng.invoke(spec(901, "loop.infinite", &[200], 60_000), tx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let armed_at = Instant::now();
+    health.request_interrupt(armed_at + Duration::from_millis(400));
+    let out = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("pre-armed interrupt must settle the stuck handler")
+        .expect("reply channel open");
+    assert!(
+        matches!(out, Outcome::Timeout),
+        "pre-armed interrupted loop must reply Timeout, got {out:?}"
+    );
+    assert!(
+        armed_at.elapsed() >= Duration::from_millis(300),
+        "future interrupt deadline must not fire early: {:?}",
+        armed_at.elapsed()
+    );
+    eng.shutdown();
+}
+
+#[tokio::test]
 async fn throw_maps_to_engine_failure_with_detail() {
     let mut eng = engine();
     load_default(&mut eng).unwrap();

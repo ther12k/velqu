@@ -471,6 +471,15 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // then publish the plan and notify the HTTP host.
             sig_health.begin_drain(plan);
             sig_drain_gate.begin();
+            // Pre-arm the worker interrupt deadline NOW, at signal
+            // time: the atomic deadline is in the future (plan
+            // interrupt boundary), so synchronous JS is interrupted
+            // at T+drain even if the shutdown driver task is not
+            // scheduled until after the force boundary. Physical
+            // interruption must not depend on driver scheduling;
+            // no new work admits after drain begins, so the armed
+            // deadline cannot hit post-drain work.
+            sig_health.request_worker_interrupt(plan.interrupt_at());
             let _ = sig_plan_tx.send(Some(plan));
             let _ = sig_tx.send(Some(plan.force_at()));
         });
@@ -658,9 +667,18 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // settlement racing the interrupt request counts
             // aborted, never completed.
             let armed = drain_state.health.poll_drain();
-            if armed.logical_pending == 0 {
-                // Everything settled inside the drain window: no
-                // interruption to request, nothing to force.
+            if armed.logical_pending == 0 && drain_state.ownership.snapshot().is_empty() {
+                // Everything settled inside the drain window and no
+                // ownership binding is still live: no interruption
+                // to request, nothing to force. Logical settlement
+                // alone is not enough to skip: a driver scheduled
+                // late (past the force boundary) can observe
+                // logical_pending == 0 from force-settlement while
+                // physical work is still stuck under a live
+                // ownership binding — that work still gets its
+                // interrupt/cancel below. (Completed work merely
+                // awaiting its physical ack has no live binding and
+                // is not interrupted.)
                 return;
             }
             // Synchronous JS: lock-free atomic interrupt deadline,
