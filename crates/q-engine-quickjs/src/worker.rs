@@ -50,6 +50,12 @@ pub(crate) enum WorkerMsg {
     Cancel {
         id: u64,
     },
+    /// Fenced clear of the recoverable latch interrupt, sent by
+    /// the host immediately before a fresh dispatch on this
+    /// same FIFO (spec B5, Dot P2).
+    ClearLatchInterrupt {
+        through_epoch: u64,
+    },
     TimerFired {
         op_id: u64,
         result: Result<u64, String>,
@@ -310,6 +316,21 @@ pub(crate) struct WorkerShared {
     /// worker generation: cleared only by worker shutdown cleanup,
     /// after pending invocations are cancelled.
     pub interrupt_at_ns: AtomicU64,
+    /// Shared-integrity latch interruption (spec B5), kept
+    /// SEPARATE from the one-way shutdown deadline above: a
+    /// clearable latch can be validly revalidated and reopened,
+    /// and fresh work on a retained worker must not inherit the
+    /// expired latch deadline (Dot P2). `latch_interrupt_epoch`
+    /// is the coordinator latch epoch that armed
+    /// `latch_interrupt_at_ns` (0 = never armed); the host
+    /// clears it — fenced to epochs at or before the dispatch
+    /// linearization — through the worker FIFO immediately
+    /// before enqueueing fresh (post-reopen, untainted) work,
+    /// so the clear can only take effect after every older
+    /// queued message (including the latch cancel) and never
+    /// disarms a later latch episode.
+    pub latch_interrupt_at_ns: AtomicU64,
+    pub latch_interrupt_epoch: AtomicU64,
 }
 
 impl WorkerShared {
@@ -354,6 +375,8 @@ impl WorkerShared {
             interrupted: AtomicBool::new(false),
             epoch: Instant::now(),
             interrupt_at_ns: AtomicU64::new(u64::MAX),
+            latch_interrupt_at_ns: AtomicU64::new(u64::MAX),
+            latch_interrupt_epoch: AtomicU64::new(0),
         }
     }
 
@@ -370,8 +393,54 @@ impl WorkerShared {
     }
 
     fn interrupt_requested(&self) -> bool {
-        let at = self.interrupt_at_ns.load(Ordering::SeqCst);
-        at != u64::MAX && u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX) >= at
+        let now = u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let shutdown = self.interrupt_at_ns.load(Ordering::SeqCst);
+        let latch = self.latch_interrupt_at_ns.load(Ordering::SeqCst);
+        (shutdown != u64::MAX && now >= shutdown) || (latch != u64::MAX && now >= latch)
+    }
+
+    /// Arm the recoverable latch interrupt for coordinator latch
+    /// `epoch` (spec B5). Epoch is published before the deadline
+    /// so a concurrent fenced clear either observes the new
+    /// epoch (and refuses/restores) or linearizes before it.
+    pub(crate) fn request_latch_interrupt(&self, at: Instant, epoch: u64) {
+        let ns = u64::try_from(at.saturating_duration_since(self.epoch).as_nanos())
+            .unwrap_or(u64::MAX - 1)
+            .min(u64::MAX - 1);
+        self.latch_interrupt_epoch
+            .fetch_max(epoch, Ordering::SeqCst);
+        self.latch_interrupt_at_ns.fetch_min(ns, Ordering::SeqCst);
+    }
+
+    /// Clear the latch interrupt iff it was armed by an episode
+    /// at or before `through_epoch` — the epoch the host
+    /// observed under the coordinator lock when it linearized a
+    /// fresh dispatch. A later episode (epoch > through) is
+    /// never disarmed: if one arms concurrently with the clear,
+    /// the deadline is restored so its in-flight work (which
+    /// includes the invocation this clear preceded) is still
+    /// interrupted. Runs on the worker thread via FIFO message,
+    /// after older queued cancels/invokes.
+    pub(crate) fn clear_latch_interrupt(&self, through_epoch: u64) {
+        if self.latch_interrupt_epoch.load(Ordering::SeqCst) > through_epoch {
+            return;
+        }
+        let armed = self.latch_interrupt_at_ns.load(Ordering::SeqCst);
+        if armed == u64::MAX {
+            return;
+        }
+        if self
+            .latch_interrupt_at_ns
+            .compare_exchange(armed, u64::MAX, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            && self.latch_interrupt_epoch.load(Ordering::SeqCst) > through_epoch
+        {
+            // A later episode armed while clearing: restore an
+            // expired deadline (the armed value was already due)
+            // so that episode's interrupt is not lost.
+            self.latch_interrupt_at_ns
+                .fetch_min(armed, Ordering::SeqCst);
+        }
     }
 
     pub(crate) fn stats(&self) -> EngineStats {
@@ -739,6 +808,9 @@ impl WorkerInner {
                     self.cancel_invocation(id);
                     self.settle_background();
                 }
+                WorkerMsg::ClearLatchInterrupt { through_epoch } => {
+                    self.shared.clear_latch_interrupt(through_epoch);
+                }
                 WorkerMsg::FetchComplete { op_id, result } => {
                     // Mirror the TimerFired continuation contract: the
                     // completion runs under the owning invocation, and an
@@ -839,6 +911,9 @@ impl WorkerInner {
         // being interrupted instantly.
         self.shared
             .interrupt_at_ns
+            .store(u64::MAX, Ordering::SeqCst);
+        self.shared
+            .latch_interrupt_at_ns
             .store(u64::MAX, Ordering::SeqCst);
         {
             let _phase = PhaseScope::enter(ExecutionPhase::Shutdown);
@@ -4709,5 +4784,40 @@ mod tests {
         // Earliest request wins, still exact.
         shared.request_interrupt(shared.epoch + std::time::Duration::from_nanos(1_500));
         assert_eq!(shared.interrupt_at_ns.load(Ordering::SeqCst), 1_500);
+    }
+
+    #[test]
+    fn latch_interrupt_clear_is_epoch_fenced_and_recoverable() {
+        // Dot P2: a clearable latch arms an expired interrupt;
+        // fresh post-reopen work clears exactly that episode,
+        // a stale clear never disarms a later episode, and the
+        // one-way shutdown deadline is untouched throughout.
+        let shared = WorkerShared::new();
+        shared.request_latch_interrupt(Instant::now(), 3);
+        assert!(shared.interrupt_requested(), "latch deadline due");
+        shared.clear_latch_interrupt(2);
+        assert!(
+            shared.interrupt_requested(),
+            "clear fenced before the armed epoch must not disarm it"
+        );
+        shared.clear_latch_interrupt(3);
+        assert!(
+            !shared.interrupt_requested(),
+            "fresh dispatch clears its own episode: worker recoverable"
+        );
+        // Later episode re-arms; the earlier clear token is stale.
+        shared.request_latch_interrupt(Instant::now(), 5);
+        shared.clear_latch_interrupt(3);
+        assert!(
+            shared.interrupt_requested(),
+            "stale clear must not disarm a later latch episode"
+        );
+        shared.clear_latch_interrupt(5);
+        assert!(!shared.interrupt_requested());
+        assert_eq!(
+            shared.interrupt_at_ns.load(Ordering::SeqCst),
+            u64::MAX,
+            "shutdown deadline never armed by latch path"
+        );
     }
 }

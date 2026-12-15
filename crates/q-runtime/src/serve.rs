@@ -448,8 +448,12 @@ impl MultiEngineHealth {
     /// linearization, unpublished results are suppressed, and
     /// in-flight work is interrupted/cancelled — suppression
     /// alone does not stop execution (Astra P2). Synchronous JS
-    /// gets the lock-free interrupt at this instant on every
-    /// worker; async-pending invocations get exactly one cancel
+    /// gets the recoverable, epoch-fenced latch interrupt at
+    /// this instant on every worker (Dot P2: NOT the one-way
+    /// shutdown deadline — a valid reopen must let fresh work
+    /// run on retained workers, clearing exactly this episode
+    /// through the worker FIFO before its dispatch);
+    /// async-pending invocations get exactly one cancel
     /// delivery through the ownership claim gate (shared with
     /// the drop guard / outer-timeout notify, so no interleaving
     /// delivers twice). A claim consumed pre-dispatch refuses
@@ -467,11 +471,18 @@ impl MultiEngineHealth {
         evidence: impl Into<String>,
         ownership: &q_capabilities::InvocationOwnership,
     ) -> q_capabilities::IntegrityLatchSnapshot {
-        let snapshot = self.coordinator.latch_shared_integrity(cause, evidence);
+        // In-flight set captured under the latch lock itself
+        // (Dot P2): a separate snapshot could interleave a
+        // valid reopen + fresh start and sweep fresh work.
+        let (snapshot, in_flight) = self
+            .coordinator
+            .latch_shared_integrity_and_in_flight(cause, evidence);
         // Interrupt first (lock-free atomic, reaches synchronous
         // JS the message queue cannot), then cancel async work.
-        self.request_worker_interrupt(Instant::now());
-        for (invocation_id, worker_index) in self.coordinator.in_flight_invocations() {
+        for worker in &self.workers {
+            worker.request_latch_interrupt(Instant::now(), snapshot.epoch);
+        }
+        for (invocation_id, worker_index) in in_flight {
             if ownership.claim_cancel_on(invocation_id, worker_index) {
                 self.cancel_worker(worker_index, invocation_id);
             }
@@ -481,6 +492,31 @@ impl MultiEngineHealth {
 
     pub fn integrity_latch(&self) -> Option<q_capabilities::IntegrityLatchSnapshot> {
         self.coordinator.integrity_latch()
+    }
+
+    /// Epoch-fenced clear of one worker's latch interrupt,
+    /// enqueued on its FIFO immediately before a fresh dispatch
+    /// (Dot P2). No-op before any latch episode.
+    pub fn clear_worker_latch_interrupt(&self, worker_index: usize, through_epoch: u64) {
+        if through_epoch == 0 {
+            return;
+        }
+        if let Some(w) = self.workers.get(worker_index) {
+            w.clear_latch_interrupt(through_epoch);
+        }
+    }
+
+    /// Scope-matched trusted revalidation (spec B5): the only
+    /// reopen path. Fresh admissions after a valid reopen carry
+    /// no taint and their dispatch clears the retained workers'
+    /// latch interrupt for exactly the cleared episode.
+    pub fn revalidate_shared_integrity(
+        &self,
+        proof: q_capabilities::RevalidationProof,
+        operator_authorized: bool,
+    ) -> Result<q_capabilities::RevalidationOutcome, q_capabilities::RevalidationError> {
+        self.coordinator
+            .revalidate_shared_integrity(proof, operator_authorized)
     }
 
     /// Atomic admission: eligible worker + ledger reservation.
@@ -882,6 +918,8 @@ fn completion_log_json(
 /// owed. The outcome is typed (Astra P2): a shared-integrity
 /// refusal must be labelled `shared-integrity`, not draining.
 fn dispatch_through_gate(
+    health: &MultiEngineHealth,
+    worker_index: usize,
     ownership: &q_capabilities::InvocationOwnership,
     owner: q_capabilities::InvocationOwner,
     admission: &q_capabilities::Admission,
@@ -891,9 +929,22 @@ fn dispatch_through_gate(
 ) -> q_capabilities::DispatchOutcome {
     let mut eng = engine.lock().unwrap();
     if !ownership.begin_dispatch(owner) {
-        return q_capabilities::DispatchOutcome::RefusedNotLive;
+        // Claim consumed pre-dispatch (Dot P2): the claim does
+        // not carry its reason. A latch-sweep claim must refuse
+        // typed shared-integrity (settled as such by the
+        // coordinator), never fall through to the generic
+        // draining/Cancelled cleanup.
+        return admission.refuse_dispatch_after_claim();
     }
-    admission.dispatch_if_live(|| eng.invoke(spec, tx))
+    admission.dispatch_if_live(|epoch| {
+        // Fresh, untainted dispatch (Dot P2): clear exactly the
+        // latch episode(s) linearized before this dispatch, on
+        // the worker FIFO immediately ahead of the invoke, so a
+        // retained worker's expired latch interrupt cannot kill
+        // this work — and a later episode is never disarmed.
+        health.clear_worker_latch_interrupt(worker_index, epoch);
+        eng.invoke(spec, tx)
+    })
 }
 
 /// Production gate-refusal settlement: never dispatched, so no
@@ -905,9 +956,10 @@ fn settle_gate_refusal(
     ownership: &q_capabilities::InvocationOwnership,
     owner: q_capabilities::InvocationOwner,
     admission: &q_capabilities::Admission,
+    outcome: q_capabilities::TerminalOutcome,
 ) {
-    let _ = ownership.settle_terminal_as(owner, q_capabilities::TerminalOutcome::Cancelled);
-    let _ = admission.settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
+    let _ = ownership.settle_terminal_as(owner, outcome);
+    let _ = admission.settle_terminal_aborted(outcome);
     // Never dispatched: no result exists to publish, and
     // try_publish would count a delivery that never happened.
     admission.abandon_delivery();
@@ -1615,6 +1667,8 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             // Refuse instead: never dispatched, so no worker ack
             // is owed and the physical unit releases host-side.
             let dispatched = dispatch_through_gate(
+                &state.health,
+                worker_idx,
                 &state.ownership,
                 invocation_owner,
                 &admission,
@@ -1623,7 +1677,17 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 tx,
             );
             if !dispatched.is_dispatched() {
-                settle_gate_refusal(&state.ownership, invocation_owner, &admission);
+                settle_gate_refusal(
+                    &state.ownership,
+                    invocation_owner,
+                    &admission,
+                    match dispatched {
+                        q_capabilities::DispatchOutcome::RefusedSharedIntegrity => {
+                            q_capabilities::TerminalOutcome::SharedIntegrityFailure
+                        }
+                        _ => q_capabilities::TerminalOutcome::Cancelled,
+                    },
+                );
                 cancel_guard.disarm();
                 state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
                 // Typed refusal label (Astra P2): integrity
@@ -2642,13 +2706,27 @@ mod dispatch_gate_tests {
         );
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert_eq!(
-            dispatch_through_gate(&ownership, owner, &admission, &engine, spec(1), tx),
+            dispatch_through_gate(
+                &health,
+                0,
+                &ownership,
+                owner,
+                &admission,
+                &engine,
+                spec(1),
+                tx
+            ),
             q_capabilities::DispatchOutcome::RefusedNotLive,
             "claim-first invocation must not dispatch"
         );
         // Production refusal settlement (typed 503 draining
         // path): never dispatched, so no worker ack is owed.
-        settle_gate_refusal(&ownership, owner, &admission);
+        settle_gate_refusal(
+            &ownership,
+            owner,
+            &admission,
+            q_capabilities::TerminalOutcome::Cancelled,
+        );
         assert_eq!(handler_calls(&engine), 0, "handler must not run");
         let ledger = health.ledger();
         assert_eq!(
@@ -2669,7 +2747,16 @@ mod dispatch_gate_tests {
             .expect("start 2");
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert_eq!(
-            dispatch_through_gate(&ownership, owner, &admission, &engine, spec(2), tx),
+            dispatch_through_gate(
+                &health,
+                0,
+                &ownership,
+                owner,
+                &admission,
+                &engine,
+                spec(2),
+                tx
+            ),
             q_capabilities::DispatchOutcome::Dispatched,
             "dispatch-first commits"
         );
@@ -2775,11 +2862,25 @@ mod dispatch_gate_tests {
         // lock) — ownership alone would dispatch.
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert_eq!(
-            dispatch_through_gate(&ownership, owner, &admission, &engine, spec(1), tx),
+            dispatch_through_gate(
+                &health,
+                0,
+                &ownership,
+                owner,
+                &admission,
+                &engine,
+                spec(1),
+                tx
+            ),
             q_capabilities::DispatchOutcome::RefusedNotLive,
             "force-settled invocation must not dispatch"
         );
-        settle_gate_refusal(&ownership, owner, &admission);
+        settle_gate_refusal(
+            &ownership,
+            owner,
+            &admission,
+            q_capabilities::TerminalOutcome::Cancelled,
+        );
         assert_eq!(
             engine.lock().unwrap().stats().handler_calls,
             0,
@@ -2827,7 +2928,16 @@ mod dispatch_gate_tests {
             .expect("start");
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert_eq!(
-            dispatch_through_gate(&ownership, owner, &admission, &engine, spec(1), tx),
+            dispatch_through_gate(
+                &health,
+                0,
+                &ownership,
+                owner,
+                &admission,
+                &engine,
+                spec(1),
+                tx
+            ),
             q_capabilities::DispatchOutcome::Dispatched
         );
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2897,7 +3007,16 @@ mod dispatch_gate_tests {
             .expect("start");
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert_eq!(
-            dispatch_through_gate(&ownership, owner, &admission, &engine, spec(1), tx),
+            dispatch_through_gate(
+                &health,
+                0,
+                &ownership,
+                owner,
+                &admission,
+                &engine,
+                spec(1),
+                tx
+            ),
             q_capabilities::DispatchOutcome::Dispatched
         );
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2922,6 +3041,223 @@ mod dispatch_gate_tests {
             q_capabilities::PublicationDecision::SuppressedUntrusted
         );
         admission.acknowledge_terminal();
+        engine.lock().unwrap().shutdown();
+    }
+
+    /// Dot P2: a clearable latch must not poison retained
+    /// workers forever. Old in-flight work is interrupted /
+    /// cancelled and stays suppressed; after valid revalidation
+    /// reopens, fresh work on the SAME worker runs to completion
+    /// (its dispatch clears exactly the cleared latch episode
+    /// through the worker FIFO), while the old admission's
+    /// first dispatch is still refused typed.
+    #[tokio::test]
+    async fn latch_reopen_fresh_work_runs_on_retained_worker() {
+        let mut engine = QuickJsEngine::spawn(
+            q_engine_quickjs::QuickJsConfig::default(),
+            tokio::runtime::Handle::current(),
+            Arc::new(q_engine_quickjs::IdentityMapper),
+        );
+        engine
+            .load(
+                "async function test_slow(ctx) { await ctx.native.timer.delay(30000); return { ok: true }; } __velquRegister(\"test.slow\", test_slow);",
+                None,
+                q_engine::EngineLoadPlan::Legacy {
+                    expected_handlers: std::collections::BTreeMap::from([(
+                        "test.slow".to_string(),
+                        String::new(),
+                    )]),
+                },
+            )
+            .expect("load bundle");
+        let health = MultiEngineHealth::new(vec![engine.health()], 2);
+        let ownership = q_capabilities::InvocationOwnership::with_workers(1, 16);
+        let engine = Mutex::new(engine);
+        let gate = q_capabilities::DrainGate::new();
+        // Old admission: started, not yet dispatched at latch.
+        let old = health.admit(1, &gate).expect("admit old");
+        let old_owner = old.owner();
+        ownership.track_owned(old_owner).expect("track old");
+        health.start_admission(&old, &gate).expect("start old");
+        let snapshot = health.latch_shared_integrity(
+            q_capabilities::IntegrityCauseScope::SharedRegistry,
+            "test latch",
+            &ownership,
+        );
+        // Valid reopen.
+        let outcome = health
+            .revalidate_shared_integrity(
+                q_capabilities::RevalidationProof::SharedRegistry {
+                    coordinator_id: snapshot.coordinator_id,
+                    latch_epoch: snapshot.epoch,
+                    generation_set: snapshot.generation_set(),
+                    registry_rebuilt_checksum_verified: true,
+                    cross_worker_consistency_verified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+            )
+            .expect("revalidate");
+        assert!(matches!(
+            outcome,
+            q_capabilities::RevalidationOutcome::Reopened { .. }
+        ));
+        // Old admission first dispatch after reopen: refused.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            dispatch_through_gate(
+                &health,
+                0,
+                &ownership,
+                old_owner,
+                &old,
+                &engine,
+                spec(1),
+                tx
+            ),
+            q_capabilities::DispatchOutcome::RefusedSharedIntegrity,
+            "tainted admission never dispatches after reopen"
+        );
+        settle_gate_refusal(
+            &ownership,
+            old_owner,
+            &old,
+            q_capabilities::TerminalOutcome::SharedIntegrityFailure,
+        );
+        // Fresh admission on the retained worker: handler is a
+        // 30s timer, so use a sync-returning spec via a second
+        // dispatch of a fresh admission and assert it is NOT
+        // instantly interrupt-killed: it must still be pending
+        // (timer) after a settle window, then cancel cleanly.
+        let fresh = health.admit(2, &gate).expect("admit fresh");
+        let fresh_owner = fresh.owner();
+        ownership.track_owned(fresh_owner).expect("track fresh");
+        health.start_admission(&fresh, &gate).expect("start fresh");
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            dispatch_through_gate(
+                &health,
+                0,
+                &ownership,
+                fresh_owner,
+                &fresh,
+                &engine,
+                spec(2),
+                tx
+            ),
+            q_capabilities::DispatchOutcome::Dispatched
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while engine.lock().unwrap().stats().handler_calls == 0 {
+            assert!(Instant::now() < deadline, "fresh handler never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Expired latch interrupt would kill the fresh handler's
+        // JS immediately; a healthy retained worker leaves it
+        // pending on its timer.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "fresh work must not inherit the cleared latch interrupt"
+        );
+        assert_eq!(
+            fresh.try_publish(),
+            q_capabilities::PublicationDecision::NotSettled,
+            "fresh delivery is unpublished, not suppressed"
+        );
+        assert_eq!(
+            fresh.snapshot().map(|r| r.delivery),
+            Some(q_capabilities::DeliveryState::Unpublished)
+        );
+        // Clean up via the single cancel claim.
+        assert!(ownership.claim_cancel_on(2, fresh_owner.identity.worker_index));
+        health.cancel_worker(0, 2);
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Err(_closed)) => {}
+            other => panic!("fresh cancel ack-close expected, got {other:?}"),
+        }
+        let _ = fresh.settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
+        fresh.acknowledge_terminal();
+        let ledger = health.ledger();
+        assert_eq!((ledger.live, ledger.reserved), (0, 0), "capacity recovered");
+        engine.lock().unwrap().shutdown();
+    }
+
+    /// Dot P2: latch sweep claims cancel before dispatch; the
+    /// gate's claim-first early return must propagate the
+    /// durable integrity reason (typed SharedIntegrityFailure,
+    /// slot released), not generic draining/Cancelled cleanup.
+    #[tokio::test]
+    async fn latch_claim_first_dispatch_refuses_typed_shared_integrity() {
+        let mut engine = QuickJsEngine::spawn(
+            q_engine_quickjs::QuickJsConfig::default(),
+            tokio::runtime::Handle::current(),
+            Arc::new(q_engine_quickjs::IdentityMapper),
+        );
+        engine
+            .load(
+                "async function test_slow(ctx) { await ctx.native.timer.delay(30000); return { ok: true }; } __velquRegister(\"test.slow\", test_slow);",
+                None,
+                q_engine::EngineLoadPlan::Legacy {
+                    expected_handlers: std::collections::BTreeMap::from([(
+                        "test.slow".to_string(),
+                        String::new(),
+                    )]),
+                },
+            )
+            .expect("load bundle");
+        let health = MultiEngineHealth::new(vec![engine.health()], 1);
+        let ownership = q_capabilities::InvocationOwnership::with_workers(1, 16);
+        let engine = Mutex::new(engine);
+        let gate = q_capabilities::DrainGate::new();
+        let admission = health.admit(1, &gate).expect("admit");
+        let owner = admission.owner();
+        ownership.track_owned(owner).expect("track");
+        health.start_admission(&admission, &gate).expect("start");
+        // Latch before dispatch: sweep claims the single cancel
+        // (delivered to a worker with no pending record ->
+        // tombstone), consuming the ownership claim.
+        health.latch_shared_integrity(
+            q_capabilities::IntegrityCauseScope::SharedRegistry,
+            "test latch",
+            &ownership,
+        );
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            dispatch_through_gate(
+                &health,
+                0,
+                &ownership,
+                owner,
+                &admission,
+                &engine,
+                spec(1),
+                tx
+            ),
+            q_capabilities::DispatchOutcome::RefusedSharedIntegrity,
+            "claim-first latch refusal is typed shared-integrity, not draining"
+        );
+        assert_eq!(
+            admission.snapshot().and_then(|r| r.terminal),
+            Some(q_capabilities::TerminalOutcome::SharedIntegrityFailure),
+            "coordinator settles typed, not Cancelled"
+        );
+        settle_gate_refusal(
+            &ownership,
+            owner,
+            &admission,
+            q_capabilities::TerminalOutcome::SharedIntegrityFailure,
+        );
+        assert_eq!(
+            engine.lock().unwrap().stats().handler_calls,
+            0,
+            "handler never ran"
+        );
+        let ledger = health.ledger();
+        assert_eq!((ledger.live, ledger.reserved), (0, 0), "slot released");
         engine.lock().unwrap().shutdown();
     }
 }

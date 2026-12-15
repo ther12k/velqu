@@ -537,11 +537,24 @@ forced `Cancelled`, counted aborted, exactly as a poll at that
 instant would have done). Then: new admission rejected
 (`shared-integrity`); remaining queued invocations settle typed
 failure; in-flight aborted/interrupted per B3 — the runtime
-latch entry point requests the lock-free QuickJS interrupt at
-the latch instant on every worker and delivers exactly one
-cancel per in-flight invocation through the ownership claim
-gate (suppression alone does not stop execution; physical
-units stay charged until worker terminal ack);
+latch entry point arms the recoverable, epoch-fenced latch
+interrupt at the latch instant on every worker and delivers
+exactly one cancel per in-flight invocation through the
+ownership claim gate, the in-flight set captured under the
+same coordinator lock as the latch mutation (a separate
+snapshot could interleave a valid reopen and sweep fresh
+work; suppression alone does not stop execution; physical
+units stay charged until worker terminal ack). The latch
+interrupt is NOT the one-way shutdown deadline: it is fenced
+to the latch epoch, and a fresh (post-reopen, untainted)
+dispatch clears exactly the episodes linearized before it
+through the worker FIFO immediately ahead of its invoke, so
+retained workers run fresh work after a valid reopen while a
+later episode is never disarmed by an earlier clear. A
+latch-sweep cancel claim consumed before dispatch refuses at
+the dispatch gate typed `shared-integrity` /
+`SharedIntegrityFailure` — the consumed claim never degrades
+the refusal to draining/Cancelled;
 results whose publication has not linearized before the latch are
 suppressed as untrusted (R1: committed terminal outcome unchanged,
 delivery recorded `suppressed_untrusted`, never resurrected by

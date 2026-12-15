@@ -1725,6 +1725,24 @@ impl AdmissionCoordinator {
         let evidence = Self::convert_latch_evidence(evidence);
         let mut g = self.inner.lock().unwrap();
         let now_ns = g.now_ns();
+        Self::latch_locked(&mut g, cause, evidence, now_ns).0
+    }
+
+    /// Latch plus the in-flight set captured under the SAME
+    /// coordinator lock acquisition as the latch mutation
+    /// (Dot P2): the caller's interrupt/cancel sweep is fenced
+    /// to exactly the admissions this latch tainted. A separate
+    /// post-latch snapshot could interleave a valid reopen and
+    /// fresh admission/start, sweeping fresh work into the old
+    /// incident's cancellation.
+    pub fn latch_shared_integrity_and_in_flight(
+        &self,
+        cause: IntegrityCauseScope,
+        evidence: impl Into<String>,
+    ) -> (IntegrityLatchSnapshot, Vec<(u64, usize)>) {
+        let evidence = Self::convert_latch_evidence(evidence);
+        let mut g = self.inner.lock().unwrap();
+        let now_ns = g.now_ns();
         Self::latch_locked(&mut g, cause, evidence, now_ns)
     }
 
@@ -1739,7 +1757,7 @@ impl AdmissionCoordinator {
         // instant by contract.
         let evidence = Self::convert_latch_evidence(evidence);
         let mut g = self.inner.lock().unwrap();
-        Self::latch_locked(&mut g, cause, evidence, now_ms.saturating_mul(1_000_000))
+        Self::latch_locked(&mut g, cause, evidence, now_ms.saturating_mul(1_000_000)).0
     }
 
     fn convert_latch_evidence(evidence: impl Into<String>) -> String {
@@ -1755,7 +1773,7 @@ impl AdmissionCoordinator {
         cause: IntegrityCauseScope,
         evidence: String,
         now_ns: u64,
-    ) -> IntegrityLatchSnapshot {
+    ) -> (IntegrityLatchSnapshot, Vec<(u64, usize)>) {
         let now_ms = now_ns / 1_000_000;
         // Drain expiry linearizes before the latch mutation
         // (Astra P2): a latch first observed after the logical
@@ -1862,35 +1880,40 @@ impl AdmissionCoordinator {
             latch.queued_settled = latch.queued_settled.saturating_add(queued_settled);
             latch.affected_unpublished = latch.affected_unpublished.saturating_add(affected);
         }
+        // In-flight set fenced to this latch linearization
+        // (Dot P2): started, unsettled, unacked at the instant
+        // the latch tainted them — captured before cleanup and
+        // under the same lock, so no reopen/fresh admission can
+        // interleave into the caller's sweep.
+        let mut in_flight: Vec<(u64, usize)> = g
+            .records
+            .values()
+            .filter(|r| r.started && r.terminal.is_none() && !r.physical_acked)
+            .map(|r| (r.owner.invocation_id, r.owner.identity.worker_index))
+            .collect();
+        in_flight.sort_unstable();
         // Suppression may complete records already acked+settled.
         let ids: Vec<u64> = g.records.keys().copied().collect();
         for id in ids {
             g.cleanup_record_locked(id);
         }
-        g.latch_snapshot().expect("latch just set")
+        (g.latch_snapshot().expect("latch just set"), in_flight)
     }
 
     pub fn integrity_latch(&self) -> Option<IntegrityLatchSnapshot> {
         self.inner.lock().unwrap().latch_snapshot()
     }
 
-    /// Started, unsettled, unacked invocations as
-    /// `(invocation_id, worker_index)` — the in-flight set a
-    /// shared-integrity latch must interrupt/cancel (spec B5:
-    /// suppression alone does not stop execution). Snapshot
-    /// under the coordinator lock; work settling after the
-    /// snapshot linearizes its own outcome and a late cancel
-    /// against it is a harmless tombstone at the worker.
-    pub fn in_flight_invocations(&self) -> Vec<(u64, usize)> {
-        let g = self.inner.lock().unwrap();
-        let mut all: Vec<(u64, usize)> = g
-            .records
-            .values()
-            .filter(|r| r.started && r.terminal.is_none() && !r.physical_acked)
-            .map(|r| (r.owner.invocation_id, r.owner.identity.worker_index))
-            .collect();
-        all.sort_unstable();
-        all
+    /// Current latch epoch counter (0 = never latched; epochs
+    /// mint from 1 and every latch mutation bumps). The host
+    /// fences worker latch-interrupt clears to the epoch it
+    /// observed when a fresh dispatch linearized.
+    pub fn integrity_epoch(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap()
+            .next_latch_epoch
+            .saturating_sub(1)
     }
 
     pub fn is_shared_integrity_latched(&self) -> bool {
@@ -2462,7 +2485,7 @@ impl Admission {
     /// forever, and any other finalized delivery refuses as
     /// not-live (caller already gone — dispatching would run
     /// side effects nobody awaits).
-    pub fn dispatch_if_live<F: FnOnce()>(&self, dispatch: F) -> DispatchOutcome {
+    pub fn dispatch_if_live<F: FnOnce(u64)>(&self, dispatch: F) -> DispatchOutcome {
         let mut g = self.inner.lock().unwrap();
         let now = g.now_ns();
         g.advance_drain_locked(now);
@@ -2490,8 +2513,42 @@ impl Admission {
         if record.delivery != DeliveryState::Unpublished {
             return DispatchOutcome::RefusedNotLive;
         }
-        dispatch();
+        // The closure receives the latch epoch observed under
+        // this same lock (Dot P2): the host fences its worker
+        // latch-interrupt clear to exactly this epoch, so a
+        // latch episode that begins after this linearization
+        // can never be disarmed by this dispatch, and an
+        // episode cleared before it cannot kill this fresh work.
+        dispatch(g.next_latch_epoch.saturating_sub(1));
         DispatchOutcome::Dispatched
+    }
+
+    /// Typed refusal reason when the ownership cancel claim was
+    /// already consumed before dispatch (Dot P2): the claim
+    /// alone does not say WHY it was claimed. If this record
+    /// was integrity-tainted (the latch sweep claimed it), the
+    /// refusal is shared-integrity and settles typed
+    /// `SharedIntegrityFailure` here — never mislabelled
+    /// draining/Cancelled by the caller's generic cleanup.
+    /// Otherwise the claim was drain/drop/timeout and the
+    /// refusal stays not-live for the caller to settle.
+    pub fn refuse_dispatch_after_claim(&self) -> DispatchOutcome {
+        let mut g = self.inner.lock().unwrap();
+        let now = g.now_ns();
+        g.advance_drain_locked(now);
+        let tainted = g.latched()
+            || g.records.get(&self.admission_id).is_some_and(|r| {
+                r.integrity_tainted || r.delivery == DeliveryState::SuppressedUntrusted
+            });
+        if !tainted {
+            return DispatchOutcome::RefusedNotLive;
+        }
+        let _ = g.settle_record_locked(
+            self.admission_id,
+            TerminalOutcome::SharedIntegrityFailure,
+            SettleKind::Aborted,
+        );
+        DispatchOutcome::RefusedSharedIntegrity
     }
 
     /// Caller is abandoning before the worker terminal ack
@@ -3437,7 +3494,7 @@ mod tests {
         c.begin_drain_at_instant(std::time::Instant::now() - std::time::Duration::from_millis(10));
         let mut enqueued = false;
         assert_eq!(
-            a.dispatch_if_live(|| enqueued = true),
+            a.dispatch_if_live(|_| enqueued = true),
             DispatchOutcome::RefusedNotLive,
             "force-settled admission must not dispatch"
         );
@@ -3453,7 +3510,7 @@ mod tests {
         assert_eq!(a2.start(), Ok(()));
         let mut enqueued2 = false;
         assert_eq!(
-            a2.dispatch_if_live(|| enqueued2 = true),
+            a2.dispatch_if_live(|_| enqueued2 = true),
             DispatchOutcome::Dispatched
         );
         assert!(enqueued2);
@@ -3473,7 +3530,7 @@ mod tests {
         c.latch_shared_integrity(IntegrityCauseScope::Unknown, "test latch");
         let mut enqueued = false;
         assert_eq!(
-            a.dispatch_if_live(|| enqueued = true),
+            a.dispatch_if_live(|_| enqueued = true),
             DispatchOutcome::RefusedSharedIntegrity,
             "latched fleet must not dispatch started work"
         );
@@ -3538,7 +3595,7 @@ mod tests {
         assert!(!c.is_shared_integrity_latched(), "reopen is real");
         let mut enqueued = false;
         assert_eq!(
-            a.dispatch_if_live(|| enqueued = true),
+            a.dispatch_if_live(|_| enqueued = true),
             DispatchOutcome::RefusedSharedIntegrity,
             "pre-latch admission must not dispatch after reopen"
         );
@@ -3563,7 +3620,7 @@ mod tests {
         assert_eq!(b.start(), Ok(()));
         let mut enqueued_b = false;
         assert_eq!(
-            b.dispatch_if_live(|| enqueued_b = true),
+            b.dispatch_if_live(|_| enqueued_b = true),
             DispatchOutcome::Dispatched,
             "fresh post-reopen admission dispatches"
         );
@@ -3617,7 +3674,7 @@ mod tests {
         assert!(!c.is_shared_integrity_latched(), "reopen is real");
         let mut enqueued = false;
         assert_eq!(
-            a.dispatch_if_live(|| enqueued = true),
+            a.dispatch_if_live(|_| enqueued = true),
             DispatchOutcome::RefusedSharedIntegrity,
             "abandoned pre-latch admission must not dispatch after reopen"
         );
@@ -3638,7 +3695,7 @@ mod tests {
         b.abandon_delivery();
         let mut enqueued_b = false;
         assert_eq!(
-            b.dispatch_if_live(|| enqueued_b = true),
+            b.dispatch_if_live(|_| enqueued_b = true),
             DispatchOutcome::RefusedNotLive
         );
         assert!(!enqueued_b);

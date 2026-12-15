@@ -87,6 +87,26 @@ impl EngineHealth {
         self.shared.request_interrupt(at);
     }
 
+    /// Arm the recoverable shared-integrity latch interrupt
+    /// (spec B5) for coordinator latch `epoch`: synchronous JS
+    /// in-flight at the latch is interrupted at `at`, but —
+    /// unlike the one-way shutdown deadline — a valid reopen
+    /// lets fresh work clear exactly this episode (Dot P2).
+    pub fn request_latch_interrupt(&self, at: std::time::Instant, epoch: u64) {
+        self.shared.request_latch_interrupt(at, epoch);
+    }
+
+    /// Enqueue the epoch-fenced latch-interrupt clear on the
+    /// worker FIFO. The host sends this immediately before a
+    /// fresh dispatch on the same channel, so it applies only
+    /// after older queued cancels/invokes and only to episodes
+    /// at or before `through_epoch`.
+    pub fn clear_latch_interrupt(&self, through_epoch: u64) {
+        let _ = self
+            .tx
+            .send(WorkerMsg::ClearLatchInterrupt { through_epoch });
+    }
+
     /// Deliver cancellation for one invocation without taking the
     /// engine mutex (see `tx`): safe on connection-drop / force-
     /// abort cleanup paths where synchronous lock waits would break
