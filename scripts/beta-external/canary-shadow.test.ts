@@ -11,6 +11,7 @@ import { describe, it, expect, afterEach } from "bun:test";
 import { writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { createServer } from "node:net";
 
 const script = join(import.meta.dir, "canary-shadow.sh");
 
@@ -52,6 +53,11 @@ async function run(base: Stub, cand: Stub, manifest: unknown) {
 
 const json = (status: number, ctype: string, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": ctype } });
+
+// Raw body text: needed for values JSON.stringify cannot even represent
+// (integers beyond 2^53, exponent overflow, duplicate members).
+const raw = (status: number, ctype: string, body: string) =>
+  new Response(body, { status, headers: { "content-type": ctype } });
 
 describe("canary-shadow mask scope (#1426)", () => {
   it("masks the top-level instance member of problem responses (request-scoped)", async () => {
@@ -122,6 +128,78 @@ describe("canary-shadow mask scope (#1426)", () => {
   });
 });
 
+describe("canary-shadow mask is lossless (Dot #1431)", () => {
+  // The mask must preserve every other member byte-for-byte. Parsing and
+  // re-serializing the problem body collapses values JS numbers cannot
+  // represent, so genuinely different bodies compared equal (false PASS).
+  it("reports differing integers beyond 2^53 in a problem body as divergence", async () => {
+    const base = stub(() =>
+      raw(422, "application/problem+json",
+        '{"title":"Validation","status":422,"instance":"/x/base","code":9007199254740993}'),
+    );
+    const cand = stub(() =>
+      raw(422, "application/problem+json",
+        '{"title":"Validation","status":422,"instance":"/x/cand","code":9007199254740992}'),
+    );
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(1);
+    expect(res.out).toContain("verdict=FAIL");
+    expect(res.err).toContain("DIVERGENCE");
+  });
+
+  it("reports differing exponent-overflow numbers in a problem body as divergence", async () => {
+    const base = stub(() =>
+      raw(422, "application/problem+json",
+        '{"title":"Validation","status":422,"instance":"/x/base","limit":1e999}'),
+    );
+    const cand = stub(() =>
+      raw(422, "application/problem+json",
+        '{"title":"Validation","status":422,"instance":"/x/cand","limit":2e999}'),
+    );
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(1);
+    expect(res.out).toContain("verdict=FAIL");
+  });
+
+  it("identical unrepresentable numbers still pass with only instance masked (incl. escaped key)", async () => {
+    const base = stub(() =>
+      raw(422, "application/problem+json",
+        '{"title":"Validation","status":422,"instance":"/x/base","code":9007199254740993,"limit":1e999}'),
+    );
+    const cand = stub(() =>
+      raw(422, "application/problem+json",
+        '{"title":"Validation","status":422,"inst\\u0061nce":"/x/cand","code":9007199254740993,"limit":1e999}'),
+    );
+    // Escaped key decodes to the same member name; masking is textual, so
+    // the key bytes themselves still differ and must be reported, not
+    // silently normalized away. Use identical key bytes for the PASS leg:
+    const candSameKey = stub(() =>
+      raw(422, "application/problem+json",
+        '{"title":"Validation","status":422,"instance":"/x/cand","code":9007199254740993,"limit":1e999}'),
+    );
+    const pass = await run(base, candSameKey, [{ method: "GET", path: "/x" }]);
+    expect(pass.exit).toBe(0);
+    expect(pass.out).toContain("verdict=PASS");
+    const escaped = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(escaped.exit).toBe(1);
+    expect(escaped.out).toContain("verdict=FAIL");
+  });
+
+  it("preserves duplicate members instead of collapsing them", async () => {
+    const base = stub(() =>
+      raw(422, "application/problem+json",
+        '{"title":"Validation","status":422,"instance":"/x/base","tag":"a","tag":"b"}'),
+    );
+    const cand = stub(() =>
+      raw(422, "application/problem+json",
+        '{"title":"Validation","status":422,"instance":"/x/cand","tag":"b"}'),
+    );
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(1);
+    expect(res.out).toContain("verdict=FAIL");
+  });
+});
+
 describe("canary-shadow verdict fail-closed (Packet 3C)", () => {
   it("empty manifest is INCONCLUSIVE, never PASS", async () => {
     const base = stub(() => json(200, "application/json", { ok: true }));
@@ -146,5 +224,36 @@ describe("canary-shadow verdict fail-closed (Packet 3C)", () => {
     const diff = stub(() => json(200, "application/json", { ok: false }));
     const fail = await run(base, diff, [{ method: "GET", path: "/x" }]);
     expect(fail.exit).toBe(1); expect(fail.out).toContain("verdict=FAIL");
+  });
+  it("FAIL takes precedence over INCONCLUSIVE in the same run", async () => {
+    const base = stub(() => json(200, "application/json", { ok: true }));
+    // Raw TCP candidate: /diff answers a diverging body, /boom drops the
+    // connection (transport error = inconclusive). Both in one manifest:
+    // precedence FAIL > INCONCLUSIVE, so exit must be 1, never 3.
+    const net = createServer((socket) => {
+      socket.once("data", (chunk) => {
+        const path = chunk.toString().split(" ")[1];
+        if (path === "/boom") { socket.destroy(); return; }
+        const body = JSON.stringify({ ok: false });
+        socket.end(
+          `HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n${body}`,
+        );
+      });
+    });
+    await new Promise<void>((resolve) => net.listen(0, "127.0.0.1", resolve));
+    const addr = net.address() as { port: number };
+    const cand = {
+      url: new URL(`http://127.0.0.1:${addr.port}`),
+      stop: () => net.close(),
+    } as unknown as Stub;
+    servers.push(cand);
+    const res = await run(base, cand, [
+      { method: "GET", path: "/diff" },
+      { method: "GET", path: "/boom" },
+    ]);
+    expect(res.exit).toBe(1);
+    expect(res.out).toContain("verdict=FAIL");
+    expect(res.out).toContain("1 divergences");
+    expect(res.out).toContain("1 inconclusive");
   });
 });

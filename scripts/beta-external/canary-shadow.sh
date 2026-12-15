@@ -20,7 +20,9 @@
 # (exact after masking the top-level RFC 9457 `instance` member of
 # application/problem+json responses ONLY — it is request-scoped by
 # definition and can never match across two services. Application payload
-# members named "instance" are DATA and are compared exactly, #1426.)
+# members named "instance" are DATA and are compared exactly, #1426. The
+# mask is lossless/textual: every other member is preserved byte-for-byte,
+# including numbers JS cannot represent.)
 # Manifests must otherwise avoid per-instance volatile fields (ids,
 # timestamps); extend the mask if a workload needs more.
 set -uo pipefail
@@ -56,17 +58,90 @@ if (!Array.isArray(manifest) || manifest.length===0 || !Number.isInteger(passes)
 // name. The old body-wide regex masked every "instance" member in every
 // body, so a candidate returning {"instance":"tenant-B",...} in ordinary
 // application/json compared equal to a baseline returning tenant-A.
+//
+// The mask is LOSSLESS and textual: JSON.parse only validates that the
+// body is a JSON object; the compared output is the original bytes with
+// just the top-level `instance` string value span(s) replaced by "*".
+// Re-serializing the parsed value (the previous implementation) silently
+// collapsed values JS cannot represent — integers beyond 2^53
+// (9007199254740993 vs ...992), exponent overflow (1e999 vs 2e999, both
+// Infinity then null), duplicate members — so different problem bodies
+// compared equal and the run could false-PASS. Every other member, its
+// formatting and its exact number text are preserved byte-for-byte; any
+// scan anomaly falls back to the unmasked bytes (divergence, never a
+// false pass).
 const mask = (ctype, body) => {
   if (ctype !== "application/problem+json") return body;
-  try {
-    const v = JSON.parse(body);
-    if (v && typeof v === "object" && !Array.isArray(v) && typeof v.instance === "string") {
-      v.instance = "*";
-    }
-    return JSON.stringify(v);
-  } catch {
+  let v;
+  try { v = JSON.parse(body); } catch {
     return body; // non-JSON problem body: compare bytes as-is
   }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return body;
+  const spans = [];
+  let i = 0;
+  const ws = () => { while (i < body.length && " \t\n\r".includes(body[i])) i++; };
+  const scanString = () => { // body[i] is the opening quote
+    const start = i; i++;
+    while (i < body.length) {
+      const ch = body[i];
+      if (ch === "\\") { i += 2; continue; }
+      i++;
+      if (ch === "\"") return [start, i];
+    }
+    return null;
+  };
+  const scanValue = () => {
+    ws();
+    const start = i, ch = body[i];
+    if (ch === "\"") { const s = scanString(); return s && [start, s[1]]; }
+    if (ch === "{" || ch === "[") {
+      let depth = 0;
+      while (i < body.length) {
+        const c = body[i];
+        if (c === "\"") { if (!scanString()) return null; continue; }
+        if (c === "{" || c === "[") depth++;
+        else if (c === "}" || c === "]") {
+          depth--; i++;
+          if (depth === 0) return [start, i];
+          continue;
+        }
+        i++;
+      }
+      return null;
+    }
+    while (i < body.length && !" \t\n\r,}]".includes(body[i])) i++;
+    return i > start ? [start, i] : null;
+  };
+  ws();
+  if (body[i] !== "{") return body;
+  i++; ws();
+  if (body[i] === "}") {
+    i++;
+  } else {
+    for (;;) {
+      ws();
+      if (body[i] !== "\"") return body;
+      const keySpan = scanString();
+      if (!keySpan) return body;
+      let key;
+      try { key = JSON.parse(body.slice(keySpan[0], keySpan[1])); } catch { return body; }
+      ws();
+      if (body[i] !== ":") return body;
+      i++;
+      const valSpan = scanValue();
+      if (!valSpan) return body;
+      if (key === "instance" && body[valSpan[0]] === "\"") spans.push(valSpan);
+      ws();
+      if (body[i] === ",") { i++; continue; }
+      if (body[i] === "}") { i++; break; }
+      return body;
+    }
+  }
+  ws();
+  if (i !== body.length || spans.length === 0) return body;
+  let out = body;
+  for (const [s, e] of spans.reverse()) out = out.slice(0, s) + "\"*\"" + out.slice(e);
+  return out;
 };
 
 const one = async (root, req) => {
