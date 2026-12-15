@@ -2378,21 +2378,36 @@ impl Admission {
     /// unpublished results, but a started-not-dispatched
     /// admission is in neither set, so without this check the
     /// handler would still run on a fleet already declared
-    /// untrusted. Refusal settles it typed
-    /// `SharedIntegrityFailure` (aborted) under the same lock;
-    /// the caller's gate-refusal settlement then observes the
-    /// committed outcome and only releases the physical unit.
+    /// untrusted. The fence is the record's durable disposition,
+    /// not just the latch's current state (Dot P2): the latch
+    /// stamps every then-unpublished record
+    /// `SuppressedUntrusted`, a state that is never rewritten,
+    /// so a clearable latch validly revalidated before this
+    /// admission's first dispatch still cannot let the handler
+    /// run — result suppression alone would not prevent its
+    /// side effects. Fresh admissions bound after reopen carry
+    /// `Unpublished` and dispatch normally. Refusal settles it
+    /// typed `SharedIntegrityFailure` (aborted) under the same
+    /// lock; the caller's gate-refusal settlement then observes
+    /// the committed outcome and only releases the physical
+    /// unit. Logical/physical accounting is unchanged.
     pub fn dispatch_if_live<F: FnOnce()>(&self, dispatch: F) -> bool {
         let mut g = self.inner.lock().unwrap();
         let now = g.now_ns();
         g.advance_drain_locked(now);
-        let live = g.records.get(&self.admission_id).is_some_and(|r| {
-            r.started && !r.physical_acked && r.terminal.is_none() && !r.drain_forced
-        });
+        let (live, suppressed_untrusted) =
+            g.records
+                .get(&self.admission_id)
+                .map_or((false, false), |r| {
+                    (
+                        r.started && !r.physical_acked && r.terminal.is_none() && !r.drain_forced,
+                        r.delivery == DeliveryState::SuppressedUntrusted,
+                    )
+                });
         if !live {
             return false;
         }
-        if g.latched() {
+        if g.latched() || suppressed_untrusted {
             let _ = g.settle_record_locked(
                 self.admission_id,
                 TerminalOutcome::SharedIntegrityFailure,
@@ -3399,6 +3414,85 @@ mod tests {
         a.acknowledge_terminal();
         assert_eq!(c.ledger().live, 0);
         assert_eq!(a.snapshot(), None, "acked + final delivery cleans up");
+    }
+
+    #[test]
+    fn dispatch_after_latch_reopen_still_refuses_original_admission() {
+        // Dot P2: start -> clearable latch -> valid reopen ->
+        // first dispatch of the ORIGINAL admission. The latch
+        // is no longer set, so a fence on current latch state
+        // alone would run the handler; only result suppression
+        // would remain, which does not prevent side effects.
+        // The durable SuppressedUntrusted disposition stamped
+        // at latch time must refuse dispatch forever, while a
+        // fresh admission bound after reopen dispatches.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        let latch =
+            c.latch_shared_integrity_at(IntegrityCauseScope::SharedRegistry, "registry", 10);
+        let record = a.snapshot().unwrap();
+        assert_eq!(record.terminal, None, "started work not settled by latch");
+        assert_eq!(record.delivery, DeliveryState::SuppressedUntrusted);
+        let outcome = c
+            .revalidate_shared_integrity_at(
+                RevalidationProof::SharedRegistry {
+                    latch_epoch: latch.epoch,
+                    coordinator_id: latch.coordinator_id,
+                    generation_set: latch.generation_set(),
+                    registry_rebuilt_checksum_verified: true,
+                    cross_worker_consistency_verified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+                60,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            RevalidationOutcome::Reopened {
+                latch_duration_ms: 50,
+                admission_still_draining: false
+            }
+        );
+        assert!(!c.is_shared_integrity_latched(), "reopen is real");
+        let mut enqueued = false;
+        assert!(
+            !a.dispatch_if_live(|| enqueued = true),
+            "pre-latch admission must not dispatch after reopen"
+        );
+        assert!(!enqueued, "enqueue closure must not run");
+        let record = a.snapshot().unwrap();
+        assert_eq!(
+            record.terminal,
+            Some(TerminalOutcome::SharedIntegrityFailure)
+        );
+        assert_eq!(record.delivery, DeliveryState::SuppressedUntrusted);
+        assert_eq!(
+            a.settle_terminal_aborted(TerminalOutcome::Cancelled),
+            Some(Err(TerminalOutcome::SharedIntegrityFailure))
+        );
+        a.abandon_delivery();
+        a.acknowledge_terminal();
+        assert_eq!(c.ledger().live, 0, "capacity recovered exactly once");
+        assert_eq!(a.snapshot(), None, "acked + final delivery cleans up");
+
+        // Fresh admission after reopen is unaffected.
+        let b = c.admit(2).unwrap();
+        assert_eq!(b.start(), Ok(()));
+        let mut enqueued_b = false;
+        assert!(
+            b.dispatch_if_live(|| enqueued_b = true),
+            "fresh post-reopen admission dispatches"
+        );
+        assert!(enqueued_b);
+        assert_eq!(
+            b.settle_terminal(TerminalOutcome::Success),
+            Some(Ok(TerminalOutcome::Success))
+        );
+        assert_eq!(b.try_publish(), PublicationDecision::Delivered);
+        b.acknowledge_terminal();
+        assert_eq!(c.ledger().live, 0);
     }
 
     #[test]

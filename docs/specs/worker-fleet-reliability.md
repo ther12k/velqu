@@ -323,7 +323,13 @@ contended engine lock — where the driver could not claim cancel
 linearization covers the shared-integrity latch (B5): work
 started before the latch but not yet dispatched settles typed
 `SharedIntegrityFailure` at the dispatch gate and never
-executes on the untrusted fleet. Finally, shutdown signals are consumed by a dedicated OS
+executes on the untrusted fleet. The gate fences on the
+record's durable `SuppressedUntrusted` disposition stamped at
+latch time, not only on the latch still being set: a clearable
+latch validly revalidated before that admission's first
+dispatch does not resurrect it (result suppression alone would
+not prevent handler side effects), while fresh admissions
+bound after reopen dispatch normally. Finally, shutdown signals are consumed by a dedicated OS
 thread (`sigwait`; SIGTERM/SIGINT are blocked in `run()` before
 any worker thread exists, so all threads inherit the mask, and
 the sigwait thread itself is spawned at the top of `run()`,
