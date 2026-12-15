@@ -2037,7 +2037,7 @@ fn ready_signal_bounded_exit_with_blocked_stdout() {
         set_flags(get_flags() & !libc::O_NONBLOCK);
     }
     let stdout = write_end;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_velqu-runtime"))
+    let child = Command::new(env!("CARGO_BIN_EXE_velqu-runtime"))
         .arg("--pack")
         .arg(&pack_path)
         .arg("--port")

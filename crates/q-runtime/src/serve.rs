@@ -835,6 +835,29 @@ fn completion_log_json(
     doc
 }
 
+/// Production dispatch gate (Dot P2): claim and dispatch linearize
+/// on the engine lock — the shutdown driver claims cancel only
+/// while holding this same lock. Returns false when a cancel was
+/// already claimed before dispatch: the invocation must never
+/// enqueue (its single cancel delivery was dropped at a worker
+/// with no pending record), and the caller settles it host-side
+/// as a typed draining refusal with no worker ack owed.
+fn dispatch_through_gate(
+    ownership: &q_capabilities::InvocationOwnership,
+    owner: q_capabilities::InvocationOwner,
+    engine: &Mutex<QuickJsEngine>,
+    spec: InvocationSpec,
+    tx: tokio::sync::oneshot::Sender<Outcome>,
+) -> bool {
+    let mut eng = engine.lock().unwrap();
+    if ownership.begin_dispatch(owner) {
+        eng.invoke(spec, tx);
+        true
+    } else {
+        false
+    }
+}
+
 async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, String, &'static str) {
     let NativeRequest {
         request_id,
@@ -1538,15 +1561,13 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             // run work whose single cancel delivery is spent.
             // Refuse instead: never dispatched, so no worker ack
             // is owed and the physical unit releases host-side.
-            let dispatched = {
-                let mut eng = state.engines[worker_idx].lock().unwrap();
-                if state.ownership.begin_dispatch(invocation_owner) {
-                    eng.invoke(spec, tx);
-                    true
-                } else {
-                    false
-                }
-            };
+            let dispatched = dispatch_through_gate(
+                &state.ownership,
+                invocation_owner,
+                &state.engines[worker_idx],
+                spec,
+                tx,
+            );
             if !dispatched {
                 let _ = state.ownership.settle_terminal_as(
                     invocation_owner,
@@ -2478,5 +2499,145 @@ mod log_redaction_tests {
             None,
         );
         assert_eq!(err["level"], "warn");
+    }
+}
+
+#[cfg(test)]
+mod dispatch_gate_tests {
+    use super::*;
+    use q_engine::Engine as _;
+
+    fn spec(id: u64) -> InvocationSpec {
+        InvocationSpec {
+            id,
+            request_id: format!("req-{id}"),
+            route_id: "test.slow".into(),
+            route_id_num: None,
+            handler_key: "test.slow".into(),
+            policy_key: None,
+            handler_id: None,
+            policy_id_num: None,
+            policy_handler_id: None,
+            params_schema_id: None,
+            query_schema_id: None,
+            headers_schema_id: None,
+            body_schema_id: None,
+            request: None,
+            slot: q_engine::NO_REQUEST_SLOT,
+            generation: 0,
+            params: None,
+            query: None,
+            headers: None,
+            body: None,
+            allowed_statuses: vec![200],
+            default_status: 200,
+            response_strategy: q_engine::ResponseStrategy::Js,
+            raw_response: false,
+            context_plan: q_engine::ContextPlan::RequestBacked,
+            deadline: Instant::now() + Duration::from_secs(30),
+        }
+    }
+
+    /// Dot P3: claim-first at the production dispatch gate.
+    /// The shutdown driver claims cancel in the admission ->
+    /// enqueue window; the gate must refuse dispatch (handler
+    /// never runs), the pipeline's host-side settlement returns
+    /// the physical unit (capacity recovered, proven by a fresh
+    /// admission at bound 1), and dispatch-first work stays
+    /// charged until the worker terminal ack.
+    #[tokio::test]
+    async fn claim_first_gate_refusal_recovers_capacity_dispatch_first_charged_until_ack() {
+        let mut engine = QuickJsEngine::spawn(
+            q_engine_quickjs::QuickJsConfig::default(),
+            tokio::runtime::Handle::current(),
+            Arc::new(q_engine_quickjs::IdentityMapper),
+        );
+        engine
+            .load(
+                "async function test_slow(ctx) { await ctx.native.timer.delay(30000); return { ok: true }; }",
+                None,
+                q_engine::EngineLoadPlan::Legacy {
+                    expected_handlers: std::collections::BTreeMap::from([(
+                        "test.slow".to_string(),
+                        String::new(),
+                    )]),
+                },
+            )
+            .expect("load bundle");
+        // Physical bound 1: capacity recovery is observable.
+        let health = MultiEngineHealth::new(vec![engine.health()], 1);
+        let ownership = q_capabilities::InvocationOwnership::with_workers(1, 16);
+        let engine = Mutex::new(engine);
+        let handler_calls =
+            |engine: &Mutex<QuickJsEngine>| engine.lock().unwrap().stats().handler_calls;
+        assert_eq!(handler_calls(&engine), 0);
+
+        // Claim-first: admit + track + start, driver claims
+        // cancel before the gate, gate refuses.
+        let admission = health.admit(1, false).expect("admit 1");
+        let owner = admission.owner();
+        ownership.track_owned(owner).expect("track 1");
+        health.start_admission(&admission, false).expect("start 1");
+        assert!(
+            ownership.claim_cancel_on(1, owner.identity.worker_index),
+            "driver claims pre-dispatch"
+        );
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(
+            !dispatch_through_gate(&ownership, owner, &engine, spec(1), tx),
+            "claim-first invocation must not dispatch"
+        );
+        // Pipeline refusal settlement (typed 503 draining path):
+        // never dispatched, so no worker ack is owed.
+        let _ = ownership.settle_terminal_as(owner, q_capabilities::TerminalOutcome::Cancelled);
+        let _ = admission.settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
+        let _ = admission.try_publish();
+        admission.acknowledge_terminal();
+        assert_eq!(handler_calls(&engine), 0, "handler must not run");
+        let ledger = health.ledger();
+        assert_eq!(
+            (ledger.live, ledger.reserved),
+            (0, 0),
+            "physical capacity recovered host-side"
+        );
+
+        // Dispatch-first at the recovered bound: charged until
+        // the worker terminal ack, not released by settlement.
+        let admission = health.admit(2, false).expect("admit 2 at recovered bound");
+        let owner = admission.owner();
+        ownership.track_owned(owner).expect("track 2");
+        health.start_admission(&admission, false).expect("start 2");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(
+            dispatch_through_gate(&ownership, owner, &engine, spec(2), tx),
+            "dispatch-first commits"
+        );
+        // Wait until the handler is actually running.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while handler_calls(&engine) == 0 {
+            assert!(Instant::now() < deadline, "handler never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(health.ledger().live, 1, "dispatched work is charged");
+        // Post-dispatch claim delivers (pipeline claims before
+        // settlement); logical settlement alone does not release.
+        assert!(
+            ownership.claim_cancel_on(2, owner.identity.worker_index),
+            "post-dispatch claim delivers"
+        );
+        let _ = ownership.settle_terminal_as(owner, q_capabilities::TerminalOutcome::Cancelled);
+        let _ = admission.settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
+        assert_eq!(
+            health.ledger().live,
+            1,
+            "still charged until worker terminal ack"
+        );
+        // Cancel reaches the pending record; ack releases.
+        health.cancel_worker(owner.identity.worker_index, 2);
+        let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+        admission.acknowledge_terminal();
+        let ledger = health.ledger();
+        assert_eq!((ledger.live, ledger.reserved), (0, 0), "ack releases");
+        engine.lock().unwrap().shutdown();
     }
 }
