@@ -432,9 +432,25 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             tokio::sync::watch::channel(None::<q_capabilities::ShutdownPlan>);
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None::<Instant>);
 
+        // Health + drain gate exist BEFORE the signal task so the
+        // signal handler itself can linearize drain (coordinator
+        // latch + gate flip) BEFORE notifying the HTTP host.
+        // Otherwise the host stops accepting while keep-alive
+        // requests could still admit until the drain driver task
+        // happened to be scheduled.
+        let health = Arc::new(serve::MultiEngineHealth::with_drain_config(
+            engines.iter().map(|e| e.health()).collect(),
+            // Aggregate physical bound: per-engine slot capacity x fleet.
+            (limits.max_queue.max(1) as u64).saturating_mul(startup_workers.max(1) as u64),
+            drain_config,
+        ));
+        let drain_gate = Arc::new(q_capabilities::DrainGate::new());
+
         // SIGTERM/SIGINT → graceful shutdown (RUN-008)
         let sig_plan_tx = _plan_tx.clone();
         let sig_tx = _shutdown_tx.clone();
+        let sig_health = Arc::clone(&health);
+        let sig_drain_gate = Arc::clone(&drain_gate);
         tokio::spawn(async move {
             #[cfg(unix)]
             {
@@ -448,6 +464,13 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 }
             }
             let plan = q_capabilities::ShutdownPlan::start_now(drain_config);
+            // Linearize drain BEFORE any shutdown notification:
+            // coordinator admission/readiness and the drain gate
+            // refuse new work from this instant, in this task, not
+            // whenever the drain driver is next scheduled. Only
+            // then publish the plan and notify the HTTP host.
+            sig_health.begin_drain(plan);
+            sig_drain_gate.begin();
             let _ = sig_plan_tx.send(Some(plan));
             let _ = sig_tx.send(Some(plan.force_at()));
         });
@@ -484,12 +507,6 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         });
         println!("{startup_line}");
 
-        let health = serve::MultiEngineHealth::with_drain_config(
-            engines.iter().map(|e| e.health()).collect(),
-            // Aggregate physical bound: per-engine slot capacity x fleet.
-            (limits.max_queue.max(1) as u64).saturating_mul(startup_workers.max(1) as u64),
-            drain_config,
-        );
         // Dense schema vector indexed by SchemaId (verification guarantees the
         // manifest is dense and complete whenever the pack carries schemas)
         let schema_vector: Vec<q_schema_runtime::SchemaIr> =
@@ -566,7 +583,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // so each invocation binds to its owning worker index.
             ownership: q_capabilities::InvocationOwnership::with_workers(startup_workers, 65_536),
             // M3-007-B: starts Serving; flipped once by the signal task below.
-            drain_gate: q_capabilities::DrainGate::new(),
+            drain_gate,
             // M3-008-C: per-reason load-shed counters, rendered in the
             // shutdown report.
             load_shed: q_capabilities::LoadShedCounters::new(),
@@ -610,8 +627,12 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     return;
                 }
             };
+            // Idempotent: the signal task already linearized
+            // drain before notifying the host; this driver only
+            // walks the plan boundaries and logs drain.begin once.
             drain_state.health.begin_drain(plan);
-            if drain_state.drain_gate.begin() {
+            {
+                drain_state.drain_gate.begin();
                 let ownership = drain_state.ownership.stats();
                 println!(
                     "{}",

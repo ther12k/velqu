@@ -640,12 +640,14 @@ impl IntegrityCauseScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevalidationProof {
     ArtifactIdentity {
+        coordinator_id: u64,
         latch_epoch: u64,
         generation_set: [u64; 5],
         artifact_reverified: bool,
         generations_replaced_self_checked: bool,
     },
     SharedRegistry {
+        coordinator_id: u64,
         latch_epoch: u64,
         generation_set: [u64; 5],
         registry_rebuilt_checksum_verified: bool,
@@ -653,12 +655,14 @@ pub enum RevalidationProof {
         generations_replaced_self_checked: bool,
     },
     OwnershipTracking {
+        coordinator_id: u64,
         latch_epoch: u64,
         generation_set: [u64; 5],
         root_cause_fixed: bool,
         ownership_audit_passed: bool,
     },
     HostBug {
+        coordinator_id: u64,
         latch_epoch: u64,
         generation_set: [u64; 5],
         patched_build_attested: bool,
@@ -682,28 +686,32 @@ impl RevalidationProof {
     /// `(epoch, generation_set)` where the set is indexed by
     /// [`IntegrityCauseScope::index`] (0 = scope not latched).
     /// `Unknown` carries none: it fails closed first.
-    pub fn latch_binding(self) -> Option<(u64, [u64; 5])> {
+    pub fn latch_binding(self) -> Option<(u64, u64, [u64; 5])> {
         match self {
             RevalidationProof::ArtifactIdentity {
+                coordinator_id,
                 latch_epoch,
                 generation_set,
                 ..
             }
             | RevalidationProof::SharedRegistry {
+                coordinator_id,
                 latch_epoch,
                 generation_set,
                 ..
             }
             | RevalidationProof::OwnershipTracking {
+                coordinator_id,
                 latch_epoch,
                 generation_set,
                 ..
             }
             | RevalidationProof::HostBug {
+                coordinator_id,
                 latch_epoch,
                 generation_set,
                 ..
-            } => Some((latch_epoch, generation_set)),
+            } => Some((coordinator_id, latch_epoch, generation_set)),
             RevalidationProof::Unknown => None,
         }
     }
@@ -713,12 +721,14 @@ impl RevalidationProof {
             // `latch_epoch`/`generation_set` are the incident binding,
             // already checked exactly before completeness is consulted.
             RevalidationProof::ArtifactIdentity {
+                coordinator_id: _,
                 latch_epoch: _,
                 generation_set: _,
                 artifact_reverified,
                 generations_replaced_self_checked,
             } => artifact_reverified && generations_replaced_self_checked,
             RevalidationProof::SharedRegistry {
+                coordinator_id: _,
                 latch_epoch: _,
                 generation_set: _,
                 registry_rebuilt_checksum_verified,
@@ -806,6 +816,12 @@ pub struct LatchedCauseSnapshot {
 /// latch cannot be retracted and are not counted affected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrityLatchSnapshot {
+    /// Unique identity of the coordinator instance that minted
+    /// this latch. Epoch/generation counters restart per
+    /// instance, so proof must bind this id too — proof produced
+    /// against another coordinator (even with identical epoch and
+    /// generation set) is stale here.
+    pub coordinator_id: u64,
     /// Latch episode identity: minted when the latch goes from clear
     /// to latched, never reused in-process. Revalidation proof binds
     /// this epoch together with the generation set below.
@@ -937,6 +953,7 @@ enum SettleKind {
 }
 
 struct CoordinatorInner {
+    coordinator_id: u64,
     slots: Vec<std::sync::Arc<WorkerSlot>>,
     cursor: usize,
     drain_config: DrainConfig,
@@ -1210,6 +1227,7 @@ impl CoordinatorInner {
         self.integrity_latch
             .as_ref()
             .map(|l| IntegrityLatchSnapshot {
+                coordinator_id: self.coordinator_id,
                 epoch: l.epoch,
                 causes: l.causes.iter().map(|c| c.scope).collect(),
                 cause_generations: l.causes.clone(),
@@ -1234,7 +1252,31 @@ pub struct AdmissionCoordinator {
     inner: std::sync::Arc<Mutex<CoordinatorInner>>,
 }
 
+/// Mint a process-unique coordinator identity. Never 0, never
+/// reused; saturates fail-closed (panics rather than reissuing an
+/// id another instance's proof could bind).
+fn mint_coordinator_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            if n == u64::MAX {
+                None
+            } else {
+                Some(n + 1)
+            }
+        })
+        .expect("coordinator identity space exhausted");
+    id
+}
+
 impl AdmissionCoordinator {
+    /// This instance's unique identity, bound into revalidation
+    /// proof (see `IntegrityLatchSnapshot::coordinator_id`).
+    pub fn coordinator_id(&self) -> u64 {
+        self.inner.lock().unwrap().coordinator_id
+    }
+
     /// Fleet of `worker_count` initialized (Ready, generation 0)
     /// workers with aggregate physical bound `bound`. A zero bound
     /// admits nothing (fail-closed, physical-capacity).
@@ -1254,6 +1296,7 @@ impl AdmissionCoordinator {
             .collect();
         AdmissionCoordinator {
             inner: std::sync::Arc::new(Mutex::new(CoordinatorInner {
+                coordinator_id: mint_coordinator_id(),
                 slots,
                 cursor: 0,
                 drain_config,
@@ -1639,8 +1682,9 @@ impl AdmissionCoordinator {
             // u64::MAX is the saturation sentinel: never a valid
             // binding, so exhausted counters fail closed rather
             // than letting a stale proof match a repeated value.
-            Some((epoch, generation_set))
-                if epoch != u64::MAX
+            Some((coordinator_id, epoch, generation_set))
+                if coordinator_id == g.coordinator_id
+                    && epoch != u64::MAX
                     && !current_set.contains(&u64::MAX)
                     && epoch == latch.epoch
                     && generation_set == current_set => {}
@@ -3087,6 +3131,8 @@ mod tests {
             .revalidate_shared_integrity_at(
                 RevalidationProof::SharedRegistry {
                     latch_epoch: latch.epoch,
+
+                    coordinator_id: latch.coordinator_id,
                     generation_set: latch.generation_set(),
                     registry_rebuilt_checksum_verified: true,
                     cross_worker_consistency_verified: true,
@@ -3131,6 +3177,8 @@ mod tests {
         c.revalidate_shared_integrity_at(
             RevalidationProof::ArtifactIdentity {
                 latch_epoch: latch.epoch,
+
+                coordinator_id: latch.coordinator_id,
                 generation_set: latch.generation_set(),
                 artifact_reverified: true,
                 generations_replaced_self_checked: true,
@@ -3155,6 +3203,8 @@ mod tests {
         );
         let artifact_proof = RevalidationProof::ArtifactIdentity {
             latch_epoch: latch.epoch,
+
+            coordinator_id: latch.coordinator_id,
             generation_set: latch.generation_set(),
             artifact_reverified: true,
             generations_replaced_self_checked: true,
@@ -3168,6 +3218,8 @@ mod tests {
             c.revalidate_shared_integrity_at(
                 RevalidationProof::OwnershipTracking {
                     latch_epoch: latch.epoch,
+
+                    coordinator_id: latch.coordinator_id,
                     generation_set: latch.generation_set(),
                     root_cause_fixed: true,
                     ownership_audit_passed: true,
@@ -3197,6 +3249,8 @@ mod tests {
             c.revalidate_shared_integrity_at(
                 RevalidationProof::SharedRegistry {
                     latch_epoch: latch.epoch,
+
+                    coordinator_id: latch.coordinator_id,
                     generation_set: latch.generation_set(),
                     registry_rebuilt_checksum_verified: true,
                     cross_worker_consistency_verified: true,
@@ -3211,6 +3265,8 @@ mod tests {
             c.revalidate_shared_integrity_at(
                 RevalidationProof::ArtifactIdentity {
                     latch_epoch: latch.epoch,
+
+                    coordinator_id: latch.coordinator_id,
                     generation_set: latch.generation_set(),
                     artifact_reverified: true,
                     generations_replaced_self_checked: false,
@@ -3224,6 +3280,8 @@ mod tests {
             c.revalidate_shared_integrity_at(
                 RevalidationProof::ArtifactIdentity {
                     latch_epoch: latch.epoch,
+
+                    coordinator_id: latch.coordinator_id,
                     generation_set: latch.generation_set(),
                     artifact_reverified: true,
                     generations_replaced_self_checked: true,
@@ -3239,6 +3297,8 @@ mod tests {
             c.revalidate_shared_integrity_at(
                 RevalidationProof::ArtifactIdentity {
                     latch_epoch: latch.epoch,
+
+                    coordinator_id: latch.coordinator_id,
                     generation_set: latch.generation_set(),
                     artifact_reverified: true,
                     generations_replaced_self_checked: true,
@@ -3256,6 +3316,8 @@ mod tests {
             c.revalidate_shared_integrity_at(
                 RevalidationProof::ArtifactIdentity {
                     latch_epoch: latch.epoch,
+
+                    coordinator_id: latch.coordinator_id,
                     generation_set: latch.generation_set(),
                     artifact_reverified: true,
                     generations_replaced_self_checked: true,
@@ -3275,6 +3337,7 @@ mod tests {
                 IntegrityCauseScope::HostBug,
                 RevalidationProof::HostBug {
                     latch_epoch: 1,
+                    coordinator_id: c.coordinator_id(),
                     generation_set: [0, 0, 0, 1, 0],
                     patched_build_attested: true,
                     regression_self_check_passed: true,
@@ -3310,6 +3373,8 @@ mod tests {
             c.revalidate_shared_integrity_at(
                 RevalidationProof::ArtifactIdentity {
                     latch_epoch: latch.epoch,
+
+                    coordinator_id: latch.coordinator_id,
                     generation_set: latch.generation_set(),
                     artifact_reverified: true,
                     generations_replaced_self_checked: true,
@@ -3333,6 +3398,7 @@ mod tests {
                     // monotonic epoch: proof must bind the CURRENT
                     // epoch + set, not the pre-clear ones.
                     latch_epoch: c.integrity_latch().unwrap().epoch,
+                    coordinator_id: c.coordinator_id(),
                     generation_set: c.integrity_latch().unwrap().generation_set(),
                     registry_rebuilt_checksum_verified: true,
                     cross_worker_consistency_verified: true,
@@ -3356,6 +3422,8 @@ mod tests {
             c.latch_shared_integrity_at(IntegrityCauseScope::ArtifactIdentity, "pack v1", 0);
         let stale_proof = RevalidationProof::ArtifactIdentity {
             latch_epoch: first.epoch,
+
+            coordinator_id: first.coordinator_id,
             generation_set: first.generation_set(),
             artifact_reverified: true,
             generations_replaced_self_checked: true,
@@ -3383,6 +3451,8 @@ mod tests {
             c.revalidate_shared_integrity_at(
                 RevalidationProof::ArtifactIdentity {
                     latch_epoch: second.epoch,
+
+                    coordinator_id: second.coordinator_id,
                     generation_set: second.generation_set(),
                     artifact_reverified: true,
                     generations_replaced_self_checked: true,
@@ -3404,6 +3474,8 @@ mod tests {
         let first = c.latch_shared_integrity_at(IntegrityCauseScope::SharedRegistry, "registry", 0);
         let old_proof = RevalidationProof::SharedRegistry {
             latch_epoch: first.epoch,
+
+            coordinator_id: first.coordinator_id,
             generation_set: first.generation_set(),
             registry_rebuilt_checksum_verified: true,
             cross_worker_consistency_verified: true,
@@ -3442,6 +3514,8 @@ mod tests {
         c.revalidate_shared_integrity_at(
             RevalidationProof::ArtifactIdentity {
                 latch_epoch: latch.epoch,
+
+                coordinator_id: latch.coordinator_id,
                 generation_set: latch.generation_set(),
                 artifact_reverified: true,
                 generations_replaced_self_checked: true,
@@ -3521,6 +3595,8 @@ mod tests {
         let first = c.latch_shared_integrity_at(IntegrityCauseScope::ArtifactIdentity, "pack", 0);
         let stale_proof = RevalidationProof::ArtifactIdentity {
             latch_epoch: first.epoch,
+
+            coordinator_id: first.coordinator_id,
             generation_set: first.generation_set(),
             artifact_reverified: true,
             generations_replaced_self_checked: true,
@@ -3531,6 +3607,8 @@ mod tests {
             .revalidate_shared_integrity_at(
                 RevalidationProof::SharedRegistry {
                     latch_epoch: both.epoch,
+
+                    coordinator_id: both.coordinator_id,
                     generation_set: both.generation_set(),
                     registry_rebuilt_checksum_verified: true,
                     cross_worker_consistency_verified: true,
@@ -3559,6 +3637,8 @@ mod tests {
         c.revalidate_shared_integrity_at(
             RevalidationProof::ArtifactIdentity {
                 latch_epoch: now.epoch,
+
+                coordinator_id: now.coordinator_id,
                 generation_set: now.generation_set(),
                 artifact_reverified: true,
                 generations_replaced_self_checked: true,
@@ -3568,6 +3648,39 @@ mod tests {
         )
         .unwrap();
         assert!(!c.is_shared_integrity_latched());
+    }
+
+    #[test]
+    fn proof_from_other_coordinator_instance_rejected() {
+        // Epoch/generation counters restart per instance: two
+        // coordinators latched identically produce identical
+        // epoch + generation set. Only the unique coordinator
+        // identity distinguishes them — proof minted against one
+        // must not clear the other's latch.
+        let a = AdmissionCoordinator::new(1, 10);
+        let b = AdmissionCoordinator::new(1, 10);
+        assert_ne!(a.coordinator_id(), b.coordinator_id());
+        let latch_a = a.latch_shared_integrity_at(IntegrityCauseScope::ArtifactIdentity, "pack", 0);
+        let latch_b = b.latch_shared_integrity_at(IntegrityCauseScope::ArtifactIdentity, "pack", 0);
+        assert_eq!(latch_a.epoch, latch_b.epoch);
+        assert_eq!(latch_a.generation_set(), latch_b.generation_set());
+        assert_ne!(latch_a.coordinator_id, latch_b.coordinator_id);
+        let proof_a = RevalidationProof::ArtifactIdentity {
+            coordinator_id: latch_a.coordinator_id,
+            latch_epoch: latch_a.epoch,
+            generation_set: latch_a.generation_set(),
+            artifact_reverified: true,
+            generations_replaced_self_checked: true,
+        };
+        assert_eq!(
+            b.revalidate_shared_integrity_at(proof_a, true, 10),
+            Err(RevalidationError::StaleProof),
+            "cross-instance proof must not clear this latch"
+        );
+        assert!(b.is_shared_integrity_latched());
+        // The same proof still clears its own coordinator.
+        a.revalidate_shared_integrity_at(proof_a, true, 10).unwrap();
+        assert!(!a.is_shared_integrity_latched());
     }
 
     #[test]

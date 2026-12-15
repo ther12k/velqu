@@ -642,7 +642,7 @@ pub struct ServeState {
     /// engine for serverless profile; N independent engines for service:N.
     pub engines: Vec<Mutex<QuickJsEngine>>,
     /// #1423: multi-engine health aggregator.
-    pub health: MultiEngineHealth,
+    pub health: Arc<MultiEngineHealth>,
     /// BETA-006-C: linked Postgres pool dialer, if the pack requires
     /// `runtime:postgres` and the runtime configured it. Absent -> the
     /// pools snapshot reports unlinked (zero-cost posture).
@@ -663,7 +663,7 @@ pub struct ServeState {
     pub ownership: q_capabilities::InvocationOwnership,
     /// M3-007-B: the admission drain gate — flips once when the shutdown
     /// signal fires; dynamic admission is refused from that instant.
-    pub drain_gate: q_capabilities::DrainGate,
+    pub drain_gate: Arc<q_capabilities::DrainGate>,
     /// M3-008-C: load-shed reason counters — every refusal the runtime
     /// hands a client is recorded by its closed-set kind.
     pub load_shed: q_capabilities::LoadShedCounters,
