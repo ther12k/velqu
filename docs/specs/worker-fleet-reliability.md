@@ -324,12 +324,18 @@ linearization covers the shared-integrity latch (B5): work
 started before the latch but not yet dispatched settles typed
 `SharedIntegrityFailure` at the dispatch gate and never
 executes on the untrusted fleet. The gate fences on the
-record's durable `SuppressedUntrusted` disposition stamped at
-latch time, not only on the latch still being set: a clearable
-latch validly revalidated before that admission's first
-dispatch does not resurrect it (result suppression alone would
-not prevent handler side effects), while fresh admissions
-bound after reopen dispatch normally. Finally, shutdown signals are consumed by a dedicated OS
+record's durable disposition stamped at latch time, not only on
+the latch still being set: a clearable latch validly
+revalidated before that admission's first dispatch does not
+resurrect it (result suppression alone would not prevent
+handler side effects), while fresh admissions bound after
+reopen dispatch normally. Only `Unpublished` delivery may
+dispatch: a record abandoned before the latch keeps `Abandoned`
+delivery across it, so the latch additionally stamps a durable
+integrity taint on every unsettled record, and tainted work
+refuses typed `SharedIntegrityFailure` forever. The dispatch
+outcome is typed, so an integrity refusal is labelled
+`503 shared-integrity`, never misreported as draining. Finally, shutdown signals are consumed by a dedicated OS
 thread (`sigwait`; SIGTERM/SIGINT are blocked in `run()` before
 any worker thread exists, so all threads inherit the mask, and
 the sigwait thread itself is spawned at the top of `run()`,
@@ -530,7 +536,12 @@ not rewrite already-due force-settlement (queued work settles
 forced `Cancelled`, counted aborted, exactly as a poll at that
 instant would have done). Then: new admission rejected
 (`shared-integrity`); remaining queued invocations settle typed
-failure; in-flight aborted/interrupted per B3;
+failure; in-flight aborted/interrupted per B3 — the runtime
+latch entry point requests the lock-free QuickJS interrupt at
+the latch instant on every worker and delivers exactly one
+cancel per in-flight invocation through the ownership claim
+gate (suppression alone does not stop execution; physical
+units stay charged until worker terminal ack);
 results whose publication has not linearized before the latch are
 suppressed as untrusted (R1: committed terminal outcome unchanged,
 delivery recorded `suppressed_untrusted`, never resurrected by

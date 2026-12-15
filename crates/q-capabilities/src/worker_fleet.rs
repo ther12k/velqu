@@ -908,6 +908,30 @@ impl PublicationDecision {
     }
 }
 
+/// Typed outcome of the dispatch gate (`Admission::dispatch_if_live`):
+/// the caller must label a refusal by its actual reason (Astra P2) —
+/// a shared-integrity refusal is `503 shared-integrity`, never
+/// misreported as draining.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchOutcome {
+    /// The enqueue closure ran exactly once.
+    Dispatched,
+    /// Refused by the shared-integrity fence (latched, suppressed,
+    /// or integrity-tainted record); settled typed
+    /// `SharedIntegrityFailure` under the coordinator lock.
+    RefusedSharedIntegrity,
+    /// Refused because the admission is no longer live dispatchable
+    /// work (terminal, drain-forced, acked, never started, or its
+    /// delivery already finalized — only `Unpublished` may dispatch).
+    RefusedNotLive,
+}
+
+impl DispatchOutcome {
+    pub fn is_dispatched(self) -> bool {
+        matches!(self, DispatchOutcome::Dispatched)
+    }
+}
+
 /// One invocation's coordinator record snapshot: terminal outcome
 /// and delivery are separate facts (spec R1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -934,6 +958,14 @@ struct InvocationRecord {
     drain_forced: bool,
     interrupt_requested: bool,
     pending_at_drain: bool,
+    /// Stamped by a shared-integrity latch that linearized while
+    /// this invocation was unsettled, whatever its delivery
+    /// state then was (Astra P2): a record already `Abandoned`
+    /// before the latch is not rewritten to
+    /// `SuppressedUntrusted`, so the delivery state alone cannot
+    /// fence its first dispatch after a valid reopen. This flag
+    /// is never cleared.
+    integrity_tainted: bool,
 }
 
 struct LatchRecord {
@@ -1812,6 +1844,14 @@ impl AdmissionCoordinator {
         }
         let mut affected = 0u64;
         for record in g.records.values_mut() {
+            // Taint every unsettled record, including one already
+            // `Abandoned` (Astra P2): abandonment is not rewritten
+            // to suppression, but its first dispatch after a valid
+            // reopen must still be fenced — the handler must never
+            // run for work bound before the latch.
+            if record.terminal.is_none() {
+                record.integrity_tainted = true;
+            }
             if record.delivery == DeliveryState::Unpublished {
                 record.delivery = DeliveryState::SuppressedUntrusted;
                 affected = affected.saturating_add(1);
@@ -1832,6 +1872,25 @@ impl AdmissionCoordinator {
 
     pub fn integrity_latch(&self) -> Option<IntegrityLatchSnapshot> {
         self.inner.lock().unwrap().latch_snapshot()
+    }
+
+    /// Started, unsettled, unacked invocations as
+    /// `(invocation_id, worker_index)` — the in-flight set a
+    /// shared-integrity latch must interrupt/cancel (spec B5:
+    /// suppression alone does not stop execution). Snapshot
+    /// under the coordinator lock; work settling after the
+    /// snapshot linearizes its own outcome and a late cancel
+    /// against it is a harmless tombstone at the worker.
+    pub fn in_flight_invocations(&self) -> Vec<(u64, usize)> {
+        let g = self.inner.lock().unwrap();
+        let mut all: Vec<(u64, usize)> = g
+            .records
+            .values()
+            .filter(|r| r.started && r.terminal.is_none() && !r.physical_acked)
+            .map(|r| (r.owner.invocation_id, r.owner.identity.worker_index))
+            .collect();
+        all.sort_unstable();
+        all
     }
 
     pub fn is_shared_integrity_latched(&self) -> bool {
@@ -2192,6 +2251,7 @@ impl AdmissionCoordinator {
                 drain_forced: false,
                 interrupt_requested: false,
                 pending_at_drain: false,
+                integrity_tainted: false,
             },
         );
         Ok(Admission {
@@ -2391,32 +2451,47 @@ impl Admission {
     /// lock; the caller's gate-refusal settlement then observes
     /// the committed outcome and only releases the physical
     /// unit. Logical/physical accounting is unchanged.
-    pub fn dispatch_if_live<F: FnOnce()>(&self, dispatch: F) -> bool {
+    ///
+    /// Only `DeliveryState::Unpublished` may dispatch (Astra P2):
+    /// a record abandoned before the latch keeps `Abandoned`
+    /// delivery across it, so a suppressed-only fence let
+    /// `start -> abandon_delivery -> latch -> reopen -> dispatch`
+    /// execute the handler. The latch therefore also stamps a
+    /// durable `integrity_tainted` flag on every unsettled
+    /// record; tainted work refuses typed shared-integrity
+    /// forever, and any other finalized delivery refuses as
+    /// not-live (caller already gone — dispatching would run
+    /// side effects nobody awaits).
+    pub fn dispatch_if_live<F: FnOnce()>(&self, dispatch: F) -> DispatchOutcome {
         let mut g = self.inner.lock().unwrap();
         let now = g.now_ns();
         g.advance_drain_locked(now);
-        let (live, suppressed_untrusted) =
-            g.records
-                .get(&self.admission_id)
-                .map_or((false, false), |r| {
-                    (
-                        r.started && !r.physical_acked && r.terminal.is_none() && !r.drain_forced,
-                        r.delivery == DeliveryState::SuppressedUntrusted,
-                    )
-                });
-        if !live {
-            return false;
+        let Some(record) = g.records.get(&self.admission_id) else {
+            return DispatchOutcome::RefusedNotLive;
+        };
+        if !record.started
+            || record.physical_acked
+            || record.terminal.is_some()
+            || record.drain_forced
+        {
+            return DispatchOutcome::RefusedNotLive;
         }
-        if g.latched() || suppressed_untrusted {
+        if g.latched()
+            || record.integrity_tainted
+            || record.delivery == DeliveryState::SuppressedUntrusted
+        {
             let _ = g.settle_record_locked(
                 self.admission_id,
                 TerminalOutcome::SharedIntegrityFailure,
                 SettleKind::Aborted,
             );
-            return false;
+            return DispatchOutcome::RefusedSharedIntegrity;
+        }
+        if record.delivery != DeliveryState::Unpublished {
+            return DispatchOutcome::RefusedNotLive;
         }
         dispatch();
-        true
+        DispatchOutcome::Dispatched
     }
 
     /// Caller is abandoning before the worker terminal ack
@@ -3361,8 +3436,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         c.begin_drain_at_instant(std::time::Instant::now() - std::time::Duration::from_millis(10));
         let mut enqueued = false;
-        assert!(
-            !a.dispatch_if_live(|| enqueued = true),
+        assert_eq!(
+            a.dispatch_if_live(|| enqueued = true),
+            DispatchOutcome::RefusedNotLive,
             "force-settled admission must not dispatch"
         );
         assert!(!enqueued, "enqueue closure must not run");
@@ -3376,7 +3452,10 @@ mod tests {
         let a2 = c2.admit(2).unwrap();
         assert_eq!(a2.start(), Ok(()));
         let mut enqueued2 = false;
-        assert!(a2.dispatch_if_live(|| enqueued2 = true));
+        assert_eq!(
+            a2.dispatch_if_live(|| enqueued2 = true),
+            DispatchOutcome::Dispatched
+        );
         assert!(enqueued2);
     }
 
@@ -3393,8 +3472,9 @@ mod tests {
         assert_eq!(a.start(), Ok(()));
         c.latch_shared_integrity(IntegrityCauseScope::Unknown, "test latch");
         let mut enqueued = false;
-        assert!(
-            !a.dispatch_if_live(|| enqueued = true),
+        assert_eq!(
+            a.dispatch_if_live(|| enqueued = true),
+            DispatchOutcome::RefusedSharedIntegrity,
             "latched fleet must not dispatch started work"
         );
         assert!(!enqueued, "enqueue closure must not run");
@@ -3457,8 +3537,9 @@ mod tests {
         );
         assert!(!c.is_shared_integrity_latched(), "reopen is real");
         let mut enqueued = false;
-        assert!(
-            !a.dispatch_if_live(|| enqueued = true),
+        assert_eq!(
+            a.dispatch_if_live(|| enqueued = true),
+            DispatchOutcome::RefusedSharedIntegrity,
             "pre-latch admission must not dispatch after reopen"
         );
         assert!(!enqueued, "enqueue closure must not run");
@@ -3481,8 +3562,9 @@ mod tests {
         let b = c.admit(2).unwrap();
         assert_eq!(b.start(), Ok(()));
         let mut enqueued_b = false;
-        assert!(
+        assert_eq!(
             b.dispatch_if_live(|| enqueued_b = true),
+            DispatchOutcome::Dispatched,
             "fresh post-reopen admission dispatches"
         );
         assert!(enqueued_b);
@@ -3493,6 +3575,73 @@ mod tests {
         assert_eq!(b.try_publish(), PublicationDecision::Delivered);
         b.acknowledge_terminal();
         assert_eq!(c.ledger().live, 0);
+    }
+
+    #[test]
+    fn dispatch_after_abandon_latch_reopen_still_refuses() {
+        // Astra P2: start -> abandon_delivery -> latch -> reopen
+        // -> first dispatch. Abandonment finalizes delivery as
+        // `Abandoned` BEFORE the latch, so the latch never stamps
+        // `SuppressedUntrusted` on this record; a fence on that
+        // state alone (plus the now-cleared latch) let the
+        // handler execute after reopen. Only `Unpublished` may
+        // dispatch, and the latch's durable taint makes the
+        // refusal typed shared-integrity.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        a.abandon_delivery();
+        assert_eq!(a.snapshot().unwrap().delivery, DeliveryState::Abandoned);
+        let latch =
+            c.latch_shared_integrity_at(IntegrityCauseScope::SharedRegistry, "registry", 10);
+        assert_eq!(
+            a.snapshot().unwrap().delivery,
+            DeliveryState::Abandoned,
+            "latch does not rewrite abandonment"
+        );
+        let outcome = c
+            .revalidate_shared_integrity_at(
+                RevalidationProof::SharedRegistry {
+                    latch_epoch: latch.epoch,
+                    coordinator_id: latch.coordinator_id,
+                    generation_set: latch.generation_set(),
+                    registry_rebuilt_checksum_verified: true,
+                    cross_worker_consistency_verified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+                60,
+            )
+            .unwrap();
+        assert!(matches!(outcome, RevalidationOutcome::Reopened { .. }));
+        assert!(!c.is_shared_integrity_latched(), "reopen is real");
+        let mut enqueued = false;
+        assert_eq!(
+            a.dispatch_if_live(|| enqueued = true),
+            DispatchOutcome::RefusedSharedIntegrity,
+            "abandoned pre-latch admission must not dispatch after reopen"
+        );
+        assert!(!enqueued, "enqueue closure must not run");
+        let record = a.snapshot().unwrap();
+        assert_eq!(
+            record.terminal,
+            Some(TerminalOutcome::SharedIntegrityFailure)
+        );
+        a.acknowledge_terminal();
+        assert_eq!(c.ledger().live, 0, "capacity recovered exactly once");
+        assert_eq!(a.snapshot(), None, "acked + final delivery cleans up");
+
+        // Abandoned without any latch also never dispatches
+        // (caller gone), refused as not-live.
+        let b = c.admit(2).unwrap();
+        assert_eq!(b.start(), Ok(()));
+        b.abandon_delivery();
+        let mut enqueued_b = false;
+        assert_eq!(
+            b.dispatch_if_live(|| enqueued_b = true),
+            DispatchOutcome::RefusedNotLive
+        );
+        assert!(!enqueued_b);
     }
 
     #[test]
