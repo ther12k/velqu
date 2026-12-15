@@ -27,8 +27,12 @@
 # exactly, #1426. The mask is lossless/textual and runs only on a
 # strictly decoded UTF-8 problem body: every other member is preserved
 # byte-for-byte, including numbers JS cannot represent. A problem body
-# that is not valid UTF-8, or any body declaring a non-UTF-8 charset, is
-# INCONCLUSIVE (unsupported encoding, fail-closed) — bodies are never
+# that is not valid UTF-8, any body declaring a non-UTF-8 charset, or a
+# Content-Type whose charset is ambiguous/conflicting/malformed
+# (duplicate charset, unterminated quoted-string, valueless parameter;
+# quoted-string parameters are parsed as quoted-strings, so ";" or a
+# fake charset= inside quotes is data, not syntax) is INCONCLUSIVE
+# (unsupported/ambiguous encoding, fail-closed) — bodies are never
 # lossy-decoded for comparison, so distinct invalid byte sequences can
 # never collapse into equality.)
 # Manifests must otherwise avoid per-instance volatile fields (ids,
@@ -161,22 +165,86 @@ const mask = (ctype, body) => {
 // UTF-8 in a problem body is unsupported encoding => INCONCLUSIVE,
 // never a lossy comparison. Non-problem bodies need no decoding at all:
 // byte equality is exact for any encoding.
+// Content-Type parsing (Astra #1431 89): parameters are split on ";"
+// OUTSIDE quoted-strings only, quoted values are unescaped as
+// quoted-pairs, and anything ambiguous is fail-closed INCONCLUSIVE —
+// never a guessed charset. The old naive split(";") + last-charset-wins
+// false-PASSed e.g. charset="utf-8;foo" (split truncated it to utf-8)
+// and charset=utf-16; charset=utf-8 (the conflicting first charset was
+// silently overwritten). Duplicate charset (even identical), a charset
+// with no/empty/invalid value, an unterminated or malformed
+// quoted-string, a valueless parameter, or a malformed media type all
+// mark the header ambiguous; comparableBytes then refuses the body.
+// Metadata (status/ctype/Location) divergence still FAILs first.
 const parseCtype = (header) => {
-  const parts = (header ?? "").split(";");
+  if (header === null || header === undefined)
+    return { ctype: "", charset: null, ambiguous: false };
+  let ambiguous = false;
+  const parts = [];
+  let cur = "", inQuote = false;
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i];
+    if (inQuote && ch === "\\" && i + 1 < header.length) {
+      cur += ch + header[++i]; // quoted-pair: next char is data, not syntax
+      continue;
+    }
+    if (ch === "\"") inQuote = !inQuote;
+    if (ch === ";" && !inQuote) { parts.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  parts.push(cur);
+  if (inQuote) ambiguous = true; // unterminated quoted-string
+  const token = /^[!#$%&\x27*+\-.^_`|~0-9A-Za-z]+$/; // \x27 = apostrophe (bash quoting)
   const ctype = parts[0].trim().toLowerCase();
-  let charset = null;
+  const slash = ctype.indexOf("/");
+  if (ctype !== "" &&
+      (slash <= 0 || !token.test(ctype.slice(0, slash)) || !token.test(ctype.slice(slash + 1))))
+    ambiguous = true;
+  if (ctype === "" && header.trim() !== "") ambiguous = true;
+  // Whole-value quoted-string -> unescaped value, or null if malformed.
+  const unquote = (raw) => {
+    let out = "";
+    for (let i = 1; i < raw.length; i++) {
+      const ch = raw[i];
+      if (ch === "\\") {
+        if (i + 1 >= raw.length) return null;
+        out += raw[++i];
+      } else if (ch === "\"") {
+        return i === raw.length - 1 ? out : null; // trailing junk after close
+      } else if (ch < " " || ch === "\x7f") return null;
+      else out += ch;
+    }
+    return null; // never closed
+  };
+  let charset = null, charsetSeen = false;
   for (const p of parts.slice(1)) {
-    const eq = p.indexOf("=");
-    if (eq > 0 && p.slice(0, eq).trim().toLowerCase() === "charset") {
-      charset = p.slice(eq + 1).trim().replace(/^"|"$/g, "").toLowerCase();
+    const seg = p.trim();
+    const eq = seg.indexOf("=");
+    if (seg === "" || eq <= 0) { ambiguous = true; continue; }
+    const name = seg.slice(0, eq).trim().toLowerCase();
+    const rawVal = seg.slice(eq + 1).trim();
+    if (!token.test(name) || rawVal === "") { ambiguous = true; continue; }
+    let value;
+    if (rawVal.startsWith("\"")) {
+      value = unquote(rawVal);
+      if (value === null) { ambiguous = true; continue; }
+    } else if (/["\s\x00-\x1f\x7f]/.test(rawVal)) {
+      ambiguous = true; continue; // unquoted value must be one token-ish run
+    } else value = rawVal;
+    if (name === "charset") {
+      if (charsetSeen) ambiguous = true; // duplicate: conflicting or not, ambiguous
+      charsetSeen = true;
+      if (!token.test(value)) ambiguous = true; // empty/spaces/";" inside quotes
+      charset = value.toLowerCase();
     }
   }
-  return { ctype, charset };
+  return { ctype, charset, ambiguous };
 };
 const utf8Strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const utf8Encode = new TextEncoder();
 // Returns comparable bytes, or null for unsupported encoding.
-const comparableBytes = ({ ctype, charset, bytes }) => {
+const comparableBytes = ({ ctype, charset, ambiguous, bytes }) => {
+  if (ambiguous) return null;
   if (charset !== null && charset !== "utf-8" && charset !== "utf8") return null;
   if (ctype !== "application/problem+json") return bytes;
   let text;
@@ -197,9 +265,9 @@ const one = async (root, req) => {
     headers: { ...(req.body ? { "content-type": "application/json" } : {}), ...(req.headers ?? {}) },
     body: req.body ? JSON.stringify(req.body) : undefined,
   });
-  const { ctype, charset } = parseCtype(res.headers.get("content-type"));
+  const { ctype, charset, ambiguous } = parseCtype(res.headers.get("content-type"));
   return {
-    status: res.status, ctype, charset,
+    status: res.status, ctype, charset, ambiguous,
     location: res.headers.get("location"),
     bytes: new Uint8Array(await res.arrayBuffer()),
   };
@@ -237,7 +305,7 @@ for (let p = 1; p <= passes; p++) {
         console.error(`DIVERGENCE ${label}: ${fields.join("; ")} (body encoding unsupported, not compared)`);
         divergences++;
       } else {
-        console.error(`INCONCLUSIVE ${label}: unsupported encoding (baseline charset=${b.charset}, candidate charset=${c.charset}), body not strictly decodable UTF-8 problem JSON`);
+        console.error(`INCONCLUSIVE ${label}: unsupported/ambiguous encoding (baseline charset=${b.charset} ambiguous=${b.ambiguous}, candidate charset=${c.charset} ambiguous=${c.ambiguous}), body not strictly decodable UTF-8 problem JSON`);
         inconclusive++;
       }
       continue;

@@ -370,3 +370,98 @@ describe("canary-shadow redirect + metadata precedence (Astra #1431 89)", () => 
     expect(res.err).toContain("ctype application/problem+json vs application/json");
   });
 });
+
+describe("canary-shadow Content-Type quoted-string + charset ambiguity (Astra #1431 89)", () => {
+  // Naive split(";") + last-charset-wins false-PASSed ambiguous charsets:
+  // charset="utf-8;foo" truncated to utf-8, and a conflicting first
+  // charset was overwritten by a later utf-8. Quoted ";" / fake charset=
+  // inside quotes is data; duplicate/malformed charset is INCONCLUSIVE.
+  const problem = (inst: string) =>
+    `{"title":"Validation","status":422,"instance":"${inst}"}`;
+  const pair = (ctype: string) => [
+    stub(() => raw(422, ctype, problem("/x/base"))),
+    stub(() => raw(422, ctype, problem("/x/cand"))),
+  ] as const;
+
+  it("quoted fake charset + semicolon in another parameter is data, real charset=utf-8 passes", async () => {
+    const [base, cand] = pair(
+      'application/problem+json; note="a;charset=utf-16;b"; charset="utf-8"',
+    );
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(0);
+    expect(res.out).toContain("verdict=PASS");
+  });
+
+  it("escaped quote inside a quoted parameter does not end it early", async () => {
+    const [base, cand] = pair(
+      'application/problem+json; note="a\\";charset=utf-16"; charset=utf-8',
+    );
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(0);
+    expect(res.out).toContain("verdict=PASS");
+  });
+
+  it('charset="utf-8;foo" is INCONCLUSIVE exit 3, not truncated to utf-8', async () => {
+    const [base, cand] = pair('application/problem+json; charset="utf-8;foo"');
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(3);
+    expect(res.out).toContain("verdict=INCONCLUSIVE");
+    expect(res.err).toContain("ambiguous=true");
+  });
+
+  it("conflicting duplicate charset is INCONCLUSIVE exit 3 in either order", async () => {
+    for (const ctype of [
+      "application/problem+json; charset=utf-16; charset=utf-8",
+      "application/problem+json; charset=utf-8; charset=utf-16",
+      'application/problem+json; charset="utf-8"; charset=utf-16',
+    ]) {
+      const [base, cand] = pair(ctype);
+      const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+      expect(res.exit).toBe(3);
+      expect(res.out).toContain("verdict=INCONCLUSIVE");
+    }
+  });
+
+  it("duplicate identical charset is ambiguous INCONCLUSIVE exit 3", async () => {
+    const [base, cand] = pair("application/problem+json; charset=utf-8; charset=UTF-8");
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(3);
+    expect(res.out).toContain("verdict=INCONCLUSIVE");
+  });
+
+  it("unterminated quoted-string is INCONCLUSIVE exit 3", async () => {
+    for (const ctype of [
+      'application/problem+json; charset="utf-8',
+      'application/problem+json; note="open; charset=utf-8',
+    ]) {
+      const [base, cand] = pair(ctype);
+      const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+      expect(res.exit).toBe(3);
+      expect(res.out).toContain("verdict=INCONCLUSIVE");
+    }
+  });
+
+  it("valueless or empty charset is INCONCLUSIVE exit 3, never defaulted", async () => {
+    for (const ctype of [
+      "application/problem+json; charset",
+      "application/problem+json; charset=",
+      'application/problem+json; charset=""',
+      'application/problem+json; charset=" utf-8 "',
+    ]) {
+      const [base, cand] = pair(ctype);
+      const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+      expect(res.exit).toBe(3);
+      expect(res.out).toContain("verdict=INCONCLUSIVE");
+    }
+  });
+
+  it("status mismatch still FAILs over ambiguous charset (metadata precedence)", async () => {
+    const ctype = "application/problem+json; charset=utf-16; charset=utf-8";
+    const base = stub(() => raw(422, ctype, problem("/x/base")));
+    const cand = stub(() => raw(404, ctype, problem("/x/base")));
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(1);
+    expect(res.out).toContain("verdict=FAIL");
+    expect(res.out).toContain("0 inconclusive");
+  });
+});
