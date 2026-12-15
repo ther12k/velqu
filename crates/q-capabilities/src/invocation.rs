@@ -328,6 +328,63 @@ impl InvocationOwnership {
         }
     }
 
+    /// Claim + publish as ONE linearization (Dot P2): the
+    /// winning claim invokes `publish` while still holding the
+    /// registry lock, so no other claimant — in particular the
+    /// shared-integrity latch sweep, which must not skip a
+    /// claimed-but-unpublished cancel and then let a reopen +
+    /// fresh clear/invoke overtake it in the worker FIFO — can
+    /// observe the claim before the cancel is enqueued. A
+    /// claimant that claims first and publishes later (after
+    /// coordinator settlement, say) leaves exactly that window:
+    /// the sweep sees the claim consumed, skips delivery, and
+    /// the delayed cancel queues behind fresh work whose clear
+    /// already erased the latch interrupt while the old async
+    /// work was still alive. `publish` must be bounded and
+    /// non-blocking (an unbounded-channel send) and must not
+    /// re-enter this registry; it runs only when the claim
+    /// wins. Worker-fenced like `claim_cancel_on`.
+    pub fn claim_cancel_on_and_publish(
+        &self,
+        id: u64,
+        worker: usize,
+        publish: impl FnOnce(),
+    ) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.owners.get_mut(&id) {
+            Some(record)
+                if record.owner.identity.worker_index == worker && !record.cancel_claimed =>
+            {
+                record.cancel_claimed = true;
+                publish();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `claim_cancel_on_and_publish` fenced to the recorded
+    /// owner (connection-drop guard / outer-timeout notify):
+    /// claim and cancel enqueue are indivisible, so a latch
+    /// sweep racing this claimant either wins both or observes
+    /// the cancel already in the worker FIFO ahead of any
+    /// post-reopen clear. Same `publish` contract.
+    pub fn claim_cancel_as_and_publish(
+        &self,
+        owner: InvocationOwner,
+        publish: impl FnOnce(),
+    ) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.owners.get_mut(&owner.invocation_id) {
+            Some(record) if record.owner == owner && !record.cancel_claimed => {
+                record.cancel_claimed = true;
+                publish();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Commit to dispatching `owner`'s invocation to the engine.
     /// The caller must hold the owning engine's lock and enqueue
     /// the invocation before releasing it: the shutdown driver
@@ -637,6 +694,79 @@ mod tests {
         };
         assert!(!reg.begin_dispatch(stale), "stale generation refused");
         assert!(reg.begin_dispatch(owner(9, 1)), "recorded owner dispatches");
+    }
+
+    #[test]
+    fn claim_and_publish_is_indivisible_against_other_claimants() {
+        // Dot P2: a prior claimant (drop guard) held at a
+        // barrier after claiming but before enqueueing let the
+        // latch sweep observe the consumed claim, skip delivery,
+        // and a reopen + fresh clear/invoke overtake the delayed
+        // cancel. Claim+publish must be one linearization: while
+        // the winner's publish is barrier-held, a second claimant
+        // cannot even observe the claim, let alone complete.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reg = Arc::new(InvocationOwnership::new(1));
+        let owner = InvocationOwner {
+            identity: WorkerIdentity {
+                worker_index: 0,
+                generation: 0,
+            },
+            invocation_id: 7,
+        };
+        reg.track_owned(owner).unwrap();
+        let published = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let claimant = {
+            let (reg, published, barrier) = (reg.clone(), published.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                reg.claim_cancel_as_and_publish(owner, || {
+                    // Held between claim and enqueue: the exact
+                    // window Dot flagged. The registry lock is
+                    // held throughout, so the sweep below cannot
+                    // linearize inside it.
+                    let _ = entered_tx.send(());
+                    barrier.wait();
+                    published.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("prior claimant inside publish");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let sweep = {
+            let reg = reg.clone();
+            std::thread::spawn(move || {
+                let claimed = reg.claim_cancel_on_and_publish(7, 0, || {
+                    panic!("losing claimant must never publish")
+                });
+                let _ = done_tx.send(claimed);
+            })
+        };
+        // Give the sweep every chance to (incorrectly) complete
+        // inside the window; it must still be blocked.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "sweep observed the claim before publication completed"
+        );
+        assert_eq!(published.load(Ordering::SeqCst), 0);
+        barrier.wait(); // release the prior claimant's publish
+        assert!(claimant.join().unwrap(), "prior claimant wins");
+        assert_eq!(
+            published.load(Ordering::SeqCst),
+            1,
+            "published exactly once"
+        );
+        assert!(
+            !done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("sweep completes after publication"),
+            "sweep claim refused after prior publication"
+        );
+        sweep.join().unwrap();
     }
 
     #[test]

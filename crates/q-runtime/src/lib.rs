@@ -1083,8 +1083,12 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 match drain_state.engines.get(worker) {
                     Some(engine) => match engine.try_lock() {
                         Ok(mut eng) => {
-                            if drain_state.ownership.claim_cancel_on(id, worker) {
-                                eng.cancel(id);
+                            // Claim+publish indivisible (Dot P2):
+                            // no claimed-but-unpublished window.
+                            if drain_state
+                                .ownership
+                                .claim_cancel_on_and_publish(id, worker, || eng.cancel(id))
+                            {
                                 cancel_requested += 1;
                             }
                         }
@@ -1102,8 +1106,11 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                         .and_then(|engine| engine.try_lock().ok())
                     {
                         Some(mut eng) => {
-                            if drain_state.ownership.claim_cancel_on(*id, *worker) {
-                                eng.cancel(*id);
+                            if drain_state.ownership.claim_cancel_on_and_publish(
+                                *id,
+                                *worker,
+                                || eng.cancel(*id),
+                            ) {
                                 cancel_requested += 1;
                             }
                             false

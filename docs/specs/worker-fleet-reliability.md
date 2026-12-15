@@ -396,7 +396,15 @@ graceful success.
 Cancel delivery is claimed exactly once per invocation through
 the ownership registry — shutdown driver, connection-drop guard,
 and outer-timeout notify share one claim gate, so no
-interleaving delivers cancel twice. A claim landing before
+interleaving delivers cancel twice. Claim and publication are
+one linearization: the winning claimant enqueues the cancel
+(bounded, non-blocking channel send) while still holding the
+registry lock, before any coordinator settlement. No claimant
+may claim first and publish later — a claimed-but-unpublished
+cancel could be skipped by the shared-integrity latch sweep and
+then overtaken in the worker FIFO by a post-reopen fresh
+clear/invoke, erasing the latch interrupt while the old async
+work was still alive. A claim landing before
 dispatch (admission started, invocation not yet enqueued to the
 engine) is durable, never spent: dispatch commits through the
 registry under the engine lock — the same lock the shutdown
@@ -554,7 +562,11 @@ terminal ack). Reopen, admission, start, and dispatch
 therefore cannot linearize between latch mutation and sweep
 completion: every latch cancel precedes any fresh clear/invoke
 in the worker FIFO, and the armed interrupt stays live until
-that clear is processed. The latch
+that clear is processed. The same FIFO order holds against a
+prior non-latch claimant (drop guard / outer timeout): its
+claim+publish is indivisible, so either its cancel is already
+enqueued ahead of the fresh clear or the sweep wins both —
+"claimed" always means "enqueued". The latch
 interrupt is NOT the one-way shutdown deadline: it is fenced
 to the latch epoch, and a fresh (post-reopen, untainted)
 dispatch clears exactly the episodes linearized before it

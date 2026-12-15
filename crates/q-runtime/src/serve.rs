@@ -493,9 +493,15 @@ impl MultiEngineHealth {
                     worker.request_latch_interrupt(Instant::now(), snapshot.epoch);
                 }
                 for &(invocation_id, worker_index) in in_flight {
-                    if ownership.claim_cancel_on(invocation_id, worker_index) {
-                        self.cancel_worker(worker_index, invocation_id);
-                    }
+                    // Claim+publish indivisible (Dot P2): a prior
+                    // claimant (drop guard / outer timeout) either
+                    // already enqueued its cancel ahead of any
+                    // post-reopen clear, or this sweep wins both —
+                    // never a consumed claim whose cancel is still
+                    // unpublished behind fresh work.
+                    ownership.claim_cancel_on_and_publish(invocation_id, worker_index, || {
+                        self.cancel_worker(worker_index, invocation_id)
+                    });
                 }
             },
         )
@@ -1785,14 +1791,29 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                     _ => q_capabilities::TerminalOutcome::Failure,
                 }
             };
-            // Claim the single cancel delivery BEFORE settlement
-            // removes the binding: if the shutdown driver already
-            // claimed (and delivered) cancel for this invocation,
-            // this path must not deliver it a second time.
-            let cancel_claimed =
-                needs_cancel_notify && state.ownership.claim_cancel_as(invocation_owner);
+            // Claim+publish the single cancel delivery as one
+            // linearization BEFORE settlement (Dot P2): claiming
+            // here and enqueueing after coordinator settlement
+            // left a window where a latch sweep observed the
+            // consumed claim, skipped delivery, and a reopen +
+            // fresh clear/invoke overtook the delayed cancel in
+            // the worker FIFO. If another path already claimed,
+            // its cancel is already enqueued; this path must not
+            // deliver a second time. Publishing before the
+            // settlement check is harmless when settlement then
+            // loses: the outcome already linearized and the
+            // worker treats the cancel as unknown/tombstone.
+            if needs_cancel_notify {
+                state
+                    .ownership
+                    .claim_cancel_as_and_publish(invocation_owner, || {
+                        state
+                            .health
+                            .cancel_worker(invocation_owner.identity.worker_index, invocation_id)
+                    });
+            }
             // Full-owner fenced settlement: only the recorded
-            // generation settles; the winner alone notifies cancel.
+            // generation settles.
             let settled = state
                 .ownership
                 .settle_terminal_as(invocation_owner, terminal_outcome);
@@ -1801,11 +1822,6 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 settled.is_ok(),
                 "a live invocation always settles at its terminal transition"
             );
-            if cancel_claimed && settled.is_ok() {
-                state
-                    .health
-                    .cancel_worker(invocation_owner.identity.worker_index, invocation_id);
-            }
             // Packet 2 Phase 3 (spec R1/B5): record the committed
             // terminal outcome in the coordinator, then take the
             // publication linearization point. If a
@@ -2375,17 +2391,32 @@ impl CancelOnDrop<'_> {
 impl Drop for CancelOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed {
-            // Claim the single cancel delivery before settlement
-            // removes the binding: the shutdown driver may already
-            // have claimed and delivered cancel at the interrupt
-            // boundary — this guard then settles accounting but
-            // must not deliver cancel a second time.
-            let cancel_claimed = self.state.ownership.claim_cancel_as(self.owner);
-            // M3-007-A + #1423: cancellation routes through the ownership
-            // binding, and settling IS the exactly-once gate: the guard
-            // delivers `cancel` to the owning engine only when this drop IS the
-            // terminal transition. A racing delivered outcome consumed
-            // the binding first, so the cancel is never re-delivered.
+            // Claim+publish the single cancel delivery as one
+            // linearization, BEFORE any coordinator settlement
+            // below (Dot P2): this guard previously claimed, then
+            // blocked on coordinator settlement, then enqueued —
+            // a latch winning the coordinator in that window saw
+            // the claim consumed, skipped delivery, and a valid
+            // reopen + fresh clear/invoke overtook the delayed
+            // cancel, erasing the latch interrupt while the old
+            // async work was still alive. Now the cancel is in
+            // the worker FIFO at claim time, ahead of any fresh
+            // clear; if another path claimed first, its cancel
+            // is likewise already enqueued and this guard only
+            // settles accounting. Lock-free publish (unbounded
+            // channel send): Drop on the force-abort cleanup
+            // path never waits on the engine mutex.
+            self.state
+                .ownership
+                .claim_cancel_as_and_publish(self.owner, || {
+                    self.state
+                        .health
+                        .cancel_worker(self.owner.identity.worker_index, self.owner.invocation_id)
+                });
+            // M3-007-A + #1423: settling IS the exactly-once
+            // accounting gate. A racing delivered outcome that
+            // consumed the binding first also made the claim
+            // above fail, so no cancel was published for it.
             if self
                 .state
                 .ownership
@@ -2403,14 +2434,6 @@ impl Drop for CancelOnDrop<'_> {
                     let _ = admission
                         .settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
                     admission.abandon_delivery();
-                }
-                if cancel_claimed {
-                    // Lock-free: this Drop runs on the force-abort
-                    // cleanup path; waiting on the engine mutex here
-                    // could push the host join past the force deadline.
-                    self.state
-                        .health
-                        .cancel_worker(self.owner.identity.worker_index, self.owner.invocation_id);
                 }
             }
             // Hold the physical unit until the worker terminal
@@ -3302,6 +3325,178 @@ mod dispatch_gate_tests {
         );
         let ledger = health.ledger();
         assert_eq!((ledger.live, ledger.reserved), (0, 0), "slot released");
+        engine.lock().unwrap().shutdown();
+    }
+
+    /// Dot P2: claim-vs-enqueue. A prior claimant (drop guard)
+    /// held at a barrier after claiming but before enqueueing
+    /// must not let the latch sweep observe the consumed claim,
+    /// skip delivery, and let a reopen + fresh clear/invoke
+    /// overtake the delayed cancel. Claim+publish is one
+    /// linearization: the latch cannot complete while the prior
+    /// publish is held, the old cancel lands in the worker FIFO
+    /// ahead of the fresh clear, old work stops before that
+    /// clear, and fresh work completes on the retained worker.
+    #[tokio::test]
+    async fn prior_claim_publish_barrier_fences_latch_reopen_fresh_clear() {
+        let mut engine = QuickJsEngine::spawn(
+            q_engine_quickjs::QuickJsConfig::default(),
+            tokio::runtime::Handle::current(),
+            Arc::new(q_engine_quickjs::IdentityMapper),
+        );
+        engine
+            .load(
+                "let n = 0; async function test_slow(ctx) { n += 1; if (n === 1) { await ctx.native.timer.delay(30000); } return { ok: true }; } __velquRegister(\"test.slow\", test_slow);",
+                None,
+                q_engine::EngineLoadPlan::Legacy {
+                    expected_handlers: std::collections::BTreeMap::from([(
+                        "test.slow".to_string(),
+                        String::new(),
+                    )]),
+                },
+            )
+            .expect("load bundle");
+        let health = Arc::new(MultiEngineHealth::new(vec![engine.health()], 2));
+        let ownership = Arc::new(q_capabilities::InvocationOwnership::with_workers(1, 16));
+        let engine = Mutex::new(engine);
+        let gate = q_capabilities::DrainGate::new();
+        // Old async work dispatched and running.
+        let old = health.admit(1, &gate).expect("admit old");
+        let old_owner = old.owner();
+        ownership.track_owned(old_owner).expect("track old");
+        health.start_admission(&old, &gate).expect("start old");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            dispatch_through_gate(
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner: old_owner,
+                    admission: &old,
+                    engine: &engine,
+                },
+                spec(1),
+                tx,
+            ),
+            q_capabilities::DispatchOutcome::Dispatched
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while engine.lock().unwrap().stats().handler_calls == 0 {
+            assert!(Instant::now() < deadline, "old handler never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let cancelled_before = engine.lock().unwrap().stats().cancelled_invocations;
+        // Prior claimant held between claim and enqueue.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let claimant = {
+            let (health, ownership, barrier) = (health.clone(), ownership.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                ownership.claim_cancel_as_and_publish(old_owner, || {
+                    let _ = entered_tx.send(());
+                    barrier.wait();
+                    health.cancel_worker(0, 1);
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("prior claimant inside publish");
+        // Latch racing the held publish: it must not complete
+        // (and therefore no reopen/fresh clear can linearize)
+        // until the prior cancel is enqueued.
+        let (latch_tx, latch_rx) = std::sync::mpsc::channel();
+        let latch_thread = {
+            let (health, ownership) = (health.clone(), ownership.clone());
+            std::thread::spawn(move || {
+                let snapshot = health.latch_shared_integrity(
+                    q_capabilities::IntegrityCauseScope::SharedRegistry,
+                    "test latch",
+                    &ownership,
+                );
+                let _ = latch_tx.send(snapshot);
+            })
+        };
+        assert!(
+            latch_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "latch linearized inside the claim-vs-enqueue window"
+        );
+        barrier.wait(); // release the prior publish
+        assert!(claimant.join().unwrap(), "prior claimant wins");
+        let snapshot = latch_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("latch completes after prior publication");
+        latch_thread.join().unwrap();
+        // Old work stops (ack-close, exactly one cancellation)
+        // before any fresh clear is enqueued.
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Err(_closed)) => {}
+            other => panic!("old work ack-close expected, got {other:?}"),
+        }
+        assert_eq!(
+            engine.lock().unwrap().stats().cancelled_invocations,
+            cancelled_before + 1,
+            "exactly one cancellation for old work"
+        );
+        let _ = ownership.settle_terminal_as(old_owner, q_capabilities::TerminalOutcome::Cancelled);
+        let _ = old.settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
+        old.abandon_delivery();
+        old.acknowledge_terminal();
+        // Valid reopen, then fresh work completes on the
+        // retained worker (second handler call returns at once).
+        let outcome = health
+            .revalidate_shared_integrity(
+                q_capabilities::RevalidationProof::SharedRegistry {
+                    coordinator_id: snapshot.coordinator_id,
+                    latch_epoch: snapshot.epoch,
+                    generation_set: snapshot.generation_set(),
+                    registry_rebuilt_checksum_verified: true,
+                    cross_worker_consistency_verified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+            )
+            .expect("revalidate");
+        assert!(matches!(
+            outcome,
+            q_capabilities::RevalidationOutcome::Reopened { .. }
+        ));
+        let fresh = health.admit(2, &gate).expect("admit fresh");
+        let fresh_owner = fresh.owner();
+        ownership.track_owned(fresh_owner).expect("track fresh");
+        health.start_admission(&fresh, &gate).expect("start fresh");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            dispatch_through_gate(
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner: fresh_owner,
+                    admission: &fresh,
+                    engine: &engine,
+                },
+                spec(2),
+                tx,
+            ),
+            q_capabilities::DispatchOutcome::Dispatched
+        );
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(_outcome)) => {}
+            other => panic!("fresh work must complete, got {other:?}"),
+        }
+        assert_eq!(engine.lock().unwrap().stats().handler_calls, 2);
+        let _ = ownership.settle_terminal_as(fresh_owner, q_capabilities::TerminalOutcome::Success);
+        let _ = fresh.settle_terminal(q_capabilities::TerminalOutcome::Success);
+        assert_eq!(
+            fresh.try_publish(),
+            q_capabilities::PublicationDecision::Delivered,
+            "fresh result delivered, not suppressed"
+        );
+        fresh.acknowledge_terminal();
+        let ledger = health.ledger();
+        assert_eq!((ledger.live, ledger.reserved), (0, 0), "capacity recovered");
         engine.lock().unwrap().shutdown();
     }
 }
