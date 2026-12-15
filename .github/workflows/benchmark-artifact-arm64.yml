@@ -1,0 +1,96 @@
+name: benchmark-artifact-arm64
+
+# Builds the warm-v6 benchmark candidates on a pinned arm64 runner and
+# uploads them as a short-lived artifact, so the matrix can run on a
+# quiet arm64 host (e.g. Oracle) without compiling there. This workflow
+# never runs the benchmark itself and never publishes anything.
+# Artifact layout preserves repo-relative paths, so extracting it gives
+# a tree the harness (benchmarks/harness/warm.ts) can run from directly.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/benchmark-artifact-arm64.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain (pinned)
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+
+      - name: Install Bun (pinned)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+
+      - name: Build velqu-runtime (release)
+        run: cargo build --release --locked -p velqu-runtime
+
+      - name: Build raw-rust baseline (release, locked)
+        run: cargo build --release --locked --manifest-path baselines/raw-rust/Cargo.toml
+
+      - name: Install workspace deps and build proof qpack
+        run: |
+          bun install --frozen-lockfile
+          bun packages/cli/src/index.ts build --project examples/proof
+          test -f examples/proof/dist/app.qpack
+
+      - name: Install Bun baseline deps (elysia2, lugas)
+        run: |
+          (cd baselines/elysia2 && bun install --frozen-lockfile)
+          (cd baselines/lugas && bun install --frozen-lockfile)
+
+      - name: Stage artifact tree (repo-relative paths)
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/benchmark-artifact-arm64"
+          mkdir -p "$stage/target/release" \
+                   "$stage/baselines/raw-rust/target/release" \
+                   "$stage/examples/proof" \
+                   "$stage/benchmarks"
+          cp target/release/velqu-runtime "$stage/target/release/"
+          cp baselines/raw-rust/target/release/velqu-baseline-raw-rust \
+             "$stage/baselines/raw-rust/target/release/"
+          cp -a examples/proof/dist "$stage/examples/proof/"
+          cp -a benchmarks/harness benchmarks/fixtures "$stage/benchmarks/"
+          for cand in raw-bun elysia2 lugas; do
+            cp -a "baselines/$cand" "$stage/baselines/"
+          done
+          # Lockfiles the harness digests for candidate identity.
+          cp Cargo.lock bun.lock "$stage/"
+          cp baselines/raw-rust/Cargo.lock "$stage/baselines/raw-rust/"
+          cat > "$stage/artifact-metadata.json" <<EOF
+          {
+            "subjectSha": "$GITHUB_SHA",
+            "ref": "$GITHUB_REF",
+            "runner": "ubuntu-24.04-arm",
+            "arch": "$(uname -m)",
+            "rustc": "$(rustc --version)",
+            "bun": "$(bun --version)",
+            "methodology": "warm-v6-goodput-accounting"
+          }
+          EOF
+          (cd "$stage" && find . -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+          du -sh "$stage"
+          ls -la "$stage/target/release" "$stage/baselines/raw-rust/target/release" "$stage/examples/proof/dist"
+
+      - name: Upload benchmark artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-artifact-arm64-${{ github.sha }}
+          path: ${{ env.STAGE }}
+          retention-days: 7
+          if-no-files-found: error
