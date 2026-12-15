@@ -1,0 +1,214 @@
+name: benchmark-artifact-arm64
+
+# Builds the warm-v6 benchmark candidates for one pinned subject commit
+# on a pinned arm64 runner and uploads them as a short-lived artifact, so
+# the matrix can run on a quiet arm64 host (e.g. Oracle) without
+# compiling there. This workflow never runs the benchmark itself and
+# never publishes anything.
+#
+# Identity is deliberately split:
+#   - subjectSha: the exact commit whose candidates are built
+#     (workflow_dispatch input, default the warm-v6 harness merge).
+#   - workflowSha: the revision of this workflow that ran (github.sha).
+# The two are recorded separately in artifact-metadata.json and in the
+# artifact name; a checkout that does not land exactly on subjectSha
+# fails the run instead of silently building something else.
+# The staged tree is packaged as a single tar (upload-artifact alone
+# would strip exec modes, hidden files, and symlinks); tar preserves
+# modes, hidden files, and relative in-tree symlinks. Extracting the
+# tar gives a tree the harness (benchmarks/harness/warm.ts) can run
+# from directly. SHA256SUMS inside the tar covers every staged file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      subject_sha:
+        description: "Exact 40-char commit SHA to build benchmark candidates from"
+        required: true
+        default: "bd3456c3cea2de138ef2f3d5cff946fa96ea0b43"
+        type: string
+  pull_request:
+    paths:
+      - ".github/workflows/benchmark-artifact-arm64.yml"
+
+permissions:
+  contents: read
+
+env:
+  # On pull_request there is no dispatch input; build the same pinned
+  # default subject so PR runs exercise the real subject identity path.
+  SUBJECT_SHA: ${{ inputs.subject_sha || 'bd3456c3cea2de138ef2f3d5cff946fa96ea0b43' }}
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Validate subject SHA format
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$SUBJECT_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::subject_sha must be an exact 40-char lowercase hex commit SHA, got: $SUBJECT_SHA"
+            exit 1
+          fi
+          echo "subjectSha=$SUBJECT_SHA workflowSha=$GITHUB_SHA ref=$GITHUB_REF"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SUBJECT_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify checkout is exactly the subject commit
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          if [ "$head" != "$SUBJECT_SHA" ]; then
+            echo "::error::checkout HEAD $head does not match pinned subjectSha $SUBJECT_SHA; refusing to build a different subject"
+            exit 1
+          fi
+
+      - name: Install Rust toolchain (pinned)
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+
+      - name: Install Bun (pinned)
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.0
+
+      - name: Build velqu-runtime (release)
+        run: cargo build --release --locked -p velqu-runtime
+
+      - name: Build raw-rust baseline (release, locked)
+        run: cargo build --release --locked --manifest-path baselines/raw-rust/Cargo.toml
+
+      - name: Install workspace deps and build proof qpack
+        run: |
+          bun install --frozen-lockfile
+          bun packages/cli/src/index.ts build --project examples/proof
+          test -f examples/proof/dist/app.qpack
+
+      - name: Install Bun baseline deps (elysia2, lugas)
+        run: |
+          (cd baselines/elysia2 && bun install --frozen-lockfile)
+          (cd baselines/lugas && bun install --frozen-lockfile)
+
+      - name: Stage artifact tree (repo-relative paths)
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/benchmark-artifact-arm64"
+          mkdir -p "$stage/target/release" \
+                   "$stage/baselines/raw-rust/target/release" \
+                   "$stage/examples/proof" \
+                   "$stage/benchmarks"
+          cp target/release/velqu-runtime "$stage/target/release/"
+          cp baselines/raw-rust/target/release/velqu-baseline-raw-rust \
+             "$stage/baselines/raw-rust/target/release/"
+          cp -a examples/proof/dist "$stage/examples/proof/"
+          cp -a benchmarks/harness benchmarks/fixtures "$stage/benchmarks/"
+          for cand in raw-bun elysia2 lugas; do
+            cp -a "baselines/$cand" "$stage/baselines/"
+          done
+          # Lockfiles the harness digests for candidate identity.
+          cp Cargo.lock bun.lock "$stage/"
+          cp baselines/raw-rust/Cargo.lock "$stage/baselines/raw-rust/"
+          cat > "$stage/artifact-metadata.json" <<EOF
+          {
+            "subjectSha": "$SUBJECT_SHA",
+            "workflowSha": "$GITHUB_SHA",
+            "workflowRef": "$GITHUB_REF",
+            "event": "$GITHUB_EVENT_NAME",
+            "runner": "ubuntu-24.04-arm",
+            "os": "$(. /etc/os-release && printf '%s' "$PRETTY_NAME")",
+            "kernel": "$(uname -srm)",
+            "arch": "$(uname -m)",
+            "libc": "$(ldd --version 2>/dev/null | head -n1)",
+            "rustc": "$(rustc --version)",
+            "rustcHost": "$(rustc -vV | sed -n 's/^host: //p')",
+            "bun": "$(bun --version)",
+            "velquRuntimeFile": "$(file -b target/release/velqu-runtime)",
+            "rawRustFile": "$(file -b baselines/raw-rust/target/release/velqu-baseline-raw-rust)",
+            "methodology": "warm-v6-goodput-accounting"
+          }
+          EOF
+          # Generate the checksum manifest OUTSIDE the staged tree and
+          # exclude the manifest itself, so SHA256SUMS never contains a
+          # (necessarily stale) hash of its own in-progress contents.
+          sums_tmp="$RUNNER_TEMP/SHA256SUMS.tmp"
+          (cd "$stage" && find . -type f ! -path './SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum) > "$sums_tmp"
+          mv "$sums_tmp" "$stage/SHA256SUMS"
+          # Verify the staged tree against the manifest before upload.
+          (cd "$stage" && sha256sum --check --strict SHA256SUMS > /dev/null)
+          echo "SHA256SUMS verified: $(wc -l < "$stage/SHA256SUMS") files"
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+          du -sh "$stage"
+          ls -la "$stage/target/release" "$stage/baselines/raw-rust/target/release" "$stage/examples/proof/dist"
+
+      - name: Package staged tree as single tar and verify extraction
+        run: |
+          set -euo pipefail
+          stage="$STAGE"
+          test -x "$stage/target/release/velqu-runtime"
+          test -x "$stage/baselines/raw-rust/target/release/velqu-baseline-raw-rust"
+          # Reject absolute or out-of-tree symlinks: the extracted tree
+          # must be self-contained on the benchmark host.
+          while IFS= read -r -d '' link; do
+            target="$(readlink "$link")"
+            case "$target" in
+              /*) echo "::error::absolute symlink in staged tree: $link -> $target"; exit 1 ;;
+            esac
+            resolved="$(realpath -m "$(dirname "$link")/$target")"
+            case "$resolved" in
+              "$stage"|"$stage"/*) ;;
+              *) echo "::error::symlink escapes staged tree: $link -> $target"; exit 1 ;;
+            esac
+          done < <(find "$stage" -type l -print0)
+          # No secrets in the artifact.
+          while IFS= read -r -d '' f; do
+            case "$(basename "$f")" in
+              .env.example|.env.sample) ;;
+              .env|.env.*|*.pem|*.key|id_rsa*|id_ed25519*)
+                echo "::error::secret-like file in staged tree: $f"; exit 1 ;;
+            esac
+          done < <(find "$stage" -type f -print0)
+          # Manifest inside the staged tree, verified before packaging.
+          (cd "$stage" && sha256sum --check --strict SHA256SUMS > /dev/null)
+          tar_file="$RUNNER_TEMP/benchmark-artifact-arm64.tar"
+          tar --sort=name --numeric-owner --owner=0 --group=0 \
+            -cf "$tar_file" -C "$stage" .
+          tar_sha256="$(sha256sum "$tar_file" | cut -d' ' -f1)"
+          echo "tar: $tar_file"
+          echo "tarSha256=$tar_sha256"
+          {
+            echo "### benchmark-artifact-arm64"
+            echo "- subjectSha: $SUBJECT_SHA"
+            echo "- workflowSha: $GITHUB_SHA"
+            echo "- tarSha256: $tar_sha256"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "TAR_FILE=$tar_file" >> "$GITHUB_ENV"
+          echo "TAR_SHA256=$tar_sha256" >> "$GITHUB_ENV"
+          # Verify the packaged tar round-trips: no absolute or
+          # parent-escaping entries, manifest checks out after
+          # extraction, and binaries keep their exec mode.
+          if tar -tf "$tar_file" | grep -Eq '^/|(^|/)\.\.(/|$)'; then
+            echo "::error::tar contains absolute or parent-escaping entries"
+            exit 1
+          fi
+          extract="$RUNNER_TEMP/benchmark-artifact-extract"
+          mkdir -p "$extract"
+          tar -xf "$tar_file" -C "$extract"
+          (cd "$extract" && sha256sum --check --strict SHA256SUMS > /dev/null)
+          test -x "$extract/target/release/velqu-runtime"
+          test -x "$extract/baselines/raw-rust/target/release/velqu-baseline-raw-rust"
+          echo "extracted manifest verified; binaries executable"
+
+      - name: Upload benchmark artifact (tar only)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-artifact-arm64-subject-${{ env.SUBJECT_SHA }}-workflow-${{ github.sha }}
+          path: ${{ env.TAR_FILE }}
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
