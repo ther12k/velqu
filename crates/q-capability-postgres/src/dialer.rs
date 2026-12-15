@@ -13,13 +13,13 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
 use crate::executor::ClientExecutor;
 use crate::query::{
-    QueryExecutor, ResultBudget, SqlParam, SqlValue, MAX_PARAM_COUNT, MAX_QUERY_TEXT_LEN,
+    validate_deadline, ResultBudget, SqlParam, SqlValue, MAX_PARAM_COUNT, MAX_QUERY_TEXT_LEN,
 };
 use crate::{LazyPool, PoolConfig, PoolError, TokioConnector};
 
@@ -167,11 +167,15 @@ fn query_json_budgeted(
     deadline_ms: u64,
 ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
     Box::pin(async move {
-        // Packet 3A: one absolute deadline from admission — pool wait
-        // and execution share it, never each getting the full budget.
-        let admitted = Instant::now();
-        let remaining_ms =
-            |admitted: Instant| deadline_ms.saturating_sub(admitted.elapsed().as_millis() as u64);
+        // Packet 3A (Dot P3): ONE absolute deadline INSTANT fixed at
+        // admission — pool wait, connect, portal execution and commit
+        // all share it exactly, with no per-stage millisecond
+        // rounding. Scope, honestly: the instant bounds everything up
+        // to the completed query; JSON serialization after it is
+        // bounded by the byte budget (checked at entry below), not by
+        // the clock.
+        let deadline_ms = validate_deadline(deadline_ms).map_err(|e| e.to_string())?;
+        let abs_deadline = Instant::now() + Duration::from_millis(deadline_ms);
         if text.is_empty() || text.len() > MAX_QUERY_TEXT_LEN {
             return Err("postgres: statement text empty or over the ceiling".into());
         }
@@ -179,28 +183,27 @@ fn query_json_budgeted(
         if params.len() > MAX_JSON_PARAMS {
             return Err("postgres: too many params".into());
         }
-        let acquire_ms = remaining_ms(admitted);
-        if acquire_ms == 0 {
-            return Err(format!(
-                "postgres: deadline {deadline_ms}ms exhausted before pool acquire"
-            ));
-        }
-        let mut lease = pool.acquire(acquire_ms).await.map_err(|e| e.to_string())?;
+        let mut lease = pool
+            .acquire_until(abs_deadline)
+            .await
+            .map_err(|e| e.to_string())?;
         // Poison up front: if this future is cancelled/dropped
         // mid-query (client disconnect), the lease drop closes the
         // connection instead of parking a dirty one. Cleared only on
         // proven-clean completion below.
         lease.discard();
-        let exec_ms = remaining_ms(admitted);
-        if exec_ms == 0 {
-            return Err(format!(
-                "postgres: deadline {deadline_ms}ms exhausted in pool wait"
-            ));
-        }
         let mut executor = ClientExecutor::with_budget(lease.get_mut(), budget);
-        match executor.query(&text, &params, exec_ms).await {
+        match executor
+            .query_until(&text, &params, abs_deadline, deadline_ms)
+            .await
+        {
             Ok(rows) => {
                 lease.mark_reusable();
+                if Instant::now() >= abs_deadline {
+                    return Err(format!(
+                        "postgres: deadline {deadline_ms}ms exhausted before serialization"
+                    ));
+                }
                 Ok(rows_to_json(rows))
             }
             // mid-flight failure, timeout, or budget breach: the connection

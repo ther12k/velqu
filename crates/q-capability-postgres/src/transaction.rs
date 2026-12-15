@@ -19,10 +19,18 @@ pub enum Outcome<T> {
     Rollback(T),
 }
 
-/// Runs `work` inside one transaction on `executor`. BEGIN/COMMIT and
-/// BEGIN/ROLLBACK each use the same bounded deadline as the work; any
-/// error from BEGIN, the work, or COMMIT produces a ROLLBACK followed
-/// by the original error.
+/// Runs `work` inside one transaction on `executor`. Any error from
+/// BEGIN, the work, or COMMIT produces a ROLLBACK followed by the
+/// original error. With the production `ClientExecutor` the executor
+/// is the single outer owner: a portal `query` inside `work` runs
+/// under a savepoint and never commits/rolls back this transaction,
+/// and a nested BEGIN is a typed error before anything is sent.
+///
+/// Deadline scope, honestly: each statement (BEGIN, work statements,
+/// COMMIT/ROLLBACK) carries its OWN bounded deadline — this helper
+/// does not impose one absolute instant across the whole transaction.
+/// The dialer's single-query path does (admission instant shared by
+/// pool wait + execution).
 pub async fn run_transaction<T, F>(
     executor: &mut dyn QueryExecutor,
     work: F,

@@ -161,6 +161,12 @@ pub enum QueryError {
     ColumnConversion {
         column: String,
     },
+    /// Transaction-control misuse against the executor-owned state
+    /// machine (nested BEGIN, COMMIT/ROLLBACK with no outer
+    /// transaction, manual SAVEPOINT/RELEASE, control statement sent
+    /// through `query`, or any use after a control failure). Rejected
+    /// typed before anything is sent.
+    TransactionState(&'static str),
     /// #1425: the streamed result crossed the per-query row budget.
     ResultRowsExceeded {
         rows: u64,
@@ -207,6 +213,9 @@ impl fmt::Display for QueryError {
                     f,
                     "could not carry column '{column}' in the bounded value set"
                 )
+            }
+            QueryError::TransactionState(detail) => {
+                write!(f, "transaction state error: {detail}")
             }
             QueryError::ResultRowsExceeded { rows, max } => {
                 write!(f, "result exceeded the row budget: {rows} rows > {max} (paginate the query)")
@@ -347,16 +356,30 @@ impl ResultBudget {
     }
 }
 
+/// Exact JSON overhead of the serialized result array itself: `[`+`]`.
+/// Charged against the byte budget even for an empty result (`[]` is
+/// 2 bytes), so a budget below this can never succeed.
+pub const RESULT_JSON_OVERHEAD_BYTES: u64 = 2;
+
 /// #1425: upper-bound estimate of a row's serialized JSON size, used
 /// DURING streaming so the collected `Vec<SqlRow>` and the serialized
 /// result string stay bounded by the byte budget (the actual serde_json
 /// output is always ≤ this estimate: text worst-cases at 6 bytes/char
 /// under `\uXXXX` escaping, numbers at their longest decimal forms).
+///
+/// Structural overhead is EXACT, not slack: 2 braces + per member
+/// `"name":` (2 quotes + colon = 3) + one `,` separator between
+/// members. The array-level brackets and row separators are charged
+/// separately (see [`estimate_result_bytes`]); the executor charges
+/// them incrementally while streaming.
 pub fn estimate_row_bytes(row: &SqlRow) -> u64 {
-    let mut total: u64 = 2; // row braces + slack for separators
-    for (name, value) in row.iter() {
+    let mut total: u64 = 2; // { }
+    for (idx, (name, value)) in row.iter().enumerate() {
+        if idx > 0 {
+            total += 1; // member separator ,
+        }
         // "name": escaped — names are identifiers but escape defensively
-        total += (name.len() as u64) * 6 + 4;
+        total += (name.len() as u64) * 6 + 3;
         total += match value {
             SqlValue::Null => 4,
             SqlValue::Bool(_) => 5,
@@ -364,6 +387,22 @@ pub fn estimate_row_bytes(row: &SqlRow) -> u64 {
             SqlValue::Float(_) => 24,
             SqlValue::Text(s) => (s.len() as u64) * 6 + 2,
         };
+    }
+    total
+}
+
+/// Upper-bound estimate of the whole serialized result
+/// (`[{...},{...}]`): exact bracket overhead + per-row estimates +
+/// one `,` separator between rows. This is the quantity the byte
+/// budget bounds; the executor accumulates the identical sum
+/// incrementally (overhead first, separator before each later row).
+pub fn estimate_result_bytes(rows: &[SqlRow]) -> u64 {
+    let mut total = RESULT_JSON_OVERHEAD_BYTES;
+    for (idx, row) in rows.iter().enumerate() {
+        if idx > 0 {
+            total += 1; // row separator ,
+        }
+        total += estimate_row_bytes(row);
     }
     total
 }
@@ -429,6 +468,40 @@ mod tests {
                 .len() as u64
         };
         assert!(estimate_row_bytes(&hostile) >= hostile_actual);
+    }
+
+    /// Packet 3A (Dot P2): bracket/separator overhead is exact, so
+    /// tiny budgets are decided correctly — an empty result still
+    /// costs the 2 array brackets, and each later row/member costs
+    /// its separator. Structural bytes are counted exactly; only the
+    /// per-value terms are upper bounds.
+    #[test]
+    fn result_byte_estimate_charges_exact_brackets_and_separators() {
+        assert_eq!(estimate_result_bytes(&[]), 2, "[] is exactly 2 bytes");
+        let one = SqlRow::from_pairs(vec![("a".into(), SqlValue::Int(1))]);
+        // { + "a": (name worst 6 + 3) + int worst 20 + } = 31
+        assert_eq!(estimate_row_bytes(&one), 31);
+        assert_eq!(estimate_result_bytes(std::slice::from_ref(&one)), 2 + 31);
+        let two_rows = vec![one.clone(), one.clone()];
+        assert_eq!(
+            estimate_result_bytes(&two_rows),
+            2 + 31 + 1 + 31,
+            "second row pays exactly one separator comma"
+        );
+        let two_members = SqlRow::from_pairs(vec![
+            ("a".into(), SqlValue::Int(1)),
+            ("b".into(), SqlValue::Int(2)),
+        ]);
+        assert_eq!(
+            estimate_row_bytes(&two_members),
+            2 + (6 + 3 + 20) + 1 + (6 + 3 + 20),
+            "second member pays exactly one separator comma"
+        );
+        // and the whole-result estimate still upper-bounds serde output
+        let actual = serde_json::to_string(&serde_json::json!([{"a": 1}, {"a": 1}]))
+            .unwrap()
+            .len() as u64;
+        assert!(estimate_result_bytes(&two_rows) >= actual);
     }
 
     /// #1425: budget construction is fail-closed — no zero, no above

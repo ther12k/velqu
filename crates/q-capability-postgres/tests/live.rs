@@ -434,3 +434,136 @@ async fn live_large_result_spans_multiple_fetch_pages() {
         Some(q_capability_postgres::SqlValue::Int(512))
     ));
 }
+
+/// Packet 3A (Dot P1): a portal query inside an outer transaction
+/// runs under a savepoint and NEVER commits the caller's work —
+/// insert + query + outer ROLLBACK must persist nothing (the old
+/// query path issued its own COMMIT here). And a budget breach
+/// inside the transaction rolls back to the savepoint only: the
+/// outer transaction stays usable and its inserts still commit.
+/// Nested BEGIN is a typed error before anything is sent.
+#[tokio::test]
+async fn live_query_inside_transaction_uses_savepoint_not_commit() {
+    use q_capability_postgres::{
+        run_transaction, ClientExecutor, Outcome, QueryError, QueryExecutor, ResultBudget, SqlParam,
+    };
+    let Some(url) = live_url() else {
+        eprintln!("live: skipped (set VELQU_PG_LIVE_TEST=1 and start the benchmark stack)");
+        return;
+    };
+    let pool = PostgresPool::postgres(url, PoolConfig::new(2, 5_000, 30_000).unwrap());
+    let mut lease = pool.acquire(5_000).await.expect("acquire");
+    let mut exec = ClientExecutor::new(lease.get_mut());
+    exec.execute(
+        "CREATE TABLE IF NOT EXISTS pgcap_sp_test (id TEXT PRIMARY KEY)",
+        &[],
+        5_000,
+    )
+    .await
+    .unwrap();
+    exec.execute("DELETE FROM pgcap_sp_test", &[], 5_000)
+        .await
+        .unwrap();
+
+    // insert + portal query + outer ROLLBACK: nothing persists
+    run_transaction(&mut exec, |tx| {
+        Box::pin(async move {
+            tx.execute(
+                "INSERT INTO pgcap_sp_test (id) VALUES ($1)",
+                &[SqlParam::text("sp_rollback")],
+                5_000,
+            )
+            .await?;
+            let rows = tx.query("SELECT id FROM pgcap_sp_test", &[], 5_000).await?;
+            assert_eq!(rows.len(), 1, "query sees the uncommitted insert");
+            // nested BEGIN rejected typed, outer transaction untouched
+            let err = tx.execute("BEGIN", &[], 5_000).await.unwrap_err();
+            assert!(matches!(err, QueryError::TransactionState(_)), "got {err}");
+            Ok::<_, QueryError>(Outcome::Rollback(()))
+        })
+    })
+    .await
+    .unwrap();
+    assert!(!exec.in_transaction());
+    let rows = exec
+        .query("SELECT id FROM pgcap_sp_test", &[], 5_000)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 0, "query must not have committed the outer tx");
+
+    // budget breach inside the tx: savepoint rollback only, outer
+    // inserts before AND after the breach still commit
+    let mut exec =
+        ClientExecutor::with_budget(lease.get_mut(), ResultBudget::new(1, 1_048_576).unwrap());
+    run_transaction(&mut exec, |tx| {
+        Box::pin(async move {
+            tx.execute(
+                "INSERT INTO pgcap_sp_test (id) VALUES ($1)",
+                &[SqlParam::text("sp_before")],
+                5_000,
+            )
+            .await?;
+            let err = tx
+                .query("SELECT i AS n FROM generate_series(1, 5) AS i", &[], 5_000)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, QueryError::ResultRowsExceeded { max: 1, .. }),
+                "typed budget breach, got {err}"
+            );
+            tx.execute(
+                "INSERT INTO pgcap_sp_test (id) VALUES ($1)",
+                &[SqlParam::text("sp_after")],
+                5_000,
+            )
+            .await?;
+            Ok::<_, QueryError>(Outcome::Commit(()))
+        })
+    })
+    .await
+    .unwrap();
+    let rows = exec
+        .query("SELECT id FROM pgcap_sp_test ORDER BY id", &[], 5_000)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "outer inserts commit despite query breach");
+    exec.execute("DROP TABLE IF EXISTS pgcap_sp_test", &[], 5_000)
+        .await
+        .unwrap();
+}
+
+/// Packet 3A (Dot P2): tiny byte budgets are decided with exact
+/// bracket/separator accounting — a 1-byte budget cannot even hold
+/// `[]`, and an exact-fit budget for the estimate succeeds.
+#[tokio::test]
+async fn live_tiny_byte_budget_charges_exact_array_overhead() {
+    use q_capability_postgres::{ClientExecutor, QueryError, QueryExecutor, ResultBudget};
+    let Some(url) = live_url() else {
+        eprintln!("live: skipped (set VELQU_PG_LIVE_TEST=1 and start the benchmark stack)");
+        return;
+    };
+    let pool = PostgresPool::postgres(url, PoolConfig::new(2, 5_000, 30_000).unwrap());
+    let mut lease = pool.acquire(5_000).await.expect("acquire");
+
+    let mut exec = ClientExecutor::with_budget(lease.get_mut(), ResultBudget::new(10, 1).unwrap());
+    let err = exec
+        .query("SELECT 1 AS n WHERE false", &[], 5_000)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, QueryError::ResultBytesExceeded { bytes: 2, max: 1 }),
+        "empty result still costs the 2 array brackets, got {err}"
+    );
+
+    // exact fit: 2 brackets + row estimate for {n: int}
+    // (2 braces + name worst 6 + 3 + int worst 20 = 31) = 33
+    let mut exec = ClientExecutor::with_budget(lease.get_mut(), ResultBudget::new(10, 33).unwrap());
+    let rows = exec.query("SELECT 1 AS n", &[], 5_000).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let mut exec = ClientExecutor::with_budget(lease.get_mut(), ResultBudget::new(10, 32).unwrap());
+    let err = exec.query("SELECT 1 AS n", &[], 5_000).await.unwrap_err();
+    assert!(
+        matches!(err, QueryError::ResultBytesExceeded { bytes: 33, max: 32 }),
+        "one byte under exact fit breaches, got {err}"
+    );
+}

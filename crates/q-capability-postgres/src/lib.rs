@@ -39,10 +39,11 @@ pub use dialer::{
 };
 pub use executor::ClientExecutor;
 pub use query::{
-    estimate_row_bytes, validate_deadline, validate_query, QueryError, QueryExecutor, ResultBudget,
-    SqlParam, SqlRow, SqlValue, DEFAULT_MAX_RESULT_BYTES, DEFAULT_MAX_RESULT_ROWS,
-    DEFAULT_QUERY_DEADLINE_MS, MAX_PARAM_COUNT, MAX_QUERY_DEADLINE_MS, MAX_QUERY_TEXT_LEN,
-    MAX_RESULT_BYTES_CEILING, MAX_RESULT_ROWS_CEILING,
+    estimate_result_bytes, estimate_row_bytes, validate_deadline, validate_query, QueryError,
+    QueryExecutor, ResultBudget, SqlParam, SqlRow, SqlValue, DEFAULT_MAX_RESULT_BYTES,
+    DEFAULT_MAX_RESULT_ROWS, DEFAULT_QUERY_DEADLINE_MS, MAX_PARAM_COUNT, MAX_QUERY_DEADLINE_MS,
+    MAX_QUERY_TEXT_LEN, MAX_RESULT_BYTES_CEILING, MAX_RESULT_ROWS_CEILING,
+    RESULT_JSON_OVERHEAD_BYTES,
 };
 pub use transaction::{run_transaction, Outcome};
 
@@ -364,6 +365,23 @@ impl<F: Connector> LazyPool<F> {
                 detail: "acquire wait must be positive",
             });
         }
+        self.acquire_until(Instant::now() + Duration::from_millis(wait_ms))
+            .await
+    }
+
+    /// Acquire against an ABSOLUTE deadline instant (Packet 3A): the
+    /// caller fixes one instant at admission and capacity wait +
+    /// connect + later execution share it exactly, with no
+    /// millisecond rounding between stages. An already-expired
+    /// instant is a typed at-capacity error, never a hang.
+    pub async fn acquire_until(
+        &self,
+        abs_deadline: Instant,
+    ) -> Result<PooledConnection<F>, PoolError> {
+        // original budget, for typed-error reporting only
+        let budget = abs_deadline.saturating_duration_since(Instant::now());
+        let budget_ms =
+            budget.as_millis() as u64 + u64::from(!budget.subsec_micros().is_multiple_of(1000));
         {
             let st = self.inner.state.lock().expect("pool state mutex");
             if st.shutting_down {
@@ -376,7 +394,7 @@ impl<F: Connector> LazyPool<F> {
         }
         let waited = Instant::now();
         let permit = match tokio::time::timeout(
-            Duration::from_millis(wait_ms),
+            abs_deadline.saturating_duration_since(Instant::now()),
             self.inner.permits.clone().acquire_owned(),
         )
         .await
@@ -395,10 +413,10 @@ impl<F: Connector> LazyPool<F> {
             }
         };
 
-        // one absolute wait budget: capacity wait + connect together
-        // never exceed wait_ms (Packet 3A deadline-from-admission)
-        let remaining = wait_ms.saturating_sub(waited.elapsed().as_millis() as u64);
-        if remaining == 0 {
+        // one absolute instant: capacity wait + connect together
+        // never pass abs_deadline (Packet 3A deadline-from-admission)
+        let remaining = abs_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             self.inner
                 .counters
                 .at_capacity
@@ -408,7 +426,9 @@ impl<F: Connector> LazyPool<F> {
                 waited_ms: waited.elapsed().as_millis() as u64,
             });
         }
-        let conn = self.take_or_connect(permit, remaining).await?;
+        let conn = self
+            .take_or_connect(permit, abs_deadline, budget_ms)
+            .await?;
         Ok(PooledConnection {
             inner: Some(conn),
             pool: self.inner.clone(),
@@ -419,7 +439,8 @@ impl<F: Connector> LazyPool<F> {
     async fn take_or_connect(
         &self,
         permit: OwnedSemaphorePermit,
-        wait_ms: u64,
+        abs_deadline: Instant,
+        budget_ms: u64,
     ) -> Result<LeasedConn<F::Conn>, PoolError> {
         // scan idle connections first; the state lock is never held
         // across the connect await below
@@ -465,7 +486,8 @@ impl<F: Connector> LazyPool<F> {
         }
 
         let connect = self.inner.connector.connect();
-        let conn = match tokio::time::timeout(Duration::from_millis(wait_ms), connect).await {
+        let left = abs_deadline.saturating_duration_since(Instant::now());
+        let conn = match tokio::time::timeout(left, connect).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
                 self.inner
@@ -479,7 +501,7 @@ impl<F: Connector> LazyPool<F> {
                     .counters
                     .connect_timeouts
                     .fetch_add(1, Ordering::Relaxed);
-                return Err(PoolError::ConnectTimeout { ms: wait_ms });
+                return Err(PoolError::ConnectTimeout { ms: budget_ms });
             }
         };
         self.inner.connects.fetch_add(1, Ordering::Relaxed);
