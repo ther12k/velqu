@@ -441,6 +441,107 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
     // only the dedicated sigwait thread consumes SIGTERM/SIGINT.
     #[cfg(unix)]
     block_shutdown_signals();
+    // Spawn that sigwait thread NOW, before pack load / bundle
+    // load / listen (Astra P2): blocking the signals first but
+    // only creating the consumer after startup stages meant a
+    // startup that hung in those stages neither responded to
+    // SIGTERM nor had a watchdog — the signal stayed pending
+    // forever. The handler therefore runs against shared slots
+    // filled in as startup progresses: it always arms the
+    // watchdog first, flips the lock-free drain gate, and
+    // publishes the plan + host force deadline; the health
+    // slot (coordinator fence/interrupt/begin_drain) is applied
+    // by whichever side observes the other — the handler if
+    // health already exists, startup itself when it creates
+    // health after an early signal. Both paths are idempotent
+    // for the same plan, so a race applying it twice is safe.
+    // A signal during startup thus bounds the process at
+    // force + cleanup budget even if startup never completes;
+    // if startup does complete, serve starts already draining
+    // under the published plan.
+    let drain_config = q_capabilities::DrainConfig::default();
+    let (plan_tx, plan_rx) = tokio::sync::watch::channel(None::<q_capabilities::ShutdownPlan>);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None::<Instant>);
+    let drain_gate = Arc::new(q_capabilities::DrainGate::new());
+    let early_plan: Arc<std::sync::OnceLock<q_capabilities::ShutdownPlan>> =
+        Arc::new(std::sync::OnceLock::new());
+    let health_slot: Arc<std::sync::Mutex<Option<Arc<serve::MultiEngineHealth>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let on_signal = {
+        let sig_plan_tx = plan_tx.clone();
+        let sig_tx = shutdown_tx.clone();
+        let sig_drain_gate = Arc::clone(&drain_gate);
+        let sig_early_plan = Arc::clone(&early_plan);
+        let sig_health_slot = Arc::clone(&health_slot);
+        move || {
+            let plan = q_capabilities::ShutdownPlan::start_now(drain_config);
+            // Arm the process watchdog FIRST, before any lock:
+            // begin_drain takes the coordinator mutex, which a
+            // stuck cleanup path may hold — the watchdog must
+            // already exist before this thread can block on it.
+            // If every Tokio worker then sticks before the force
+            // boundary, the host abort timer and reap cap never
+            // run, but this OS thread still exits the process
+            // incomplete at the total cleanup bound. Normal
+            // completion exits first. Fail closed if the
+            // watchdog could not spawn: no watchdog, no bounded
+            // shutdown — exit incomplete now instead of hanging
+            // past every stated bound.
+            enforce_shutdown_watchdog(arm_shutdown_watchdog(plan), |code| std::process::exit(code));
+            // Record the plan before reading the health slot:
+            // startup stores health first and only then checks
+            // this slot, so one of the two sides always applies
+            // the plan to health (both applying is idempotent).
+            let _ = sig_early_plan.set(plan);
+            let health = sig_health_slot.lock().unwrap().clone();
+            if let Some(health) = &health {
+                // Publish the plan into the coordinator fence
+                // (lock-free) BEFORE the gate flip and host
+                // publication: a latch/settle winning the
+                // coordinator mutex after the force deadline,
+                // before begin_drain below linearizes, must
+                // still force-settle at this plan's deadlines.
+                health.publish_shutdown_plan(plan);
+            }
+            // Flip the lock-free drain gate: admission refuses
+            // new work from this instant without taking any
+            // mutex. Then publish the plan + host force
+            // deadline BEFORE `begin_drain` takes the
+            // coordinator mutex: a contended coordinator lock
+            // must not delay the host cutoff.
+            sig_drain_gate.begin();
+            if let Some(health) = &health {
+                // Pre-arm the worker interrupt deadline NOW:
+                // synchronous JS is interrupted at T+drain even
+                // if the shutdown driver task is not scheduled
+                // until after the force boundary.
+                health.request_worker_interrupt(plan.interrupt_at());
+            }
+            let _ = sig_plan_tx.send(Some(plan));
+            let _ = sig_tx.send(Some(plan.force_at()));
+            if let Some(health) = &health {
+                // Linearize coordinator drain from the same plan
+                // instant. This may wait on the coordinator
+                // mutex; the watchdog, gate, interrupt, and
+                // host deadline above already bound the process
+                // meanwhile.
+                health.begin_drain(plan);
+            }
+            // Health absent (signal during startup): startup
+            // applies fence/interrupt/begin_drain from
+            // `early_plan` when it creates health, and serve
+            // starts under the already-published plan; the
+            // watchdog bounds the process if startup hangs.
+        }
+    };
+    #[cfg(unix)]
+    if !spawn_shutdown_signal_thread(on_signal) {
+        eprintln!(
+            "{}",
+            serde_json::json!({"level":"error","event":"startup.rejected","stage":"signal.thread","error":"could not spawn shutdown signal thread"})
+        );
+        return 2;
+    }
     let t0 = Instant::now();
     let mut stages: Vec<(String, f64)> = Vec::new();
 
@@ -735,105 +836,30 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         stages.push(("listen".into(), t.elapsed().as_secs_f64() * 1000.0));
 
         let host = HttpHost::new(limits);
-        // Spec B3: ONE trusted shutdown plan. The signal thread
-        // captures a single start instant and publishes the plan;
-        // the coordinator deadlines, the T+drain interrupt request,
-        // the host's hard T+drain+interrupt abort deadline, and the
-        // final drain poll all derive from that one instant. No
-        // watcher re-derives its own clock.
-        let drain_config = q_capabilities::DrainConfig::default();
-        let (_plan_tx, plan_rx) =
-            tokio::sync::watch::channel(None::<q_capabilities::ShutdownPlan>);
-        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None::<Instant>);
-
-        // Health + drain gate exist BEFORE the signal thread so the
-        // signal handler itself can linearize drain (coordinator
-        // latch + gate flip) BEFORE notifying the HTTP host.
-        // Otherwise the host stops accepting while keep-alive
-        // requests could still admit until the drain driver task
-        // happened to be scheduled.
+        // Spec B3: ONE trusted shutdown plan, captured by the
+        // signal thread spawned at the top of `run()` (before
+        // pack/bundle load) and published through the shared
+        // slots above; coordinator deadlines, the T+drain
+        // interrupt, the host hard abort deadline, and the
+        // final drain poll all derive from that one instant.
         let health = Arc::new(serve::MultiEngineHealth::with_drain_config(
             engines.iter().map(|e| e.health()).collect(),
             // Aggregate physical bound: per-engine slot capacity x fleet.
             (limits.max_queue.max(1) as u64).saturating_mul(startup_workers.max(1) as u64),
             drain_config,
         ));
-        let drain_gate = Arc::new(q_capabilities::DrainGate::new());
-
-        // SIGTERM/SIGINT → graceful shutdown (RUN-008), handled
-        // on a dedicated OS thread (sigwait; signals were blocked
-        // in run() before any worker existed), spawned
-        // SYNCHRONOUSLY here before the ready line. A Tokio task
-        // was not enough: a pool starved before SIGTERM would
-        // never schedule it, so the watchdog never armed and the
-        // bound it claims never existed.
-        let sig_plan_tx = _plan_tx.clone();
-        let sig_tx = _shutdown_tx.clone();
-        let sig_health = Arc::clone(&health);
-        let sig_drain_gate = Arc::clone(&drain_gate);
-        let on_signal = move || {
-            let plan = q_capabilities::ShutdownPlan::start_now(drain_config);
-            // Arm the process watchdog FIRST, before any lock:
-            // begin_drain takes the coordinator mutex, which a
-            // stuck cleanup path may hold — the watchdog must
-            // already exist before this thread can block on it.
-            // If every Tokio worker then sticks before the force
-            // boundary, the host abort timer and reap cap never
-            // run, but this OS thread still exits the process
-            // incomplete at the total cleanup bound. Normal
-            // completion exits first.
-            // Fail closed if the watchdog could not spawn: no
-            // watchdog, no bounded shutdown — exit incomplete
-            // now instead of hanging past every stated bound.
-            enforce_shutdown_watchdog(arm_shutdown_watchdog(plan), |code| {
-                std::process::exit(code)
-            });
-            // Flip the lock-free drain gate FIRST: admission
-            // refuses new work from this instant without taking
-            // any mutex. Then publish the plan + host force
-            // deadline BEFORE `begin_drain` takes the coordinator
-            // mutex (Astra P2): a contended coordinator lock must
-            // not delay the host cutoff — joins the host consumes
-            // while publication waits would be classified with no
-            // deadline published and could report reap-complete
-            // for cleanup only observed after the reap cutoff.
-            // A racing admit/start sampling `draining=true` in
-            // this window refuses via the coordinator's
-            // drain-signalled flag without starting the drain
-            // clock; deadlines anchor only at `begin_drain(plan)`
-            // below (or the driver's idempotent call).
-            // Publish the plan into the coordinator fence
-            // (lock-free) BEFORE the gate flip and host
-            // publication: a latch/settle winning the
-            // coordinator mutex after the force deadline, before
-            // begin_drain below linearizes, must still
-            // force-settle at this plan's deadlines (Dot P2).
-            sig_health.publish_shutdown_plan(plan);
-            sig_drain_gate.begin();
-            // Pre-arm the worker interrupt deadline NOW, at signal
-            // time: the atomic deadline is in the future (plan
-            // interrupt boundary), so synchronous JS is interrupted
-            // at T+drain even if the shutdown driver task is not
-            // scheduled until after the force boundary. Physical
-            // interruption must not depend on driver scheduling;
-            // no new work admits after the gate flips, so the
-            // armed deadline cannot hit post-drain work.
-            sig_health.request_worker_interrupt(plan.interrupt_at());
-            let _ = sig_plan_tx.send(Some(plan));
-            let _ = sig_tx.send(Some(plan.force_at()));
-            // Linearize coordinator drain from the same plan
-            // instant. This may wait on the coordinator mutex;
-            // the watchdog, gate, interrupt, and host deadline
-            // above already bound the process meanwhile.
-            sig_health.begin_drain(plan);
-        };
-        #[cfg(unix)]
-        if !spawn_shutdown_signal_thread(on_signal) {
-            eprintln!(
-                "{}",
-                serde_json::json!({"level":"error","event":"startup.rejected","stage":"signal.thread","error":"could not spawn shutdown signal thread"})
-            );
-            return 2;
+        // Publish health to the signal handler, THEN check for
+        // a plan captured during startup (the handler records
+        // the plan before reading the slot, so one side always
+        // applies it; both applying is idempotent). An early
+        // signal means serve starts already draining: fence +
+        // interrupt + coordinator drain linearize here, before
+        // the ready line and before any admission.
+        *health_slot.lock().unwrap() = Some(Arc::clone(&health));
+        if let Some(plan) = early_plan.get() {
+            health.publish_shutdown_plan(*plan);
+            health.request_worker_interrupt(plan.interrupt_at());
+            health.begin_drain(*plan);
         }
         #[cfg(not(unix))]
         tokio::spawn(async move { on_signal() });

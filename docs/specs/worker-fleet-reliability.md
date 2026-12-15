@@ -319,11 +319,22 @@ coordinator mutex only while the admission is still logically
 live (expiry observed by the dispatch call itself force-settles
 first), so work force-settled while its pipeline waited on a
 contended engine lock — where the driver could not claim cancel
-— never executes after the force boundary. Finally, shutdown signals are consumed by a dedicated OS
+— never executes after the force boundary. The same dispatch
+linearization covers the shared-integrity latch (B5): work
+started before the latch but not yet dispatched settles typed
+`SharedIntegrityFailure` at the dispatch gate and never
+executes on the untrusted fleet. Finally, shutdown signals are consumed by a dedicated OS
 thread (`sigwait`; SIGTERM/SIGINT are blocked in `run()` before
-any worker thread exists, so all threads inherit the mask),
+any worker thread exists, so all threads inherit the mask, and
+the sigwait thread itself is spawned at the top of `run()`,
+before pack/bundle load and listen — a startup hung in those
+stages still arms the watchdog and is bounded, instead of the
+signal staying pending with no consumer),
 never by a Tokio task: a pool starved before SIGTERM cannot
-delay signal handling. That thread arms a process watchdog
+delay signal handling. A signal captured before health exists
+is recorded in a shared slot; startup applies
+fence/interrupt/begin-drain from it when health is created, so
+serve starts already draining under the published plan. That thread arms a process watchdog
 FIRST — if the watchdog thread cannot spawn, the process exits
 incomplete (`4`) immediately rather than proceed without the
 only starvation-proof bound — then flips the lock-free drain

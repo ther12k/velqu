@@ -1453,7 +1453,13 @@ impl AdmissionCoordinator {
 
     pub fn gates(&self) -> FleetGateSnapshot {
         let g = self.inner.lock().unwrap();
-        fleet_gates(g.states(), g.draining(), g.latched())
+        // A plan published into the fence is draining from that
+        // instant, even before either `begin_drain_plan` caller
+        // installs the drain record (Astra P3): readiness must
+        // not read green in the published-plan window while
+        // admission already refuses.
+        let draining = g.draining() || self.plan_fence.get().is_some();
+        fleet_gates(g.states(), draining, g.latched())
     }
 
     pub fn ledger(&self) -> LedgerSnapshot {
@@ -2364,6 +2370,18 @@ impl Admission {
     /// coordinator; the runtime calls this holding the engine
     /// lock, giving the one lock order engine > ownership >
     /// coordinator.
+    ///
+    /// The shared-integrity latch is the same linearization
+    /// (Astra P2, spec B5): work admitted and started before
+    /// the latch but not yet dispatched must not execute after
+    /// it — the latch settles queued work and suppresses
+    /// unpublished results, but a started-not-dispatched
+    /// admission is in neither set, so without this check the
+    /// handler would still run on a fleet already declared
+    /// untrusted. Refusal settles it typed
+    /// `SharedIntegrityFailure` (aborted) under the same lock;
+    /// the caller's gate-refusal settlement then observes the
+    /// committed outcome and only releases the physical unit.
     pub fn dispatch_if_live<F: FnOnce()>(&self, dispatch: F) -> bool {
         let mut g = self.inner.lock().unwrap();
         let now = g.now_ns();
@@ -2372,6 +2390,14 @@ impl Admission {
             r.started && !r.physical_acked && r.terminal.is_none() && !r.drain_forced
         });
         if !live {
+            return false;
+        }
+        if g.latched() {
+            let _ = g.settle_record_locked(
+                self.admission_id,
+                TerminalOutcome::SharedIntegrityFailure,
+                SettleKind::Aborted,
+            );
             return false;
         }
         dispatch();
@@ -3337,6 +3363,42 @@ mod tests {
         let mut enqueued2 = false;
         assert!(a2.dispatch_if_live(|| enqueued2 = true));
         assert!(enqueued2);
+    }
+
+    #[test]
+    fn dispatch_after_integrity_latch_never_enqueues() {
+        // Astra P2 (spec B5): start -> latch -> dispatch. The
+        // latch settles queued work and suppresses unpublished
+        // results, but a started-not-dispatched admission is in
+        // neither set; dispatch must refuse and settle it typed
+        // SharedIntegrityFailure instead of executing the
+        // handler on an untrusted fleet.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        c.latch_shared_integrity(IntegrityCauseScope::Unknown, "test latch");
+        let mut enqueued = false;
+        assert!(
+            !a.dispatch_if_live(|| enqueued = true),
+            "latched fleet must not dispatch started work"
+        );
+        assert!(!enqueued, "enqueue closure must not run");
+        let record = a.snapshot().unwrap();
+        assert_eq!(
+            record.terminal,
+            Some(TerminalOutcome::SharedIntegrityFailure)
+        );
+        assert_eq!(record.delivery, DeliveryState::SuppressedUntrusted);
+        // Gate-refusal settlement observes the committed
+        // outcome; the physical unit releases exactly once.
+        assert_eq!(
+            a.settle_terminal_aborted(TerminalOutcome::Cancelled),
+            Some(Err(TerminalOutcome::SharedIntegrityFailure))
+        );
+        a.abandon_delivery();
+        a.acknowledge_terminal();
+        assert_eq!(c.ledger().live, 0);
+        assert_eq!(a.snapshot(), None, "acked + final delivery cleans up");
     }
 
     #[test]
