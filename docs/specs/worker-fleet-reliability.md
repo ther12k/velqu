@@ -247,9 +247,13 @@ connections at the force boundary runs their cleanup drops on
 Tokio worker tasks, and the host reap wait is capped by an
 absolute reap deadline (force deadline + `FORCE_REAP_BUDGET`,
 fixed before the abort). Only joins proven at or before that
-deadline are accounted, on EVERY join path — the drain select
-arm, the deadline `try_join_next` sweep, and the post-abort
-reaper share one classification: cleanup finishing late, or the
+deadline are accounted, on EVERY join path — the serving loop's
+join arm at the serving→drain transition (the serving select is
+biased so the shutdown signal wins reliably when signal and join
+are both ready, and a transition join is rechecked against the
+published cutoff), the drain select arm, the deadline
+`try_join_next` sweep, and the post-abort reaper share one
+classification: cleanup finishing late, or the
 serve/reap futures only resuming after the deadline (result and
 timer both already ready), can never retroactively complete the
 reap, and an empty connection set after such a late observation

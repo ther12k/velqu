@@ -51,8 +51,9 @@ pub struct ServeDrain {
     /// settlement and engine exit: `true` only when every connection
     /// task's join was actually OBSERVED (its cleanup drops ran to
     /// completion) at or before the absolute reap deadline, on any
-    /// join path — drain select, deadline sweep, or post-abort
-    /// reaper. A clean join first observed after that deadline is
+    /// join path — serving→drain transition, drain select,
+    /// deadline sweep, or post-abort reaper. A clean join first
+    /// observed after that deadline is
     /// not proof of cleanup by the deadline, however early the task
     /// actually finished. `false` means cleanup was unfinished or
     /// unproven when `serve` stopped waiting — a detached task may
@@ -402,6 +403,14 @@ impl HttpHost {
         // accounting that only starts at drain would report a
         // clean exit 0 for a cleanup failure already observed.
         let mut cleanup_failed_while_serving: usize = 0;
+        // Clean joins consumed by the serving loop AFTER a
+        // shutdown force deadline was already published and its
+        // reap cutoff had passed (serve future parked in the
+        // serving select, resuming late with signal and join both
+        // ready). Unproven like any late drain join: carried
+        // into drain accounting as unfinished, never silently
+        // reaped-while-serving into a false-clean outcome.
+        let mut late_unproven_while_serving: usize = 0;
         // M3-007-C: hyper's graceful-shutdown watcher. When triggered it
         // closes IDLE keep-alive connections immediately and lets
         // IN-FLIGHT requests finish before their connection closes.
@@ -414,7 +423,15 @@ impl HttpHost {
             if let Some(deadline) = *shutdown.borrow() {
                 break deadline;
             }
+            // Biased, signal first: the shutdown signal wins
+            // reliably when it and a connection join (or accept)
+            // are ready at the same wake — an unbiased select
+            // could consume the join first at the serving→drain
+            // transition and bypass the reap-deadline proof rule
+            // below. Join before accept so sustained accept load
+            // cannot starve reaping (#1422 accumulation).
             tokio::select! {
+                biased;
                 changed = shutdown.changed() => {
                     match changed {
                         Ok(()) => {
@@ -431,6 +448,48 @@ impl HttpHost {
                                 break deadline;
                             }
                             break Instant::now() + drain_budget;
+                        }
+                    }
+                }
+                // #1422: reap finished connection tasks during serving so
+                // completed entries cannot accumulate until shutdown. The
+                // branch is disabled while the set is empty; join_next is
+                // cancel-safe, and serving-phase reaps go to the gauge.
+                // Only a late-unproven or failed transition join carries
+                // into drain accounting (below).
+                joined = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(joined) = joined {
+                        self.shared.connections_reaped.fetch_add(1, Ordering::Relaxed);
+                        // Recheck the published plan even though
+                        // the biased select prefers the signal:
+                        // a join consumed around the
+                        // serving→drain transition is classified
+                        // by the same deadline/proof rule as
+                        // every drain join path. A clean join
+                        // first observed after the reap cutoff
+                        // is unproven (unfinished), never a
+                        // serving reap into a false-clean exit;
+                        // an observed abnormal failure is sticky
+                        // either way. Expected cancellation
+                        // counts as joined.
+                        match classify_transition_join(
+                            matches!(&joined, Err(e) if !e.is_cancelled()),
+                            *shutdown.borrow(),
+                            Instant::now(),
+                            drain_budget,
+                        ) {
+                            DrainJoinClass::Completed => {
+                                reaped_while_serving += 1;
+                            }
+                            DrainJoinClass::Failed => {
+                                // Observed failure: still a serving
+                                // reap, and sticky in the outcome.
+                                reaped_while_serving += 1;
+                                cleanup_failed_while_serving += 1;
+                            }
+                            DrainJoinClass::LateUnproven => {
+                                late_unproven_while_serving += 1;
+                            }
                         }
                     }
                 }
@@ -464,24 +523,6 @@ impl HttpHost {
                         }
                     });
                 }
-                // #1422: reap finished connection tasks during serving so
-                // completed entries cannot accumulate until shutdown. The
-                // branch is disabled while the set is empty; join_next is
-                // cancel-safe, and serving-phase reaps go to the gauge,
-                // never into drain accounting.
-                joined = connections.join_next(), if !connections.is_empty() => {
-                    if let Some(joined) = joined {
-                        self.shared.connections_reaped.fetch_add(1, Ordering::Relaxed);
-                        reaped_while_serving += 1;
-                        // Abnormal cleanup failure while serving is
-                        // part of the final cleanup outcome, not
-                        // discarded with the serving-phase reap.
-                        // Expected cancellation counts as joined.
-                        if matches!(&joined, Err(e) if !e.is_cancelled()) {
-                            cleanup_failed_while_serving += 1;
-                        }
-                    }
-                }
             }
         };
         // M3-007-C/D: allow bounded in-flight completion. Idle
@@ -494,8 +535,9 @@ impl HttpHost {
         // resumed then, with the result and the deadline timer
         // both ready). Not proof of cleanup by the deadline:
         // counted unfinished, never completed, on every join
-        // path below.
-        let mut late_unproven: usize = 0;
+        // path — including any already consumed at the
+        // serving→drain transition above.
+        let mut late_unproven: usize = late_unproven_while_serving;
         // Connection tasks whose cleanup panicked — while serving
         // (above) or during drain: accounted as failed, never as
         // completed, and they make the cleanup outcome incomplete
@@ -741,9 +783,10 @@ fn reap_join_within_deadline(observed_at: Instant, reap_deadline: Instant) -> bo
     observed_at <= reap_deadline
 }
 
-/// Classification of one drain-phase connection join, shared by
-/// every join path (drain select arm, deadline `try_join_next`
-/// sweep, post-abort reaper) so no path can bypass the proof rule.
+/// Classification of one connection join, shared by every join
+/// path (serving→drain transition, drain select arm, deadline
+/// `try_join_next` sweep, post-abort reaper) so no path can
+/// bypass the proof rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DrainJoinClass {
     /// Clean (or expected-cancellation) join observed at or before
@@ -771,6 +814,38 @@ fn classify_drain_join(
         DrainJoinClass::Completed
     } else {
         DrainJoinClass::LateUnproven
+    }
+}
+
+/// Classification of a join consumed by the SERVING loop around
+/// the serving→drain transition. With no shutdown deadline
+/// published yet there is no cutoff: clean is completed, an
+/// observed abnormal failure is failed. Once a force deadline
+/// IS published, the same proof rule as drain applies, with the
+/// reap cutoff derived exactly as the drain phase derives it
+/// (force deadline capped by the drain budget from observation,
+/// plus `FORCE_REAP_BUDGET`): a clean join first observed after
+/// that cutoff is unproven, however ready it was when the serve
+/// future resumed; an abnormal failure stays failed.
+fn classify_transition_join(
+    abnormal_failure: bool,
+    published_force_deadline: Option<Instant>,
+    observed_at: Instant,
+    drain_budget: Duration,
+) -> DrainJoinClass {
+    match published_force_deadline {
+        None => {
+            if abnormal_failure {
+                DrainJoinClass::Failed
+            } else {
+                DrainJoinClass::Completed
+            }
+        }
+        Some(force_deadline) => classify_drain_join(
+            abnormal_failure,
+            observed_at,
+            force_deadline.min(observed_at + drain_budget) + FORCE_REAP_BUDGET,
+        ),
     }
 }
 
@@ -1069,6 +1144,49 @@ mod tests {
         );
         assert_eq!(
             classify_drain_join(true, after, deadline),
+            DrainJoinClass::Failed
+        );
+    }
+
+    #[test]
+    fn transition_join_classification_published_cutoff() {
+        // Serving→drain transition: the join arm rechecks the
+        // published plan, so signal+join both ready after the
+        // cutoff can never classify clean, whichever arm the
+        // biased select takes.
+        let force = Instant::now();
+        let budget = Duration::from_secs(10);
+        let cutoff = force + FORCE_REAP_BUDGET;
+        // No deadline published yet: no cutoff applies.
+        assert_eq!(
+            classify_transition_join(false, None, cutoff + Duration::from_secs(60), budget),
+            DrainJoinClass::Completed
+        );
+        assert_eq!(
+            classify_transition_join(true, None, force, budget),
+            DrainJoinClass::Failed
+        );
+        // Published: clean proven only at or before the cutoff.
+        assert_eq!(
+            classify_transition_join(false, Some(force), cutoff, budget),
+            DrainJoinClass::Completed
+        );
+        assert_eq!(
+            classify_transition_join(
+                false,
+                Some(force),
+                cutoff + Duration::from_millis(1),
+                budget
+            ),
+            DrainJoinClass::LateUnproven
+        );
+        // Abnormal failure sticky on both sides of the cutoff.
+        assert_eq!(
+            classify_transition_join(true, Some(force), force, budget),
+            DrainJoinClass::Failed
+        );
+        assert_eq!(
+            classify_transition_join(true, Some(force), cutoff + Duration::from_millis(1), budget),
             DrainJoinClass::Failed
         );
     }

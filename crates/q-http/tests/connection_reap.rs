@@ -759,3 +759,83 @@ async fn clean_join_first_observed_after_reap_deadline_never_completes() {
     assert_eq!(drain.reap_failed, 0, "no failure occurred: {drain:?}");
     drop(sock);
 }
+
+/// Dot P2 (#1453, follow-up): the serving loop itself held one
+/// ungated join. Parked in the SERVING select (handler started,
+/// so accept already happened and serve is waiting on
+/// signal/accept/join), the serve future resumes only after the
+/// reap cutoff with BOTH the shutdown signal and a clean
+/// connection join ready. The signal must win reliably (biased
+/// select) and any join consumed at the transition is
+/// rechecked against the published cutoff — either way the
+/// outcome is deterministically unproven, never a
+/// reaped-while-serving false-clean. Before the fix an unbiased
+/// select could take the join arm first, empty the set, and
+/// report reap_complete=true.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn signal_and_join_both_ready_parked_in_serving_select_never_completes() {
+    let host = HttpHost::new(Limits::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(None::<std::time::Instant>);
+    let started = Arc::new(AtomicUsize::new(0));
+    let handler = {
+        let started = Arc::clone(&started);
+        move |_req: q_http::NativeRequest| {
+            let started = Arc::clone(&started);
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                // Occupy the only worker past force (+300ms) and
+                // the reap deadline (+1.3s); serve stays parked
+                // in its serving select the whole time, then the
+                // connection finishes cleanly.
+                std::thread::sleep(Duration::from_millis(1600));
+                (Ok(plain_ok()), "parked-clean".to_string(), "parked-clean")
+            }
+        }
+    };
+    // Publish from a plain OS thread while the only worker is
+    // blocked: when serve finally resumes, the watch change and
+    // the clean join are both already ready.
+    let signal_started = Arc::clone(&started);
+    let signaller = std::thread::spawn(move || {
+        while signal_started.load(Ordering::SeqCst) < 1 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let force_at = std::time::Instant::now() + Duration::from_millis(300);
+        shutdown_tx
+            .send(Some(force_at))
+            .expect("publish force deadline");
+    });
+    let serve_host = host.clone();
+    let serve = tokio::spawn(async move {
+        serve_host
+            .serve(listener, handler, shutdown_rx, Duration::from_secs(10))
+            .await
+    });
+    let mut sock = TcpStream::connect(addr).await.expect("connect");
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write request");
+    let drain = tokio::time::timeout(Duration::from_secs(10), serve)
+        .await
+        .expect("serve returns")
+        .expect("join serve")
+        .expect("serve ok");
+    signaller.join().expect("signaller thread");
+    assert_eq!(
+        (drain.completed, drain.aborted, drain.reaped_while_serving),
+        (0, 0, 0),
+        "late transition join is neither completed, aborted, nor a serving reap: {drain:?}"
+    );
+    assert!(
+        !drain.reap_complete,
+        "signal+join both ready after the cutoff must not complete: {drain:?}"
+    );
+    assert_eq!(
+        drain.reap_unfinished, 1,
+        "late-observed clean join is unfinished/unproven: {drain:?}"
+    );
+    assert_eq!(drain.reap_failed, 0, "no failure occurred: {drain:?}");
+    drop(sock);
+}
