@@ -1829,6 +1829,50 @@ async fn prearmed_future_interrupt_fires_at_deadline_not_before() {
     eng.shutdown();
 }
 
+/// Spec B3 bounded teardown: a worker stuck in non-cooperative
+/// synchronous JS (no interrupt armed) must not make teardown wait
+/// without bound. shutdown_bounded returns false at its deadline,
+/// stays false on a later call (a detach never upgrades to
+/// success), and Drop afterwards does not re-join. A healthy
+/// engine reports true.
+#[tokio::test]
+async fn shutdown_bounded_detaches_stuck_worker_and_reports_incomplete() {
+    // Healthy engine: bounded teardown completes.
+    let mut healthy = engine();
+    load_default(&mut healthy).unwrap();
+    assert!(
+        healthy.shutdown_bounded(Instant::now() + Duration::from_secs(5)),
+        "healthy worker exits within the teardown deadline"
+    );
+
+    let mut eng = engine();
+    load_default(&mut eng).unwrap();
+    let health = eng.health();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    eng.invoke(spec(902, "loop.infinite", &[200], 60_000), tx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let started = Instant::now();
+    let complete = eng.shutdown_bounded(started + Duration::from_millis(300));
+    let elapsed = started.elapsed();
+    assert!(!complete, "stuck worker teardown is incomplete");
+    assert!(
+        elapsed >= Duration::from_millis(290) && elapsed < Duration::from_secs(2),
+        "bounded teardown returns at its deadline, not unbounded: {elapsed:?}"
+    );
+    assert!(
+        !eng.shutdown_bounded(Instant::now() + Duration::from_secs(5)),
+        "a detached teardown never upgrades to success"
+    );
+
+    // Clean up the detached worker so the test process does not
+    // keep a spinning thread: arm the interrupt now; the worker
+    // unwinds, processes the queued Shutdown, and exits detached.
+    health.request_interrupt(Instant::now());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(eng); // must not hang: handle was detached, not re-joined
+}
+
 #[tokio::test]
 async fn throw_maps_to_engine_failure_with_detail() {
     let mut eng = engine();

@@ -227,6 +227,18 @@ Three distinct guarantees; never conflate them:
    exits. Resources still used by a live generation are never
    reclaimed, freed, or reused.
 
+Runtime teardown is bounded separately from all three: after the
+host drain, engine mutex acquisition and worker join share one
+teardown deadline (2s fleet-wide). A worker not exited by then is
+reported explicitly as incomplete teardown
+(`engineTeardown.incompleteWorkers` in `shutdown.complete`), its
+thread is detached and never re-joined, the process exits without
+unwinding into unbounded joins, and its physical charge stays on
+the books — logical settlement is never equated with worker exit,
+and physical accounting is never released early. Detector/operator
+wiring for the shared-integrity latch remains unimplemented; no
+production-readiness claim follows from this contract.
+
 Physical resource accounting (R2), tracked separately per generation:
 
 ```text

@@ -30,11 +30,14 @@ use tokio::net::TcpListener;
 /// their handler-future drops (cancel guards) on the connection
 /// tasks, and a contended/blocked cleanup could otherwise make the
 /// reap join wait without bound past the force instant. The reap
-/// is capped at this budget; cleanup still unfinished then is
-/// detached to a background reaper (logical settlement already
-/// forced by the coordinator; physical units stay charged until
-/// worker ack), so `serve` returns by force deadline + this
-/// budget on a multi-thread runtime.
+/// wait is capped at this budget, measured from when the force
+/// branch is serviced — it is not a wall-clock guarantee if the
+/// serve task itself is starved before servicing that branch.
+/// Cleanup still unfinished at the cap is simply no longer
+/// awaited: there is no background reaper, the aborted tasks
+/// finish (or not) on their own threads, detached from `serve`.
+/// Logical settlement was already forced by the coordinator;
+/// physical units stay charged until worker ack.
 pub const FORCE_REAP_BUDGET: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -498,19 +501,32 @@ impl HttpHost {
                 connections.abort_all();
                 // Reap without counting: aborted stragglers are reported
                 // as aborted, never as completed. Bounded second
-                // wait (FORCE_REAP_BUDGET): a blocked cleanup drop
-                // must not extend serve() past force + budget;
-                // unfinished cleanup is detached, not awaited.
-                let reap = async {
-                    while connections.join_next().await.is_some() {}
-                    connections
-                };
-                if let Err(elapsed) = tokio::time::timeout(FORCE_REAP_BUDGET, reap).await {
-                    let _ = elapsed;
-                    // The timed-out future owned the JoinSet; its
-                    // drop aborts (already-aborted) tasks without
-                    // waiting, so blocked cleanup finishes on its
-                    // own thread, detached from serve()'s bound.
+                // wait (FORCE_REAP_BUDGET, from when this force
+                // branch is serviced): a blocked cleanup drop must
+                // not extend serve() past that cap. The cap timer
+                // runs on its own OS thread, NOT the tokio timer:
+                // a synchronous blocked drop can occupy the runtime
+                // worker that would otherwise service the timer, so
+                // an async timeout alone does not bound this wait
+                // (observed: reap returned only after the 3s blocked
+                // cleanup finished). At the cap, unfinished cleanup
+                // is simply no longer awaited — the reap task is
+                // detached (dropping its JoinHandle), there is no
+                // background reaper, and the aborted tasks finish
+                // on their own threads.
+                let reap_task =
+                    tokio::spawn(async move { while connections.join_next().await.is_some() {} });
+                let (cap_tx, cap_rx) = tokio::sync::oneshot::channel::<()>();
+                std::thread::spawn(move || {
+                    std::thread::sleep(FORCE_REAP_BUDGET);
+                    let _ = cap_tx.send(());
+                });
+                tokio::select! {
+                    _ = reap_task => {}
+                    _ = cap_rx => {
+                        // Cap reached: reap_task's JoinHandle drops
+                        // here, detaching it; serve() returns now.
+                    }
                 }
                 return Ok(ServeDrain {
                     completed,

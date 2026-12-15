@@ -292,6 +292,9 @@ pub struct QuickJsEngine {
     bridge_counters: Arc<BridgeCounters>,
     /// M3-004-B: owner-thread label for diagnostics (e.g. "svc-0").
     worker_label: Option<String>,
+    /// Set when a bounded teardown detached a still-running worker:
+    /// later bounded calls keep reporting incomplete, never success.
+    teardown_detached: bool,
 }
 
 impl QuickJsEngine {
@@ -347,6 +350,7 @@ impl QuickJsEngine {
             last_error,
             bridge_counters,
             worker_label: Some(thread_name),
+            teardown_detached: false,
         }
     }
 
@@ -495,6 +499,36 @@ impl Engine for QuickJsEngine {
         let _ = self.tx.send(WorkerMsg::Shutdown);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+        }
+    }
+
+    fn shutdown_bounded(&mut self, deadline: std::time::Instant) -> bool {
+        let _ = self.tx.send(WorkerMsg::Shutdown);
+        let Some(handle) = self.handle.take() else {
+            // Already joined, or already detached by an earlier
+            // bounded attempt — a detach stays incomplete forever;
+            // it never upgrades to success on a later call.
+            return !self.teardown_detached;
+        };
+        loop {
+            if handle.is_finished() {
+                let _ = handle.join();
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                // Incomplete teardown: drop the JoinHandle WITHOUT
+                // joining — the worker thread detaches and keeps
+                // whatever physical resources it holds. `Drop` for
+                // this engine then cannot re-join (handle is gone),
+                // so process teardown stays bounded; the caller
+                // reports the incomplete state explicitly and must
+                // not release physical accounting early.
+                drop(handle);
+                self.teardown_detached = true;
+                return false;
+            }
+            std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(2)));
         }
     }
 }

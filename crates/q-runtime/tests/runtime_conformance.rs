@@ -2262,6 +2262,19 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
         straggler_report["drain"]["physicalLive"], 0,
         "worker ack released the physical unit: {complete}"
     );
+    // Bounded teardown (spec B3): the interrupted worker actually
+    // exited, so teardown reports complete with no incomplete
+    // workers — logical settlement and worker exit are separate
+    // facts, both reported.
+    assert_eq!(
+        straggler_report["engineTeardown"]["complete"], true,
+        "engine teardown complete: {complete}"
+    );
+    assert_eq!(
+        straggler_report["engineTeardown"]["incompleteWorkers"],
+        serde_json::json!([]),
+        "no incomplete workers: {complete}"
+    );
     // M3-007-D: interruption is THROUGH ownership — the driver
     // cancels the exact owning invocation exactly once, so the
     // report pins pending:0 deterministically (no orphan).

@@ -805,19 +805,68 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             .await
             .is_ok();
 
-        // deterministic engine teardown after connections drain
+        // Engine teardown after connections drain — BOUNDED
+        // independently of logical settlement (spec B3): taking
+        // each engine mutex and joining its worker used to wait
+        // without any deadline, so a worker stuck in
+        // non-cooperative host work kept the process and the
+        // shutdown report waiting indefinitely even though serve()
+        // returned and logical settlement finished. Now the whole
+        // teardown (mutex acquisition + worker join, fleet-wide)
+        // shares one deadline; a worker not exited by then is
+        // reported explicitly as incomplete teardown below, its
+        // thread is detached (never re-joined by Drop), and its
+        // physical charge is NOT released early. Logical timeout
+        // is never equated with worker exit.
         {
+            const ENGINE_TEARDOWN_BUDGET: std::time::Duration =
+                std::time::Duration::from_secs(2);
+            let teardown_deadline = Instant::now() + ENGINE_TEARDOWN_BUDGET;
+            let mut incomplete_workers: Vec<usize> = Vec::new();
             let mut combined_stats = q_engine::EngineStats::default();
-            for eng in &state.engines {
-                let mut e = eng.lock().unwrap();
-                e.shutdown();
+            for (worker_idx, eng) in state.engines.iter().enumerate() {
+                // Bounded mutex acquisition: try_lock until the
+                // shared teardown deadline, never lock() unbounded.
+                let mut guard = None;
+                loop {
+                    match eng.try_lock() {
+                        Ok(g) => {
+                            guard = Some(g);
+                            break;
+                        }
+                        Err(std::sync::TryLockError::Poisoned(p)) => {
+                            guard = Some(p.into_inner());
+                            break;
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            if Instant::now() >= teardown_deadline {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }
+                }
+                let Some(mut e) = guard else {
+                    // Mutex still contended at the deadline: this
+                    // worker's teardown is incomplete. Its stats
+                    // are not snapshotted (no happens-before edge);
+                    // the report says so via incompleteWorkers.
+                    incomplete_workers.push(worker_idx);
+                    continue;
+                };
+                if !e.shutdown_bounded(teardown_deadline) {
+                    incomplete_workers.push(worker_idx);
+                }
                 // #1423 review hardening: stats are snapshotted AFTER
                 // shutdown — WorkerShared counters are plain atomics
-                // (readable without the worker thread), and the join in
-                // shutdown() gives the happens-before edge, so the report
+                // (readable without the worker thread), and the join
+                // gives the happens-before edge, so the report
                 // includes the shutdown-induced updates (cancellations,
                 // task aborts, defers dropped at shutdown) that a
-                // pre-shutdown snapshot would miss.
+                // pre-shutdown snapshot would miss. For an incomplete
+                // (detached) worker there is no join edge: its
+                // snapshot is best-effort atomics at the deadline,
+                // and engineTeardown.incompleteWorkers says so.
                 let s = e.stats();
                 combined_stats.invocations += s.invocations;
                 combined_stats.policy_calls += s.policy_calls;
@@ -859,6 +908,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // (no orphan invocation); registered/settled expose whether
             // every admission reached a terminal transition.
             let ownership = state.ownership.stats();
+            let teardown_complete = incomplete_workers.is_empty();
             let done = serde_json::json!({
                 "level": "info",
                 "event": "shutdown.complete",
@@ -909,8 +959,30 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     "initialized": fetch_pool.is_initialized(),
                     "drained": fetch_pool_drained,
                 },
+                // Spec B3 bounded teardown: complete only if every
+                // worker thread actually exited by the teardown
+                // deadline. incompleteWorkers lists workers still
+                // running (detached) or whose engine mutex stayed
+                // contended — explicit incomplete state, never
+                // silently equated with logical settlement, and
+                // their physical charge stays on the books above.
+                "engineTeardown": {
+                    "complete": teardown_complete,
+                    "incompleteWorkers": incomplete_workers,
+                },
             });
             println!("{done}");
+            if !teardown_complete {
+                // Supervisor-owned forced exit: a detached worker
+                // (or a contended engine mutex whose Drop would
+                // join unbounded) must not keep the process alive
+                // past the bounded teardown. The report above is
+                // the explicit incomplete state; exit now instead
+                // of unwinding into unbounded joins.
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                std::process::exit(0);
+            }
         }
         0
     })
