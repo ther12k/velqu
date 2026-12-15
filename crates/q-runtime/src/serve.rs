@@ -1361,20 +1361,20 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             enum Completion {
                 Engine(Outcome),
                 OuterTimeout,
-                NoCompletion,
+                ChannelClosed,
             }
             let completion =
                 match tokio::time::timeout(Duration::from_millis(route.deadline_ms + 1000), rx)
                     .await
                 {
                     Ok(Ok(outcome)) => Completion::Engine(outcome),
-                    Ok(Err(_closed)) => Completion::NoCompletion,
+                    Ok(Err(_closed)) => Completion::ChannelClosed,
                     Err(_elapsed) => Completion::OuterTimeout,
                 };
             let (outcome, needs_cancel_notify, timeout_label) = match completion {
                 Completion::Engine(outcome) => (outcome, false, "engine.timeout"),
                 Completion::OuterTimeout => (Outcome::Timeout, true, "outer.timeout"),
-                Completion::NoCompletion => (Outcome::Timeout, true, "engine.no-completion"),
+                Completion::ChannelClosed => (Outcome::Timeout, true, "engine.no-completion"),
             };
             // M3-007-A: the terminal transition settles the ownership
             // binding FIRST — settle is the exactly-once gate. If this
