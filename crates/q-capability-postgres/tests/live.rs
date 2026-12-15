@@ -633,8 +633,22 @@ async fn live_cancelled_transaction_discards_lease_never_parks() {
         )
         .await
         .unwrap();
-        drop(tx); // abandon: poison scope
+        drop(tx); // abandon: sticky unknown, discard-only
+                  // rebinding after abandon must reject, incl. typed control
+        let reuse = exec.execute("SELECT 1", &[], 5_000).await;
+        assert!(reuse.is_err(), "same-lease reuse after abandon rejects");
         drop(exec);
+        {
+            let mut exec = ClientExecutor::leased(&mut lease);
+            let rebound = exec.execute("SELECT 1", &[], 5_000).await;
+            assert!(rebound.is_err(), "rebinding after abandon rejects");
+            let control = exec.begin_transaction(5_000).await;
+            assert!(
+                control.is_err(),
+                "typed control after abandon rejects pre-I/O"
+            );
+        }
+        lease.mark_reusable();
         assert!(lease.is_poisoned(), "abandoned tx lease stays poisoned");
     }
     assert_eq!(
@@ -681,6 +695,11 @@ async fn live_cancelled_transaction_discards_lease_never_parks() {
             drop(begin_fut); // interrupted before acknowledgement
             let reuse = exec.execute("SELECT 1", &[], 5_000).await;
             assert!(reuse.is_err(), "same-lease reuse after unknown rejects");
+            let control = exec.begin_transaction(5_000).await;
+            assert!(
+                control.is_err(),
+                "typed control after unknown rejects pre-I/O"
+            );
         }
         {
             let mut exec = ClientExecutor::leased(&mut lease);

@@ -335,8 +335,15 @@ impl<'c> ClientExecutor<'c> {
     /// Abandon any open/unknown transaction scope: fail-closed,
     /// lease poisoned for discard. Called by handle drop.
     pub fn abandon(&mut self) {
+        // Abandoned begun/failed tx (Dot89 round 2): backend may
+        // still hold the open transaction, so stick unknown —
+        // discard-only. Rebinding a fresh executor or a later
+        // success on this lease can never clear it for reuse.
         if self.tx_state != TxState::Idle {
             self.tx_state = TxState::Failed;
+            if let Some(u) = &self.lease_unknown {
+                u.store(true, Ordering::SeqCst);
+            }
         }
         poison(&self.lease_poison);
     }
@@ -460,6 +467,18 @@ impl<'c> ClientExecutor<'c> {
         control: Control,
         deadline_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
+        // Sticky unknown rejects typed control BEFORE any I/O
+        // (Dot89 round 2): after an interrupted/abandoned scope
+        // the local state may read Idle while the backend state
+        // is unknown — never send BEGIN/COMMIT/ROLLBACK into it.
+        if is_unknown(&self.lease_unknown) {
+            poison(&self.lease_poison);
+            return Box::pin(async move {
+                Err(QueryError::TransactionState(
+                    "lease state unknown after interrupted transaction control; discard the lease",
+                ))
+            });
+        }
         match validate_deadline(deadline_ms) {
             Ok(ms) => {
                 // Typed begin/commit/rollback interruption = unknown
@@ -822,6 +841,10 @@ impl<'c> Drop for ClientExecutor<'c> {
         // must discard, never park (flag already set at BEGIN;
         // this is belt-and-braces for every abandon path).
         if self.tx_state != TxState::Idle {
+            // discard-only, same sticky unknown as abandon()
+            if let Some(u) = &self.lease_unknown {
+                u.store(true, Ordering::SeqCst);
+            }
             poison(&self.lease_poison);
         }
     }
@@ -919,6 +942,46 @@ mod tests {
         guard.disarm();
         drop(guard);
         assert!(!unknown2.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn in_flight_control_cancellation_before_ack_sticks_unknown() {
+        // P3 ack boundary: guard armed inside a pending control
+        // future; cancelling before acknowledgement sticks
+        // unknown, cancelling after disarm (ack) sticks nothing.
+        let unknown: LeasePoison = Arc::new(AtomicBool::new(false));
+        let u = unknown.clone();
+        let fut = async move {
+            let _guard = ControlGuard {
+                unknown: Some(u),
+                poison: None,
+                armed: true,
+            };
+            std::future::pending::<()>().await;
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(10), fut)
+            .await
+            .is_err());
+        assert!(
+            unknown.load(Ordering::SeqCst),
+            "pre-ack cancel: discard only"
+        );
+
+        let unknown2: LeasePoison = Arc::new(AtomicBool::new(false));
+        let u2 = unknown2.clone();
+        let fut = async move {
+            let mut guard = ControlGuard {
+                unknown: Some(u2),
+                poison: None,
+                armed: true,
+            };
+            guard.disarm(); // acknowledged success
+            std::future::pending::<()>().await;
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(10), fut)
+            .await
+            .is_err());
+        assert!(!unknown2.load(Ordering::SeqCst), "post-ack cancel: clean");
     }
 
     #[test]
