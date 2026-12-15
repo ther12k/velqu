@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Regression tests for check-metadata-consistency.py (offline, temp trees)."""
+import importlib.util
+import json
+import pathlib
+import tempfile
+import unittest
+
+spec = importlib.util.spec_from_file_location(
+    "guard", pathlib.Path(__file__).with_name("check-metadata-consistency.py")
+)
+guard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guard)
+
+
+def make_tree(root: pathlib.Path, publish: bool = False, stale: bool = False) -> None:
+    (root / "LICENSE").write_text("MIT License\n\nCopyright\n")
+    (root / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["crates/a"]\n\n[workspace.package]\n'
+        f'license = "MIT"\nrepository = "{guard.REPOSITORY}"\npublish = {str(publish).lower()}\n'
+    )
+    crate = root / "crates/a"
+    crate.mkdir(parents=True)
+    (crate / "Cargo.toml").write_text(
+        '[package]\nname = "a"\nlicense.workspace = true\n'
+        "repository.workspace = true\npublish.workspace = true\n"
+    )
+    for name in sorted(guard.PUBLISHABLE_NPM):
+        pkg = root / "packages" / name.removeprefix("@velqu/")
+        pkg.mkdir(parents=True)
+        (pkg / "package.json").write_text(json.dumps({"name": name, "license": "MIT"}))
+    for name in sorted(guard.INTERNAL_NPM):
+        pkg = root / "packages" / name.removeprefix("@velqu/")
+        pkg.mkdir(parents=True)
+        (pkg / "package.json").write_text(json.dumps({"name": name, "private": True}))
+    docs = root / "docs/beta"
+    docs.mkdir(parents=True)
+    (docs / "KNOWN-LIMITATIONS.md").write_text(
+        "npm packages are private\n" if stale else "npm beta is published\n"
+    )
+
+
+class GuardTest(unittest.TestCase):
+    def test_consistent_tree_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            make_tree(root)
+            self.assertEqual(guard.check(root), [])
+
+    def test_publish_true_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            make_tree(root, publish=True)
+            self.assertTrue(any("publish" in e for e in guard.check(root)))
+
+    def test_internal_private_flip_fails(self):
+        # Dot PR #1449 P2: removing private:true from an internal package
+        # must be rejected against the inventory, not silently accepted
+        # as a new publishable package.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            make_tree(root)
+            manifest = root / "packages/testing/package.json"
+            manifest.write_text(json.dumps({"name": "@velqu/testing", "license": "MIT"}))
+            errors = guard.check(root)
+            self.assertTrue(any("@velqu/testing" in e and "private" in e for e in errors), errors)
+
+    def test_unknown_package_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            make_tree(root)
+            pkg = root / "packages/surprise"
+            pkg.mkdir(parents=True)
+            (pkg / "package.json").write_text(
+                json.dumps({"name": "@velqu/surprise", "license": "MIT"})
+            )
+            self.assertTrue(any("inventory" in e for e in guard.check(root)))
+
+    def test_crate_outside_workspace_members_fails(self):
+        # Dot PR #1449 P3: Cargo check is bound to workspace.members, so a
+        # crate manifest outside that list cannot escape the guard.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            make_tree(root)
+            extra = root / "crates/extra"
+            extra.mkdir(parents=True)
+            (extra / "Cargo.toml").write_text(
+                '[package]\nname = "extra"\nlicense.workspace = true\n'
+                "repository.workspace = true\npublish.workspace = true\n"
+            )
+            self.assertTrue(any("workspace.members" in e for e in guard.check(root)))
+
+    def test_missing_workspace_member_manifest_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            make_tree(root)
+            (root / "crates/a/Cargo.toml").unlink()
+            self.assertTrue(any("missing" in e for e in guard.check(root)))
+
+    def test_stale_limitations_wording_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            make_tree(root, stale=True)
+            self.assertTrue(any("stale" in e for e in guard.check(root)))
+
+
+if __name__ == "__main__":
+    unittest.main()

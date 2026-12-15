@@ -29,8 +29,8 @@ result={
   'packages':items,
   'privatePackageCount':sum(i['private'] for i in items),
   'publishablePackageCount':sum(i['publishable'] for i in items),
-  'verdict':'PREPARED_NOT_PUBLISHED',
-  'disclosure':'All current workspace packages are private; npm publication and beta tag require owner release authorization and repository/license decision.',
+  'verdict':'BETA_PUBLISHED_INTERNAL_PRIVATE',
+  'disclosure':'Publishable @velqu/* packages are live on npm under the beta dist-tag (OD-010); private workspace packages are internal and unpublished. Further publication requires owner release authorization.',
 }
 out.parent.mkdir(parents=True,exist_ok=True); out.write_text(json.dumps(result,indent=2)+'\n'); print(json.dumps(result,indent=2))
 PY

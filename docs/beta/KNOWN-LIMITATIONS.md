@@ -1,4 +1,4 @@
-# Known Limitations — Velqu `0.1.0-beta.1` Release Packet
+# Known Limitations — Velqu `0.1.0-beta.2` Release Packet
 
 This is the canonical known-limitations inventory shipped with the beta
 release packet. Scope and wording follow `docs/beta/LIMITS-AND-NON-GOALS.md`
@@ -49,16 +49,18 @@ is evidenced. This is a public beta: non-SLA, no production-readiness claim.
 
 ## Packaging and publication
 
-14. **npm packages are private.** All 9 `@velqu/*` tarballs are packed and
-    checksummed but unpublished; the `beta`/`next` dist-tag flow is rehearsed
-    (BETA-011-B) and Owner-gated.
-    *(Corrected 2026-10-01, #1398: superseded by OD-010 — the seven
-    publishable packages went live on npm as `0.1.0-beta.1` under the
-    `beta` dist-tag on 2026-09-09; see `docs/beta/PUBLISHING.md`. The
-    Rust runtime binary remains source-distributed.)*
-15. **License selection is an open owner decision.** Workspace crates carry
-    `UNLICENSED-BEFORE-OWNER-DECISION`; npm packages are `NOASSERTION` in the
-    SBOM (`release/sbom.cdx.json` records the posture honestly).
+14. **npm beta is published; internal packages stay private.** The eight
+    publishable `@velqu/*` packages are live on npm as `0.1.0-beta.2`
+    under the `beta` dist-tag (OD-010; see `docs/beta/PUBLISHING.md`).
+    Internal workspace packages remain `private: true` and are not
+    published. The Rust runtime binary remains source-distributed, and
+    further publication remains an owner action.
+15. **MIT licensed; Cargo publication is disabled by default.** Velqu is
+    released under the MIT License (`LICENSE`, decided OD-004); workspace
+    crates and publishable npm packages carry `license = "MIT"`. MIT
+    licensing is not permission to publish: workspace crates set
+    `publish = false` (fail-closed default) and are not published to
+    crates.io until an explicit owner publication decision.
 16. **Advisory scanning unavailable in the build environment.** The SBOM
     covers dependency/license identification; cargo-audit/cargo-deny/
     osv-scanner were not installed (BETA-009-B disclosure).

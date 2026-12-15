@@ -21,6 +21,8 @@ python3 scripts/generate-benchmark-reports.py --check || fail "benchmark-reports
 python3 scripts/analyze-soak.test.py || fail "analyze-soak"
 python3 -B scripts/capture-startup-profile.test.py || fail "startup profiler tests"
 python3 scripts/generate-conformance-report.py --check || fail "conformance-reports"
+python3 scripts/check-metadata-consistency.py || fail "metadata-consistency"
+python3 scripts/check-metadata-consistency.test.py || fail "metadata-consistency tests"
 
 step "Rust workspace formatting"
 cargo fmt --all --check 2>&1 | tail -3 || fail "cargo fmt"

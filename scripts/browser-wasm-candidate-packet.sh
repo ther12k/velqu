@@ -113,7 +113,7 @@ for name, version in JS_PKGS:
         "name": name,
         "version": version,
         "purl": f"pkg:npm/{name.replace('@','%40')}@{version}",
-        "licenses": [{"license": {"id": "NOASSERTION"}}],
+        "licenses": [{"license": {"id": "MIT"}}],
     })
 components.append({
     "type": "file",
@@ -134,7 +134,7 @@ sbom = {
         "properties": [{"name": "velqu:sourceCommit", "value": commit},
                         {"name": "velqu:distribution", "value": "browser-wasm"},
                         {"name": "velqu:licensePosture",
-                         "value": "NOASSERTION pending Owner license decision (AGENTS.md constraint 13)"}],
+                         "value": "MIT (OD-004); publication remains owner-gated"}],
     },
     "components": components,
 }

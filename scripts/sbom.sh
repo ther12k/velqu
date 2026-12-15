@@ -52,10 +52,10 @@ for pkgjson in sorted(glob.glob('packages/*/package.json')):
         'name': name,
         'version': version,
         'purl': f'pkg:npm/%40velqu/{name.split("/")[-1]}@{version}',
-        'licenses': [{'license': {'id': 'NOASSERTION'}}],
+        'licenses': [{'license': {'id': d.get('license') or 'NOASSERTION'}}],
         'properties': [
             {'name': 'velqu:shipped-tarball', 'value': 'true'},
-            {'name': 'velqu:license-posture', 'value': 'owner-decision-pending'},
+            {'name': 'velqu:license-posture', 'value': 'MIT (OD-004)' if d.get('license')=='MIT' else 'unspecified'},
         ],
     })
 
