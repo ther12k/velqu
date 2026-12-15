@@ -367,8 +367,24 @@ impl HttpHost {
                 break deadline;
             }
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if let Some(deadline) = *shutdown.borrow() { break deadline; }
+                changed = shutdown.changed() => {
+                    match changed {
+                        Ok(()) => {
+                            if let Some(deadline) = *shutdown.borrow() { break deadline; }
+                        }
+                        // Sender closed. If it published a deadline
+                        // first, honor it; otherwise this is the
+                        // stated fallback: drain bounded by
+                        // `drain_budget` from closure. Ignoring the
+                        // Err would leave this branch immediately
+                        // ready forever with `None` and never drain.
+                        Err(_) => {
+                            if let Some(deadline) = *shutdown.borrow() {
+                                break deadline;
+                            }
+                            break Instant::now() + drain_budget;
+                        }
+                    }
                 }
                 accepted = listener.accept() => {
                     let (stream, peer_addr) = match accepted {

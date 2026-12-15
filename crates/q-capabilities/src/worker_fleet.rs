@@ -710,11 +710,17 @@ impl RevalidationProof {
 
     fn is_complete(self) -> bool {
         match self {
+            // `latch_epoch`/`generation_set` are the incident binding,
+            // already checked exactly before completeness is consulted.
             RevalidationProof::ArtifactIdentity {
+                latch_epoch: _,
+                generation_set: _,
                 artifact_reverified,
                 generations_replaced_self_checked,
             } => artifact_reverified && generations_replaced_self_checked,
             RevalidationProof::SharedRegistry {
+                latch_epoch: _,
+                generation_set: _,
                 registry_rebuilt_checksum_verified,
                 cross_worker_consistency_verified,
                 generations_replaced_self_checked,

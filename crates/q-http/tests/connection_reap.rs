@@ -294,3 +294,69 @@ async fn mixed_drain_counts_completed_and_aborted_separately() {
     assert_eq!(slow_settled.load(Ordering::SeqCst), 1, "slow settles once");
     drop(slow);
 }
+
+#[tokio::test]
+async fn shutdown_sender_closure_without_deadline_uses_fallback_budget() {
+    // Generic host contract: if the shutdown sender closes WITHOUT ever
+    // publishing a deadline, serve() must enter the stated fallback —
+    // drain bounded by `drain_budget` from closure — not spin on an
+    // immediately-ready `changed()` Err with `None` forever.
+    let host = HttpHost::new(Limits::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(None::<std::time::Instant>);
+
+    let started = Arc::new(AtomicUsize::new(0));
+    let settled = Arc::new(AtomicUsize::new(0));
+    let handler = {
+        let started = Arc::clone(&started);
+        let settled = Arc::clone(&settled);
+        move |_req: q_http::NativeRequest| {
+            let started = Arc::clone(&started);
+            let settled = Arc::clone(&settled);
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                let _guard = SettleGuard(settled);
+                std::future::pending::<()>().await;
+                (Ok(plain_ok()), "closure-test".to_string(), "closure-test")
+            }
+        }
+    };
+
+    let serve_host = host.clone();
+    let serve = tokio::spawn(async move {
+        serve_host
+            .serve(listener, handler, shutdown_rx, Duration::from_millis(300))
+            .await
+    });
+
+    let mut sock = TcpStream::connect(addr).await.expect("connect");
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write request");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while started.load(Ordering::SeqCst) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "handler did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Close the channel without publishing a deadline: the fallback
+    // budget (300ms) bounds the drain, the stuck handler is aborted,
+    // and serve() returns instead of looping on the closed channel.
+    drop(shutdown_tx);
+    let drain = tokio::time::timeout(Duration::from_secs(10), serve)
+        .await
+        .expect("serve returns via closure fallback, not a closed-channel spin")
+        .expect("join serve")
+        .expect("serve ok");
+    assert_eq!(
+        (drain.completed, drain.aborted),
+        (0, 1),
+        "stuck handler aborted at fallback budget expiry"
+    );
+    assert_eq!(settled.load(Ordering::SeqCst), 1, "handler settles once");
+    drop(sock);
+}
