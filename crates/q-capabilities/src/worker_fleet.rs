@@ -2161,6 +2161,39 @@ impl Admission {
         Ok(())
     }
 
+    /// Dispatch linearization vs coordinator terminal state
+    /// (Astra P2): run `dispatch` (the engine enqueue) only if
+    /// this admission is still logically live, holding the
+    /// coordinator mutex across the enqueue so drain
+    /// force-settlement cannot interleave between the check and
+    /// the enqueue. Either the enqueue completes first (the
+    /// invocation is in-flight work the drain then settles), or
+    /// force-settlement linearized first — including expiry
+    /// observed by this call itself via `advance_drain_locked`,
+    /// with no intervening poll — and `dispatch` never runs:
+    /// work whose logical outcome already committed `Cancelled`
+    /// at the force boundary must not execute afterwards merely
+    /// because the shutdown driver could not claim cancel under
+    /// a contended engine lock. `dispatch` must be non-blocking
+    /// (an unbounded channel send) and must not re-enter the
+    /// coordinator; the runtime calls this holding the engine
+    /// lock, giving the one lock order engine > ownership >
+    /// coordinator.
+    pub fn dispatch_if_live<F: FnOnce()>(&self, dispatch: F) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let now = g.now_ns();
+        g.advance_drain_locked(now);
+        let live = g
+            .records
+            .get(&self.admission_id)
+            .is_some_and(|r| r.terminal.is_none() && !r.drain_forced);
+        if !live {
+            return false;
+        }
+        dispatch();
+        true
+    }
+
     /// Caller is abandoning before the worker terminal ack
     /// (outer timeout): hold the live unit in the pending-ack
     /// registry instead of releasing it. Idempotent. A
@@ -3059,6 +3092,43 @@ mod tests {
         a.acknowledge_terminal();
         assert_eq!(c.ledger().live, 0);
         assert_eq!(a.snapshot(), None, "acked + final delivery cleans up");
+    }
+
+    #[test]
+    fn dispatch_after_force_settlement_never_enqueues() {
+        // Astra P2: admission started, then the pipeline waits on
+        // a contended engine lock past the force boundary; the
+        // driver cannot claim cancel under that lock, and logical
+        // force-settlement commits Cancelled. When the lock frees,
+        // dispatch must still refuse — terminal work never
+        // executes after the force boundary.
+        let c = AdmissionCoordinator::with_drain_config(1, 10, DrainConfig::new(1, 1));
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        // Drain began 10ms ago with a 2ms total budget; nobody
+        // polls, so expiry is first observed by dispatch itself.
+        // (Sleep first so the plan instant is after the
+        // coordinator epoch, as in production.)
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        c.begin_drain_at_instant(std::time::Instant::now() - std::time::Duration::from_millis(10));
+        let mut enqueued = false;
+        assert!(
+            !a.dispatch_if_live(|| enqueued = true),
+            "force-settled admission must not dispatch"
+        );
+        assert!(!enqueued, "enqueue closure must not run");
+        let record = a.snapshot().unwrap();
+        assert_eq!(record.terminal, Some(TerminalOutcome::Cancelled));
+        assert!(record.drain_forced);
+        assert_eq!(c.drain_snapshot().logical_pending, 0);
+
+        // Live admission dispatches exactly through the closure.
+        let c2 = AdmissionCoordinator::new(1, 10);
+        let a2 = c2.admit(2).unwrap();
+        assert_eq!(a2.start(), Ok(()));
+        let mut enqueued2 = false;
+        assert!(a2.dispatch_if_live(|| enqueued2 = true));
+        assert!(enqueued2);
     }
 
     #[test]

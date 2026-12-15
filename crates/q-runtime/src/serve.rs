@@ -835,27 +835,33 @@ fn completion_log_json(
     doc
 }
 
-/// Production dispatch gate (Dot P2): claim and dispatch linearize
-/// on the engine lock — the shutdown driver claims cancel only
-/// while holding this same lock. Returns false when a cancel was
-/// already claimed before dispatch: the invocation must never
-/// enqueue (its single cancel delivery was dropped at a worker
-/// with no pending record), and the caller settles it host-side
-/// as a typed draining refusal with no worker ack owed.
+/// Production dispatch gate (Dot P2 + Astra P2): claim and
+/// dispatch linearize on the engine lock — the shutdown driver
+/// claims cancel only while holding this same lock — AND the
+/// enqueue itself linearizes against coordinator terminal state
+/// (`Admission::dispatch_if_live` holds the coordinator mutex
+/// across the enqueue). Returns false when a cancel was already
+/// claimed before dispatch (its single cancel delivery was
+/// dropped at a worker with no pending record) OR when the
+/// admission already settled terminally — e.g. drain
+/// force-settlement committed while this pipeline waited on a
+/// contended engine lock the driver could not claim under. In
+/// both cases the invocation must never enqueue, and the caller
+/// settles it host-side as a typed draining refusal with no
+/// worker ack owed.
 fn dispatch_through_gate(
     ownership: &q_capabilities::InvocationOwnership,
     owner: q_capabilities::InvocationOwner,
+    admission: &q_capabilities::Admission,
     engine: &Mutex<QuickJsEngine>,
     spec: InvocationSpec,
     tx: tokio::sync::oneshot::Sender<Outcome>,
 ) -> bool {
     let mut eng = engine.lock().unwrap();
-    if ownership.begin_dispatch(owner) {
-        eng.invoke(spec, tx);
-        true
-    } else {
-        false
+    if !ownership.begin_dispatch(owner) {
+        return false;
     }
+    admission.dispatch_if_live(|| eng.invoke(spec, tx))
 }
 
 /// Production gate-refusal settlement: never dispatched, so no
@@ -1580,6 +1586,7 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             let dispatched = dispatch_through_gate(
                 &state.ownership,
                 invocation_owner,
+                &admission,
                 &state.engines[worker_idx],
                 spec,
                 tx,
@@ -2592,7 +2599,7 @@ mod dispatch_gate_tests {
         );
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert!(
-            !dispatch_through_gate(&ownership, owner, &engine, spec(1), tx),
+            !dispatch_through_gate(&ownership, owner, &admission, &engine, spec(1), tx),
             "claim-first invocation must not dispatch"
         );
         // Production refusal settlement (typed 503 draining
@@ -2614,7 +2621,7 @@ mod dispatch_gate_tests {
         health.start_admission(&admission, false).expect("start 2");
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert!(
-            dispatch_through_gate(&ownership, owner, &engine, spec(2), tx),
+            dispatch_through_gate(&ownership, owner, &admission, &engine, spec(2), tx),
             "dispatch-first commits"
         );
         // Wait until the handler is actually running.
@@ -2662,6 +2669,70 @@ mod dispatch_gate_tests {
         admission.acknowledge_terminal();
         let ledger = health.ledger();
         assert_eq!((ledger.live, ledger.reserved), (0, 0), "ack releases");
+        engine.lock().unwrap().shutdown();
+    }
+
+    /// Astra P2: dispatch after logical force-settlement. The
+    /// pipeline waited on a contended engine lock past the force
+    /// boundary, so the driver never claimed cancel; ownership
+    /// alone would still commit dispatch. The gate must refuse
+    /// on coordinator terminal state: handler never runs, and
+    /// host-side refusal settlement recovers capacity.
+    #[tokio::test]
+    async fn force_settled_gate_refusal_never_dispatches() {
+        let mut engine = QuickJsEngine::spawn(
+            q_engine_quickjs::QuickJsConfig::default(),
+            tokio::runtime::Handle::current(),
+            Arc::new(q_engine_quickjs::IdentityMapper),
+        );
+        engine
+            .load(
+                "async function test_slow(ctx) { await ctx.native.timer.delay(30000); return { ok: true }; } __velquRegister(\"test.slow\", test_slow);",
+                None,
+                q_engine::EngineLoadPlan::Legacy {
+                    expected_handlers: std::collections::BTreeMap::from([(
+                        "test.slow".to_string(),
+                        String::new(),
+                    )]),
+                },
+            )
+            .expect("load bundle");
+        let config = q_capabilities::DrainConfig::new(1, 1);
+        let health = MultiEngineHealth::with_drain_config(vec![engine.health()], 1, config);
+        let ownership = q_capabilities::InvocationOwnership::with_workers(1, 16);
+        let engine = Mutex::new(engine);
+        // Plan instant after the coordinator epoch, as in
+        // production; force boundary already past at dispatch.
+        std::thread::sleep(Duration::from_millis(50));
+        let admission = health.admit(1, false).expect("admit");
+        let owner = admission.owner();
+        ownership.track_owned(owner).expect("track");
+        health.start_admission(&admission, false).expect("start");
+        health.begin_drain(q_capabilities::ShutdownPlan::new(
+            Instant::now() - Duration::from_millis(10),
+            config,
+        ));
+        let forced = health.poll_drain();
+        assert_eq!(forced.logical_pending, 0, "force-settled logically");
+        assert_eq!(
+            admission.snapshot().and_then(|r| r.terminal),
+            Some(q_capabilities::TerminalOutcome::Cancelled)
+        );
+        // No cancel was ever claimed (driver missed the engine
+        // lock) — ownership alone would dispatch.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(
+            !dispatch_through_gate(&ownership, owner, &admission, &engine, spec(1), tx),
+            "force-settled invocation must not dispatch"
+        );
+        settle_gate_refusal(&ownership, owner, &admission);
+        assert_eq!(
+            engine.lock().unwrap().stats().handler_calls,
+            0,
+            "handler must not run after force-settlement"
+        );
+        let ledger = health.ledger();
+        assert_eq!((ledger.live, ledger.reserved), (0, 0), "capacity recovered");
         engine.lock().unwrap().shutdown();
     }
 }

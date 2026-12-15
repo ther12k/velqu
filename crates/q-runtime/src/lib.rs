@@ -212,6 +212,50 @@ pub fn arm_forced_exit_watchdog_at(outcome: ShutdownOutcome, deadline: Instant) 
         .is_ok()
 }
 
+/// Total cleanup budget AFTER the plan force instant, covering
+/// every bounded stage that follows it: HTTP reap cap (1s,
+/// `q_http::FORCE_REAP_BUDGET`) + fetch-pool drain (5s) + engine
+/// teardown (2s) + shutdown report grace (2s) + bounded runtime
+/// shutdown (2s) + 1s scheduling slack. The pre-armed watchdog
+/// below fires at `force_at + SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE`
+/// only if the process has not already exited through the normal
+/// bounded path — by then shutdown is definitionally incomplete.
+pub const SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE: std::time::Duration =
+    std::time::Duration::from_secs(13);
+
+/// Absolute deadline of the pre-armed shutdown watchdog for
+/// `plan`: one instant derived from the plan's single start.
+pub fn shutdown_watchdog_deadline(plan: q_capabilities::ShutdownPlan) -> Instant {
+    plan.force_at() + SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE
+}
+
+/// Pre-arm the process watchdog at SIGNAL time (Astra P2): an OS
+/// thread, independent of the Tokio runtime, that exits with
+/// [`EXIT_SHUTDOWN_INCOMPLETE`] if shutdown has not completed by
+/// [`shutdown_watchdog_deadline`]. Without it, every Tokio
+/// worker stuck before the force boundary (synchronous cleanup
+/// drops occupying the runtime) means the host abort timer is
+/// never processed, the reap cap thread is never created (it is
+/// spawned after the abort), and no watchdog exists yet — the
+/// process hangs past every stated bound. Arming here, before
+/// the plan is published to the host, makes the bound hold under
+/// runtime starvation. A shutdown completing normally exits the
+/// process before the deadline and the watchdog never fires.
+/// Returns `false` if the thread could not spawn; drain then
+/// proceeds best-effort and the report-path watchdog remains.
+pub fn arm_shutdown_watchdog(plan: q_capabilities::ShutdownPlan) -> bool {
+    arm_forced_exit_watchdog_at(
+        ShutdownOutcome {
+            logical_pending: 1,
+            engine_complete: false,
+            connection_cleanup_complete: false,
+            connection_cleanup_unfinished: 0,
+            connection_cleanup_failed: 0,
+        },
+        shutdown_watchdog_deadline(plan),
+    )
+}
+
 /// Write `report` to stdout on a dedicated writer thread, waiting
 /// on the caller only until `deadline`. Returns `true` iff the
 /// write+flush completed by the deadline. On expiry (blocked
@@ -693,6 +737,13 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // no new work admits after drain begins, so the armed
             // deadline cannot hit post-drain work.
             sig_health.request_worker_interrupt(plan.interrupt_at());
+            // Pre-arm the process watchdog NOW, before publishing
+            // the plan to the host: if every Tokio worker then
+            // sticks before the force boundary, the host abort
+            // timer and reap cap never run, but this OS thread
+            // still exits the process incomplete at the total
+            // cleanup bound. Normal completion exits first.
+            let _ = arm_shutdown_watchdog(plan);
             let _ = sig_plan_tx.send(Some(plan));
             let _ = sig_tx.send(Some(plan.force_at()));
         });
@@ -1351,6 +1402,25 @@ mod detached_log_tests {
         assert!(t0.elapsed() < Duration::from_secs(1));
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn shutdown_watchdog_deadline_is_force_plus_cleanup_budget() {
+        // The pre-armed watchdog must cover every bounded stage
+        // after the force instant (reap 1s + fetch drain 5s +
+        // teardown 2s + report 2s + runtime shutdown 2s + slack)
+        // and no more: firing earlier could kill a shutdown that
+        // would still complete legitimately.
+        let config = q_capabilities::DrainConfig::new(10_000, 2_000);
+        let plan = q_capabilities::ShutdownPlan::new(Instant::now(), config);
+        assert_eq!(
+            super::shutdown_watchdog_deadline(plan),
+            plan.force_at() + super::SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE
+        );
+        assert_eq!(
+            super::SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE,
+            Duration::from_secs(13)
+        );
     }
 
     #[cfg(unix)]

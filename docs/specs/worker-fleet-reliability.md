@@ -304,6 +304,26 @@ on a nanosecond clock derived from the plan's single start
 instant, so flooring the plan start to whole milliseconds can
 never arm interrupt marking before the precise interrupt
 `Instant` the worker/HTTP paths use (snapshot fields report ms).
+The worker interrupt deadline is stored at nanosecond precision,
+matching coordinator classification: flooring it to whole
+milliseconds could interrupt synchronous JS almost 1ms before the
+plan's precise interrupt instant, and that early kill would be
+counted a completion. Dispatch likewise linearizes against
+coordinator terminal state: the engine enqueue runs under the
+coordinator mutex only while the admission is still logically
+live (expiry observed by the dispatch call itself force-settles
+first), so work force-settled while its pipeline waited on a
+contended engine lock — where the driver could not claim cancel
+— never executes after the force boundary. Finally, a process
+watchdog is pre-armed on an OS thread at signal time, before the
+plan is published to the host, exiting incomplete at
+`force_at + 13s` (reap cap + fetch-pool drain + engine teardown +
+report grace + bounded runtime shutdown + slack) if the process
+has not already exited: every Tokio worker stuck before the
+force boundary can starve the host abort timer and the reap cap
+(spawned after the abort), but cannot starve the watchdog. A
+shutdown completing normally exits first and the watchdog never
+fires.
 Cancel delivery is claimed exactly once per invocation through
 the ownership registry — shutdown driver, connection-drop guard,
 and outer-timeout notify share one claim gate, so no

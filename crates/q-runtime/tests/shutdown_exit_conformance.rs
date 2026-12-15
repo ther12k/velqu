@@ -483,3 +483,73 @@ fn startup_ready_line_detached_with_blocked_stdout() {
         started.elapsed()
     );
 }
+
+const STARVED_RUNTIME_CHILD_ENV: &str = "VELQU_SHUTDOWN_STARVED_RUNTIME_CHILD";
+
+/// Regression (Astra P2, #1453): every Tokio worker stuck before
+/// the force boundary means the host abort timer is never
+/// processed and the reap-cap thread (spawned after the abort)
+/// never exists. The process watchdog pre-armed at signal time
+/// on an OS thread must still exit the process incomplete at
+/// the total cleanup bound. Child: arm the watchdog for a plan
+/// whose force instant is already past (deadline ~300ms out),
+/// then block the main thread synchronously for 30s — no timer,
+/// abort, or report path can run. Parent asserts bounded exit
+/// with EXIT_SHUTDOWN_INCOMPLETE.
+#[test]
+fn prearmed_watchdog_exits_starved_process_bounded() {
+    if std::env::var_os(STARVED_RUNTIME_CHILD_ENV).is_some() {
+        let config = q_capabilities::DrainConfig::new(0, 0);
+        // force_at = started_at; watchdog deadline is
+        // force_at + 13s, so start the plan 12.7s in the past
+        // to bring the deadline ~300ms out.
+        let plan = q_capabilities::ShutdownPlan::new(
+            Instant::now() - Duration::from_millis(12_700),
+            config,
+        );
+        assert!(
+            velqu_runtime::arm_shutdown_watchdog(plan),
+            "watchdog thread spawns"
+        );
+        std::thread::sleep(Duration::from_secs(30));
+        std::process::exit(0);
+    }
+    let exe = std::env::current_exe().expect("current exe");
+    let started = Instant::now();
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "prearmed_watchdog_exits_starved_process_bounded",
+            "--nocapture",
+        ])
+        .env(STARVED_RUNTIME_CHILD_ENV, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+    let bound = Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => break status,
+            None => {
+                if started.elapsed() > bound {
+                    let _ = child.kill();
+                    panic!("starved process exceeded {bound:?} — pre-armed watchdog did not fire");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    assert_eq!(
+        status.code(),
+        Some(EXIT_SHUTDOWN_INCOMPLETE),
+        "watchdog exit is incomplete, never 0"
+    );
+    assert!(
+        started.elapsed() < bound,
+        "watchdog bounded the starved process: {:?}",
+        started.elapsed()
+    );
+}

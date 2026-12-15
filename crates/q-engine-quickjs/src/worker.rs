@@ -293,19 +293,23 @@ pub(crate) struct WorkerShared {
     /// set by the interrupt handler when it actually fired; distinguishes a
     /// deadline kill from a genuine error that merely happened near the deadline
     pub interrupted: AtomicBool,
-    /// Epoch for `interrupt_at_ms` (worker creation).
+    /// Epoch for `interrupt_at_ns` (worker creation).
     pub epoch: Instant,
     /// Externally requested interruption deadline (bounded shutdown,
-    /// spec B3): milliseconds since `epoch`, `u64::MAX` = none. Set
+    /// spec B3): nanoseconds since `epoch`, `u64::MAX` = none. Set
     /// lock-free from any thread via `request_interrupt`; the
     /// QuickJS interrupt handler checks it atomically — no blocking
     /// lock on the interrupt path — so a handler stuck in
     /// synchronous JS is interrupted at the drain-window boundary
     /// even though its own invocation deadline is far away and the
-    /// worker message queue cannot reach it. One-way for this worker
-    /// generation: cleared only by worker shutdown cleanup, after
-    /// pending invocations are cancelled.
-    pub interrupt_at_ms: AtomicU64,
+    /// worker message queue cannot reach it. Nanosecond precision
+    /// matches the coordinator's drain classification: flooring to
+    /// whole milliseconds could interrupt JS almost 1ms BEFORE the
+    /// plan's precise interrupt instant, and the coordinator would
+    /// then count that early kill as a completion. One-way for this
+    /// worker generation: cleared only by worker shutdown cleanup,
+    /// after pending invocations are cancelled.
+    pub interrupt_at_ns: AtomicU64,
 }
 
 impl WorkerShared {
@@ -349,21 +353,25 @@ impl WorkerShared {
             defers_dropped_at_shutdown: AtomicU64::new(0),
             interrupted: AtomicBool::new(false),
             epoch: Instant::now(),
-            interrupt_at_ms: AtomicU64::new(u64::MAX),
+            interrupt_at_ns: AtomicU64::new(u64::MAX),
         }
     }
 
     /// Request interruption of synchronous JS at/after `at`
     /// (earliest request wins). Lock-free; safe from any thread.
+    /// The deadline is stored at nanosecond precision — never
+    /// floored to whole milliseconds, which would fire up to
+    /// 1ms before the plan's precise interrupt instant.
     pub(crate) fn request_interrupt(&self, at: Instant) {
-        let ms = u64::try_from(at.saturating_duration_since(self.epoch).as_millis())
-            .unwrap_or(u64::MAX - 1);
-        self.interrupt_at_ms.fetch_min(ms, Ordering::SeqCst);
+        let ns = u64::try_from(at.saturating_duration_since(self.epoch).as_nanos())
+            .unwrap_or(u64::MAX - 1)
+            .min(u64::MAX - 1);
+        self.interrupt_at_ns.fetch_min(ns, Ordering::SeqCst);
     }
 
     fn interrupt_requested(&self) -> bool {
-        let at = self.interrupt_at_ms.load(Ordering::SeqCst);
-        at != u64::MAX && u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX) >= at
+        let at = self.interrupt_at_ns.load(Ordering::SeqCst);
+        at != u64::MAX && u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX) >= at
     }
 
     pub(crate) fn stats(&self) -> EngineStats {
@@ -830,7 +838,7 @@ impl WorkerInner {
         // drain) runs under its own bounded budgets instead of
         // being interrupted instantly.
         self.shared
-            .interrupt_at_ms
+            .interrupt_at_ns
             .store(u64::MAX, Ordering::SeqCst);
         {
             let _phase = PhaseScope::enter(ExecutionPhase::Shutdown);
@@ -4677,5 +4685,29 @@ mod tests {
             "#;
             assert!(ctx.eval::<bool, _>(code_within).unwrap());
         });
+    }
+
+    #[test]
+    fn interrupt_deadline_stored_at_nanosecond_precision_not_floored() {
+        // Astra P2: flooring the interrupt deadline to whole
+        // milliseconds fired up to 1ms before the plan's precise
+        // interrupt instant, and the nanosecond coordinator then
+        // counted the early kill as a completion. The stored
+        // deadline must be exact.
+        let shared = WorkerShared::new();
+        let at = shared.epoch + std::time::Duration::from_nanos(500_500_123);
+        shared.request_interrupt(at);
+        assert_eq!(
+            shared.interrupt_at_ns.load(Ordering::SeqCst),
+            500_500_123,
+            "deadline stored exactly, never floored to 500ms"
+        );
+        assert!(
+            !shared.interrupt_requested(),
+            "future deadline must not fire early"
+        );
+        // Earliest request wins, still exact.
+        shared.request_interrupt(shared.epoch + std::time::Duration::from_nanos(1_500));
+        assert_eq!(shared.interrupt_at_ns.load(Ordering::SeqCst), 1_500);
     }
 }
