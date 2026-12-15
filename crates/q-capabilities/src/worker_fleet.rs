@@ -1258,16 +1258,14 @@ pub struct AdmissionCoordinator {
 fn mint_coordinator_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let id = NEXT
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-            if n == u64::MAX {
-                None
-            } else {
-                Some(n + 1)
-            }
-        })
-        .expect("coordinator identity space exhausted");
-    id
+    NEXT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+        if n == u64::MAX {
+            None
+        } else {
+            Some(n + 1)
+        }
+    })
+    .expect("coordinator identity space exhausted")
 }
 
 impl AdmissionCoordinator {
