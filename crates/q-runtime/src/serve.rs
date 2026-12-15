@@ -325,11 +325,34 @@ mod route_metrics_tests {
 #[derive(Clone)]
 pub struct MultiEngineHealth {
     workers: Vec<q_engine_quickjs::EngineHealth>,
+    /// Packet 2 Phase 1: per-worker state machine slots
+    /// (generation-fenced identity). Engines reaching this
+    /// aggregator are initialized, so slots start Ready at
+    /// generation 0. Admission over eligible states is Phase 2;
+    /// readiness/quarantine queries below keep current behavior.
+    slots: Vec<std::sync::Arc<q_capabilities::WorkerSlot>>,
 }
 
 impl MultiEngineHealth {
     pub fn new(workers: Vec<q_engine_quickjs::EngineHealth>) -> Self {
-        MultiEngineHealth { workers }
+        let slots = (0..workers.len())
+            .map(|i| {
+                let slot = q_capabilities::WorkerSlot::new(i);
+                let _ = slot.apply(q_capabilities::WorkerEvent::InitOk);
+                std::sync::Arc::new(slot)
+            })
+            .collect();
+        MultiEngineHealth { workers, slots }
+    }
+
+    /// Generation-fenced identity of worker `idx`, if present.
+    pub fn identity(&self, idx: usize) -> Option<q_capabilities::WorkerIdentity> {
+        self.slots.get(idx).map(|s| s.identity())
+    }
+
+    /// State-machine state of worker `idx`, if present.
+    pub fn worker_state(&self, idx: usize) -> Option<q_capabilities::WorkerState> {
+        self.slots.get(idx).map(|s| s.state())
     }
 
     #[inline]
@@ -1177,7 +1200,16 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             // above every admission bound, so exhaustion is a contract
             // condition, not steady state — both rejections fail closed
             // with typed problems and the stage metrics unwind.
-            if let Err(track_err) = state.ownership.track(invocation_id, worker_idx) {
+            let invocation_owner = q_capabilities::InvocationOwner {
+                identity: state.health.identity(worker_idx).unwrap_or(
+                    q_capabilities::WorkerIdentity {
+                        worker_index: worker_idx,
+                        generation: 0,
+                    },
+                ),
+                invocation_id,
+            };
+            if let Err(track_err) = state.ownership.track_owned(invocation_owner) {
                 state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
                 return match track_err {
                     q_capabilities::TrackError::AtCapacity { capacity } => {
@@ -1330,7 +1362,15 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             // future is dropped right here (before disarm), the guard's
             // own settle observes None and never re-cancels a delivered
             // outcome.
-            let settled_owner = state.ownership.settle(invocation_id);
+            let terminal_outcome = match &outcome {
+                Outcome::Response { .. } | Outcome::RawResponse { .. } => {
+                    q_capabilities::TerminalOutcome::Success
+                }
+                _ => q_capabilities::TerminalOutcome::Failure,
+            };
+            let settled_owner = state
+                .ownership
+                .settle_terminal(invocation_id, terminal_outcome);
             cancel_guard.disarm();
             debug_assert!(
                 settled_owner.is_some(),
@@ -1822,7 +1862,11 @@ impl Drop for CancelOnDrop<'_> {
             // delivers `cancel` to the owning engine only when this drop IS the
             // terminal transition. A racing delivered outcome consumed
             // the binding first, so the cancel is never re-delivered.
-            if let Some(owner) = self.state.ownership.settle(self.invocation_id) {
+            if let Some((owner, _)) = self.state.ownership.settle_terminal(
+                self.invocation_id,
+                q_capabilities::TerminalOutcome::Cancelled,
+            ) {
+                let owner = owner.identity.worker_index;
                 if owner < self.state.engines.len() {
                     if let Ok(mut eng) = self.state.engines[owner].lock() {
                         eng.cancel(self.invocation_id);

@@ -41,6 +41,12 @@ pub mod shared_handles;
 pub mod shutdown;
 pub mod stream_buffer;
 pub mod text_encoding;
+pub mod worker_fleet;
+pub use worker_fleet::{
+    fleet_gates, saturation_event, transition, FleetGateSnapshot, IllegalTransition,
+    InvocationOwner, TerminalOutcome, TerminalSettlement, WorkerEvent, WorkerIdentity,
+    WorkerSlot, WorkerState,
+};
 pub mod url_model;
 
 pub use abort::{AbortControllerModel, AbortSignalModel, SignalState};
@@ -86,7 +92,7 @@ pub use identity::{
 };
 pub use inventory::{CapabilityInventory, InventoryEntry, InventoryError};
 pub use invocation::{
-    InvocationOwnership, InvocationOwnershipStats, TrackError,
+    InvocationOwnership, InvocationOwnershipStats, SettleError, TrackError,
     DEFAULT_INVOCATION_TRACKING_CAPACITY, MAX_INVOCATION_TRACKING_CAPACITY,
 };
 pub use load_shed::{LoadShedCounters, LoadShedReason, LOAD_SHED_KINDS};
