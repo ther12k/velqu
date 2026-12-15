@@ -9,7 +9,12 @@ Asserts, without any network/registry access:
 - npm packages match the explicit owner-approved inventory below exactly:
   publishable ones are non-private with license=MIT, internal ones stay
   `private: true`; any status change or unknown package fails closed;
-- KNOWN-LIMITATIONS carries no stale pre-decision wording.
+- KNOWN-LIMITATIONS carries no stale pre-decision wording;
+- the narrowed startup claim (#1428) stays honest in AGENTS.md,
+  docs/beta/ARCHITECTURE.md, and docs/beta/KNOWN-LIMITATIONS.md: each
+  doc carries the canonical scoped disclosure verbatim (default v1 path,
+  post-ready-line derivation, metric boundary), and no contradictory
+  zero-schema-compilation claim returns in any phrasing.
 
 MIT licensing is not permission to publish: flipping publish or removing
 `private: true` requires an explicit owner publication decision, and this
@@ -17,6 +22,7 @@ guard must be updated in the same change that records it.
 """
 import json
 import pathlib
+import re
 import sys
 import tomllib
 
@@ -47,6 +53,47 @@ STALE = [
     "npm packages are private",
     "License selection is an open owner decision",
 ]
+
+# Canonical scoped startup disclosure (#1428). Every claim doc must carry
+# this sentence verbatim (whitespace/backticks normalized): it scopes the
+# claim to the default v1 path, discloses the post-ready-line derivation,
+# and fixes the metric boundary, so scattered keywords cannot pass.
+CANONICAL_STARTUP_DISCLOSURE = (
+    "Canonical startup disclosure (#1428): on the default v1 load path, "
+    "schema codec tables (decoder/encoder programs) are derived from the "
+    "pack's SchemaIr at startup after the ready line; \"startup\" means "
+    "process start to first accepted request, and startupMs covers "
+    "recorded stages only and excludes that post-ready-line derivation."
+)
+# Contradictory zero-schema-compilation claims, any phrasing. A match is
+# only honest when the same sentence frames it as a target/not-claimed
+# (see _TARGET_FRAMING); otherwise it contradicts the disclosure above.
+_CONTRADICTORY_CLAIMS = [
+    re.compile(r"\b(zero|no|never|without)\b[^.;]{0,80}\bschema\b[^.;]{0,60}\b(compil\w*|deriv\w*)"),
+    re.compile(r"\bschema\b[^.;]{0,60}\b(compil\w*|deriv\w*)\b[^.;]{0,40}\b(zero|none|never|not performed|does not happen)\b"),
+    re.compile(r"\b(startup|boot)\b[^.;]{0,40}\b(compiles|derives)\b[^.;]{0,20}\b(no|zero|never)\b[^.;]{0,30}\bschema"),
+    re.compile(r"\bschemas?\b[^.;]{0,40}\b(are|is)\s+not\s+(compiled|derived)\b"),
+    re.compile(r"\bno\s+compilation\s+of\s+schemas?\b"),
+    re.compile(r"\b(never|does not|doesn't|will not|won't)\b[^.;]{0,30}\b(compil\w*|deriv\w*)\b[^.;]{0,40}\bschema"),
+]
+_TARGET_FRAMING = (
+    "target", "awaits", "pending", "not a current claim", "not claimed",
+    "not met", "violated", "contrary", "not yet",
+)
+
+
+def _normalized(text: str) -> str:
+    return " ".join(text.replace("`", "").split()).lower()
+
+
+def _contradictory_claims(text: str) -> list[str]:
+    hits = []
+    for sentence in re.split(r"(?<=[.;])\s+", _normalized(text)):
+        if any(frame in sentence for frame in _TARGET_FRAMING):
+            continue
+        if any(pattern.search(sentence) for pattern in _CONTRADICTORY_CLAIMS):
+            hits.append(sentence.strip())
+    return hits
 
 
 def check(root: pathlib.Path) -> list[str]:
@@ -139,6 +186,32 @@ def check(root: pathlib.Path) -> list[str]:
         for stale in STALE:
             if stale in text:
                 errors.append(f"KNOWN-LIMITATIONS.md contains stale wording: {stale!r}")
+
+    # Narrowed startup claim (#1428): codec tables ARE derived at startup
+    # on the default v1 path. Each claim doc must carry the canonical
+    # scoped disclosure verbatim (default v1, post-ready derivation,
+    # metric boundary) -- scattered keywords do not pass -- and no doc
+    # may contradict it with a zero-schema-compilation claim in any
+    # phrasing (target/not-claimed framing excepted).
+    canonical = _normalized(CANONICAL_STARTUP_DISCLOSURE)
+    for rel in ("AGENTS.md", "docs/beta/ARCHITECTURE.md", "docs/beta/KNOWN-LIMITATIONS.md"):
+        doc = root / rel
+        if not doc.exists():
+            errors.append(f"{rel}: missing; startup-claim guard cannot verify it")
+            continue
+        text = doc.read_text()
+        if canonical not in _normalized(text):
+            errors.append(
+                f"{rel}: must carry the canonical scoped startup disclosure "
+                "verbatim (default v1 path, post-ready-line derivation, "
+                "startupMs metric boundary) (#1428)"
+            )
+        for hit in _contradictory_claims(text):
+            errors.append(
+                f"{rel}: contradictory zero-schema-compilation claim "
+                f"{hit!r}; codec derivation at startup must stay "
+                "disclosed (#1428)"
+            )
     return errors
 
 
