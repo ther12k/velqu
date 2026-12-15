@@ -356,11 +356,16 @@ impl MultiEngineHealth {
     }
 
     /// Snapshot of live engine poison flags, by worker index.
-    /// Fed into the coordinator's atomic admit/start calls so
-    /// gate sync and the decision share one linearization
-    /// point — poison or drain observed in the snapshot cannot
-    /// interleave between sync and decision. Drain is one-way
-    /// (DrainGate never un-flips), so syncing only latches it.
+    /// Sampled-flag contract: flags are read here, BEFORE the
+    /// coordinator lock is taken inside admit/start; they are
+    /// not re-read under that lock. A poison flip after this
+    /// sampling is not guaranteed visible to the decision that
+    /// consumes the snapshot — the next admission/start (or
+    /// readiness sync) observes it. A flip present in the
+    /// snapshot is applied and decided on atomically. Drain is
+    /// one-way (DrainGate never un-flips) and additionally
+    /// latches directly via `begin_drain`, so a sampled-false
+    /// drain cannot un-latch a coordinator already draining.
     fn quarantine_flags(&self) -> Vec<bool> {
         self.workers.iter().map(|w| w.is_quarantined()).collect()
     }
@@ -391,8 +396,10 @@ impl MultiEngineHealth {
     /// coordinator lock acquisition (linearized vs the
     /// shutdown drain flip: start either precedes it as
     /// in-flight work or rejects typed Draining unwound; a
-    /// worker poisoned between admission and dispatch rejects
-    /// WorkerIneligible). The caller must not invoke the
+    /// worker whose poison is present in the sampled snapshot
+    /// rejects WorkerIneligible — poison flipping after
+    /// sampling is caught by the next decision, per the
+    /// sampled-flag contract). The caller must not invoke the
     /// engine on Err.
     pub fn start_admission(
         &self,

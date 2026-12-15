@@ -530,38 +530,15 @@ impl AdmissionCoordinator {
         self.inner.lock().unwrap().rejections[reason.index()]
     }
 
-    /// Worker terminal ack by owner ONLY when it names exactly
-    /// one pending unit. Exact admission identity is mandatory:
-    /// if two or more pending units share the owner (caller
-    /// invocation-id reuse on one generation), an owner ack is
-    /// ambiguous — it could release a unit whose worker is
-    /// still cleaning up while the acked one keeps holding —
-    /// so it is rejected with NO mutation and returns false;
-    /// the caller must use `acknowledge_terminal_admission`
-    /// with the exact admission id. Zero pending is likewise a
-    /// no-op false (late/duplicate ack, never double release).
-    pub fn acknowledge_terminal(&self, owner: InvocationOwner) -> bool {
-        let mut g = self.inner.lock().unwrap();
-        let mut matches = g
-            .pending_terminal_acks
-            .iter()
-            .filter(|(_, o)| **o == owner)
-            .map(|(id, _)| *id);
-        let key = match (matches.next(), matches.next()) {
-            (Some(id), None) => Some(id),
-            // Zero: nothing pending. Two or more: ambiguous.
-            _ => None,
-        };
-        match key {
-            Some(id) => {
-                g.pending_terminal_acks.remove(&id);
-                g.live = g.live.saturating_sub(1);
-                true
-            }
-            None => false,
-        }
-    }
-
+    /// NOTE: there is deliberately NO owner-only terminal ack.
+    /// InvocationOwner is not unique under caller invocation-id
+    /// reuse, and even a currently-unique owner match is unsafe:
+    /// a delayed ack for an already-released admission could
+    /// arrive after a new same-owner admission became the sole
+    /// pending unit and release THAT unit while its worker is
+    /// still cleaning up. Terminal acks are exact-admission-id
+    /// only (`acknowledge_terminal_admission`, or the Admission
+    /// handle's own ack, which is keyed by its exact id).
     /// Worker terminal ack for one exact admission id: releases
     /// its held physical unit exactly once. Returns false if
     /// that admission has no pending unit (duplicate/late ack).
@@ -613,10 +590,19 @@ impl AdmissionCoordinator {
 
     /// Apply externally-observed gate signals (engine poison
     /// flags, runtime drain) to coordinator state. Caller must
-    /// already hold the coordinator lock: gate sync and the
-    /// admission/start decision it feeds are one linearization
-    /// point, so a quarantine/drain observed in the snapshot
-    /// can never slip between sync and decision.
+    /// already hold the coordinator lock: applying the snapshot
+    /// and the admission/start decision it feeds are one
+    /// linearization point.
+    ///
+    /// Sampled-flag contract: `quarantined`/`draining` are a
+    /// snapshot the caller sampled BEFORE acquiring the
+    /// coordinator lock; they are not re-read under the lock.
+    /// A poison/drain flip that happens after sampling is
+    /// therefore NOT guaranteed visible to this decision (it is
+    /// observed by the next sync/admission/start, and drain
+    /// additionally latches via `set_draining` from the shutdown
+    /// task). What IS guaranteed: a flip present in the sampled
+    /// snapshot can never slip between sync and decision.
     fn apply_gates_locked(g: &mut CoordinatorInner, draining: bool, quarantined: &[bool]) {
         for (i, slot) in g.slots.iter().enumerate() {
             if quarantined.get(i).copied().unwrap_or(false)
@@ -634,6 +620,8 @@ impl AdmissionCoordinator {
     /// acquisition as the admission decision (runtime dispatch
     /// path). Equivalent to syncing quarantine/drain and then
     /// `admit`, minus the interleaving window between them.
+    /// `draining`/`quarantined` are caller-sampled (see
+    /// sampled-flag contract on `apply_gates_locked`).
     pub fn admit_with_gates(
         &self,
         invocation_id: u64,
@@ -780,10 +768,13 @@ impl Admission {
 
     /// Start with gate sync linearized into the same lock
     /// acquisition as revalidation (runtime dispatch path):
-    /// the quarantine/drain snapshot is applied and the
-    /// Queued -> Running decision taken atomically, so no
-    /// observed poison or drain flip can interleave between
-    /// sync and start. Linearization contract vs shutdown:
+    /// the caller-sampled quarantine/drain snapshot (sampled
+    /// before this lock; a flip after sampling is observed by
+    /// the next decision, not guaranteed here — see
+    /// sampled-flag contract on `apply_gates_locked`) is
+    /// applied and the Queued -> Running decision taken
+    /// atomically, so no flip present in the snapshot can
+    /// interleave between sync and start. Linearization contract vs shutdown:
     /// either this lock acquisition precedes `set_draining`
     /// (start succeeds; the invocation is in-flight work the
     /// drain then waits on) or it follows it (typed Draining,
@@ -1315,7 +1306,7 @@ mod tests {
         // is delayed; the unit must stay counted.
         let c = AdmissionCoordinator::new(2, 1);
         let a = c.admit(1).unwrap();
-        let owner = a.owner();
+        let id_a = a.admission_id();
         assert_eq!(a.start(), Ok(()));
         drop(a);
         assert_eq!(
@@ -1334,25 +1325,28 @@ mod tests {
             "delayed cleanup cannot oversubscribe the bound"
         );
         // Worker terminal ack releases exactly once.
-        assert!(c.acknowledge_terminal(owner));
-        assert!(!c.acknowledge_terminal(owner), "duplicate ack no-op");
+        assert!(c.acknowledge_terminal_admission(id_a));
+        assert!(
+            !c.acknowledge_terminal_admission(id_a),
+            "duplicate ack no-op"
+        );
         assert_eq!(c.ledger().committed(), 0);
 
         // Timeout path: explicit detach, then drop, then late ack.
         let b = c.admit(3).unwrap();
-        let owner_b = b.owner();
+        let id_b = b.admission_id();
         assert_eq!(b.start(), Ok(()));
         b.detach_awaiting_terminal_ack();
         b.detach_awaiting_terminal_ack();
         assert_eq!(c.ledger().awaiting_ack, 1);
         drop(b);
         assert_eq!(c.ledger().live, 1, "still held after detach + drop");
-        assert!(c.acknowledge_terminal(owner_b));
+        assert!(c.acknowledge_terminal_admission(id_b));
         assert_eq!(c.ledger().committed(), 0);
     }
 
     #[test]
-    fn duplicate_owner_ack_is_ambiguous_exact_id_mandatory() {
+    fn duplicate_owner_delayed_ack_exact_id_only() {
         // Caller invocation-id reuse on the same worker/generation
         // yields two admissions with the SAME InvocationOwner.
         // Their pending terminal acks must not collapse into one
@@ -1364,7 +1358,6 @@ mod tests {
         assert_eq!(a.owner(), b.owner(), "duplicate owner precondition");
         assert_ne!(a.admission_id(), b.admission_id(), "ids stay unique");
         let (id_a, id_b) = (a.admission_id(), b.admission_id());
-        let owner = a.owner();
         assert_eq!(a.start(), Ok(()));
         assert_eq!(b.start(), Ok(()));
         drop(a);
@@ -1380,29 +1373,32 @@ mod tests {
             "both duplicate-owner units held pending ack"
         );
         assert_eq!(c.admit(8).err(), Some(AdmissionRejection::PhysicalCapacity));
-        // Owner ack is ambiguous with two pending units for the
-        // same owner: rejected, NO mutation (it must never
-        // release an arbitrary one of them).
-        assert!(!c.acknowledge_terminal(owner), "ambiguous owner ack");
-        assert_eq!(
-            c.ledger(),
-            LedgerSnapshot {
-                live: 2,
-                reserved: 0,
-                awaiting_ack: 2,
-                bound: 2
-            },
-            "ambiguous ack mutated nothing"
-        );
-        // Exact admission identity is mandatory and releases
-        // each unit exactly once; neither leaks.
+        // No owner-only ack exists (removed): exact admission
+        // identity is the only ack path, so an ack can never
+        // release an arbitrary same-owner unit.
         assert!(c.acknowledge_terminal_admission(id_a));
         assert_eq!(c.ledger().live, 1);
         assert_eq!(c.ledger().awaiting_ack, 1);
-        // Now the owner names exactly one pending unit again.
-        assert!(c.acknowledge_terminal(owner));
+        // Delayed duplicate ack for the already-released id_a
+        // arrives while id_b (same owner) is the sole pending
+        // unit: non-mutating, id_b stays charged. (An owner-only
+        // ack would have wrongly released id_b here.)
+        assert!(
+            !c.acknowledge_terminal_admission(id_a),
+            "delayed ack for released admission is a no-op"
+        );
+        assert_eq!(
+            c.ledger(),
+            LedgerSnapshot {
+                live: 1,
+                reserved: 0,
+                awaiting_ack: 1,
+                bound: 2
+            },
+            "other same-owner admission stays charged"
+        );
+        assert!(c.acknowledge_terminal_admission(id_b));
         assert_eq!(c.ledger().committed(), 0);
-        assert!(!c.acknowledge_terminal(owner), "late ack is a no-op");
         assert!(!c.acknowledge_terminal_admission(id_b), "exact ack once");
     }
 
