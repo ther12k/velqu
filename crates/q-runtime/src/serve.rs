@@ -455,16 +455,16 @@ impl MultiEngineHealth {
     }
 
     /// Atomic admission: eligible worker + ledger reservation.
-    /// `draining` is the DrainGate state read at the call site,
-    /// synced before the decision so a drain that began after
-    /// the route-level gate check still refuses admission typed.
+    /// The live DrainGate is re-read under the coordinator
+    /// lock (Dot P2): a caller that sampled `false` before the
+    /// flip but reaches admission after it still refuses typed.
     pub fn admit(
         &self,
         invocation_id: u64,
-        draining: bool,
+        drain_gate: &q_capabilities::DrainGate,
     ) -> Result<q_capabilities::Admission, q_capabilities::AdmissionRejection> {
         self.coordinator
-            .admit_with_gates(invocation_id, draining, &self.quarantine_flags())
+            .admit_with_gates(invocation_id, drain_gate, &self.quarantine_flags())
     }
 
     /// Queued -> Running dispatch boundary: quarantine + drain
@@ -480,9 +480,9 @@ impl MultiEngineHealth {
     pub fn start_admission(
         &self,
         admission: &q_capabilities::Admission,
-        draining: bool,
+        drain_gate: &q_capabilities::DrainGate,
     ) -> Result<(), q_capabilities::AdmissionRejection> {
-        admission.start_with_gates(draining, &self.quarantine_flags())
+        admission.start_with_gates(drain_gate, &self.quarantine_flags())
     }
 
     pub fn ledger(&self) -> q_capabilities::LedgerSnapshot {
@@ -1377,7 +1377,7 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             // by reason in the coordinator; no unbounded queueing.
             let admission = match state
                 .health
-                .admit(invocation_id, state.drain_gate.is_draining())
+                .admit(invocation_id, &state.drain_gate)
                 .map(Arc::new)
             {
                 Ok(admission) => admission,
@@ -1555,10 +1555,7 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             // `start`, so unwind ownership/metrics and fail closed
             // with the typed reason (client retries, a healthy
             // peer can take it).
-            if let Err(reason) = state
-                .health
-                .start_admission(&admission, state.drain_gate.is_draining())
-            {
+            if let Err(reason) = state.health.start_admission(&admission, &state.drain_gate) {
                 let _ = state.ownership.settle_terminal_as(
                     invocation_owner,
                     q_capabilities::TerminalOutcome::Cancelled,
@@ -2593,10 +2590,14 @@ mod dispatch_gate_tests {
 
         // Claim-first: admit + track + start, driver claims
         // cancel before the gate, gate refuses.
-        let admission = health.admit(1, false).expect("admit 1");
+        let admission = health
+            .admit(1, &q_capabilities::DrainGate::new())
+            .expect("admit 1");
         let owner = admission.owner();
         ownership.track_owned(owner).expect("track 1");
-        health.start_admission(&admission, false).expect("start 1");
+        health
+            .start_admission(&admission, &q_capabilities::DrainGate::new())
+            .expect("start 1");
         assert!(
             ownership.claim_cancel_on(1, owner.identity.worker_index),
             "driver claims pre-dispatch"
@@ -2619,10 +2620,14 @@ mod dispatch_gate_tests {
 
         // Dispatch-first at the recovered bound: charged until
         // the worker terminal ack, not released by settlement.
-        let admission = health.admit(2, false).expect("admit 2 at recovered bound");
+        let admission = health
+            .admit(2, &q_capabilities::DrainGate::new())
+            .expect("admit 2 at recovered bound");
         let owner = admission.owner();
         ownership.track_owned(owner).expect("track 2");
-        health.start_admission(&admission, false).expect("start 2");
+        health
+            .start_admission(&admission, &q_capabilities::DrainGate::new())
+            .expect("start 2");
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert!(
             dispatch_through_gate(&ownership, owner, &admission, &engine, spec(2), tx),
@@ -2708,10 +2713,14 @@ mod dispatch_gate_tests {
         // Plan instant after the coordinator epoch, as in
         // production; force boundary already past at dispatch.
         std::thread::sleep(Duration::from_millis(50));
-        let admission = health.admit(1, false).expect("admit");
+        let admission = health
+            .admit(1, &q_capabilities::DrainGate::new())
+            .expect("admit");
         let owner = admission.owner();
         ownership.track_owned(owner).expect("track");
-        health.start_admission(&admission, false).expect("start");
+        health
+            .start_admission(&admission, &q_capabilities::DrainGate::new())
+            .expect("start");
         health.begin_drain(q_capabilities::ShutdownPlan::new(
             Instant::now() - Duration::from_millis(10),
             config,

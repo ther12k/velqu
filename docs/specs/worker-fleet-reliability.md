@@ -108,6 +108,11 @@ Admission is one logically atomic operation. It must linearize against
 worker state, slot + queue capacity reservation, and invocation
 ownership bind. No global mutex is mandated; any synchronization is
 acceptable if the invariant is provable by the race tests below.
+The drain gate is re-read live under the coordinator lock at
+admit/start (never a caller-sampled boolean): a request that
+sampled `false` before the flip but acquires the lock after it
+refuses; a flip after the re-read linearizes after that decision
+(in-flight work the drain waits on).
 
 - Selection considers only eligible workers; round-robin cursor advances
   over the eligible set, never blindly over all workers.
@@ -476,8 +481,12 @@ as aborted).
 
 ## Shared-integrity fault containment (B5)
 
-On latch: drain expiry linearizes first under the coordinator
-mutex — a latch first observed after the logical deadline does
+On latch: evidence conversion runs before the coordinator mutex
+(caller code may read the coordinator); the precise nanosecond
+clock is sampled only after conversion, under the mutation lock.
+Drain expiry then linearizes first — a latch whose conversion or
+lock wait crosses the logical deadline is first observed after it
+and does
 not rewrite already-due force-settlement (queued work settles
 forced `Cancelled`, counted aborted, exactly as a poll at that
 instant would have done). Then: new admission rejected

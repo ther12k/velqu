@@ -21,6 +21,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 
+use crate::drain::DrainGate;
+
 /// Generation-fenced worker identity (spec B4). `generation`
 /// increments on every replacement; events bound to a stale
 /// generation may settle only their own accounting.
@@ -1574,8 +1576,19 @@ impl AdmissionCoordinator {
         cause: IntegrityCauseScope,
         evidence: impl Into<String>,
     ) -> IntegrityLatchSnapshot {
-        let now = self.inner.lock().unwrap().now_ms();
-        self.latch_shared_integrity_at(cause, evidence, now)
+        // Convert caller evidence BEFORE taking the coordinator
+        // mutex (caller code may read this same coordinator), and
+        // sample the precise clock only AFTER conversion, under
+        // the mutation lock (Dot P2): sampling first — floored to
+        // ms, before conversion and lock wait — let a slow
+        // conversion or contended lock cross the force deadline
+        // while the latch still committed with a pre-expiry
+        // timestamp, settling queued work SharedIntegrityFailure
+        // instead of forced Cancelled.
+        let evidence = Self::convert_latch_evidence(evidence);
+        let mut g = self.inner.lock().unwrap();
+        let now_ns = g.now_ns();
+        Self::latch_locked(&mut g, cause, evidence, now_ns)
     }
 
     pub fn latch_shared_integrity_at(
@@ -1584,16 +1597,29 @@ impl AdmissionCoordinator {
         evidence: impl Into<String>,
         now_ms: u64,
     ) -> IntegrityLatchSnapshot {
-        // Convert caller evidence BEFORE taking the coordinator
-        // mutex: `Into<String>` is caller code and may read this
-        // same coordinator (e.g. `ledger()`); running it under
-        // the lock would self-deadlock, including shutdown paths
-        // that need the mutex afterwards.
+        // Explicit-clock test path: conversion still precedes the
+        // lock (see above); the injected instant is the commit
+        // instant by contract.
+        let evidence = Self::convert_latch_evidence(evidence);
+        let mut g = self.inner.lock().unwrap();
+        Self::latch_locked(&mut g, cause, evidence, now_ms.saturating_mul(1_000_000))
+    }
+
+    fn convert_latch_evidence(evidence: impl Into<String>) -> String {
         let mut evidence = evidence.into();
         while evidence.len() > 1024 {
             evidence.pop();
         }
-        let mut g = self.inner.lock().unwrap();
+        evidence
+    }
+
+    fn latch_locked(
+        g: &mut CoordinatorInner,
+        cause: IntegrityCauseScope,
+        evidence: String,
+        now_ns: u64,
+    ) -> IntegrityLatchSnapshot {
+        let now_ms = now_ns / 1_000_000;
         // Drain expiry linearizes before the latch mutation
         // (Astra P2): a latch first observed after the logical
         // deadline, with no intervening poll, must not rewrite
@@ -1602,7 +1628,7 @@ impl AdmissionCoordinator {
         // not `SharedIntegrityFailure` at latch time, and the
         // drain phase/accounting advance exactly as a poll at
         // this instant would have done.
-        g.advance_drain_locked(now_ms.saturating_mul(1_000_000));
+        g.advance_drain_locked(now_ns);
         // Every incident mints a fresh generation — including a
         // later same-scope fault coalesced into an already-latched
         // cause — so revalidation proof produced against the earlier
@@ -1917,15 +1943,17 @@ impl AdmissionCoordinator {
     /// and the admission/start decision it feeds are one
     /// linearization point.
     ///
-    /// Sampled-flag contract: `quarantined`/`draining` are a
-    /// snapshot the caller sampled BEFORE acquiring the
-    /// coordinator lock; they are not re-read under the lock.
-    /// A poison/drain flip that happens after sampling is
-    /// therefore NOT guaranteed visible to this decision (it is
-    /// observed by the next sync/admission/start, and drain
-    /// additionally latches via `begin_drain` from the shutdown
-    /// task). What IS guaranteed: a flip present in the sampled
-    /// snapshot can never slip between sync and decision.
+    /// Sampled-flag contract: `quarantined` is a snapshot the
+    /// caller sampled BEFORE acquiring the coordinator lock; a
+    /// poison flip after sampling is observed by the next
+    /// decision. Drain is NOT sampled: callers pass the live
+    /// `DrainGate` and it is re-read under this lock (Dot P2),
+    /// so a request that sampled `false` before the flip but
+    /// acquires the coordinator after it still refuses — the
+    /// stale-false interleaving cannot admit/start past the
+    /// cutoff while `begin_drain_plan` waits on this mutex. A
+    /// flip after the re-read linearizes after this decision:
+    /// that work is in-flight work the drain then waits on.
     fn apply_gates_locked(g: &mut CoordinatorInner, draining: bool, quarantined: &[bool]) {
         for (i, slot) in g.slots.iter().enumerate() {
             if quarantined.get(i).copied().unwrap_or(false)
@@ -1952,16 +1980,17 @@ impl AdmissionCoordinator {
     /// acquisition as the admission decision (runtime dispatch
     /// path). Equivalent to syncing quarantine/drain and then
     /// `admit`, minus the interleaving window between them.
-    /// `draining`/`quarantined` are caller-sampled (see
-    /// sampled-flag contract on `apply_gates_locked`).
+    /// The live drain gate is re-read under the coordinator
+    /// lock; `quarantined` is caller-sampled (see contract on
+    /// `apply_gates_locked`).
     pub fn admit_with_gates(
         &self,
         invocation_id: u64,
-        draining: bool,
+        drain_gate: &DrainGate,
         quarantined: &[bool],
     ) -> Result<Admission, AdmissionRejection> {
         let mut g = self.inner.lock().unwrap();
-        Self::apply_gates_locked(&mut g, draining, quarantined);
+        Self::apply_gates_locked(&mut g, drain_gate.is_draining(), quarantined);
         self.admit_locked(&mut g, invocation_id)
     }
 
@@ -2109,26 +2138,32 @@ impl Admission {
     /// and the typed reason returned; the caller must not
     /// dispatch and may re-admit (a healthy peer can take it).
     pub fn start(&self) -> Result<(), AdmissionRejection> {
-        self.start_with_gates(false, &[])
+        self.start_inner_gate(None, &[])
     }
 
     /// Start with gate sync linearized into the same lock
-    /// acquisition as revalidation (runtime dispatch path):
-    /// the caller-sampled quarantine/drain snapshot (sampled
-    /// before this lock; a flip after sampling is observed by
-    /// the next decision, not guaranteed here — see
-    /// sampled-flag contract on `apply_gates_locked`) is
-    /// applied and the Queued -> Running decision taken
-    /// atomically, so no flip present in the snapshot can
-    /// interleave between sync and start. Linearization contract vs shutdown:
-    /// either this lock acquisition precedes `begin_drain`
-    /// (start succeeds; the invocation is in-flight work the
-    /// drain then waits on) or it follows it (typed Draining,
-    /// reservation unwound, never dispatched). No third
-    /// outcome exists.
+    /// acquisition as revalidation (runtime dispatch path).
+    /// The live drain gate is re-read under the coordinator
+    /// lock (Dot P2 stale-false): a start that sampled
+    /// `false` before the flip but acquires the lock after it
+    /// refuses typed Draining, reservation unwound, never
+    /// dispatched — even while `begin_drain_plan` still waits
+    /// on this mutex. A flip after the re-read linearizes
+    /// after this start (in-flight work the drain waits on).
+    /// `quarantined` remains caller-sampled.
     pub fn start_with_gates(
         &self,
-        draining: bool,
+        drain_gate: &DrainGate,
+        quarantined: &[bool],
+    ) -> Result<(), AdmissionRejection> {
+        // Recheck happens in start_inner under the lock; pass
+        // the gate through by sampling inside the lock there.
+        self.start_inner_gate(Some(drain_gate), quarantined)
+    }
+
+    fn start_inner_gate(
+        &self,
+        drain_gate: Option<&DrainGate>,
         quarantined: &[bool],
     ) -> Result<(), AdmissionRejection> {
         let mut phase = self.phase.lock().unwrap();
@@ -2136,7 +2171,11 @@ impl Admission {
             return Err(AdmissionRejection::WorkerIneligible);
         }
         let mut g = self.inner.lock().unwrap();
-        AdmissionCoordinator::apply_gates_locked(&mut g, draining, quarantined);
+        AdmissionCoordinator::apply_gates_locked(
+            &mut g,
+            drain_gate.is_some_and(|gate| gate.is_draining()),
+            quarantined,
+        );
         let (identity, state) = g
             .slots
             .get(self.owner.identity.worker_index)
@@ -3015,21 +3054,23 @@ mod tests {
         // start in the same linearization step (no sync/start
         // window), reservation unwound, peer unaffected.
         let c = AdmissionCoordinator::new(2, 2);
+        let gate = DrainGate::new();
         let a = c.admit(1).unwrap();
         assert_eq!(
-            a.start_with_gates(false, &[true, false]),
+            a.start_with_gates(&gate, &[true, false]),
             Err(AdmissionRejection::WorkerIneligible)
         );
         assert_eq!(c.ledger().committed(), 0, "reservation unwound");
         assert_eq!(c.worker_state(0), Some(WorkerState::Quarantined));
         let b = c.admit(2).unwrap();
         assert_eq!(b.worker_index(), 1);
-        assert_eq!(b.start_with_gates(false, &[true, false]), Ok(()));
+        assert_eq!(b.start_with_gates(&gate, &[true, false]), Ok(()));
         b.acknowledge_terminal();
         // Drain in the snapshot latches and rejects typed.
         let d = c.admit(3).unwrap();
+        gate.begin();
         assert_eq!(
-            d.start_with_gates(true, &[false, false]),
+            d.start_with_gates(&gate, &[false, false]),
             Err(AdmissionRejection::Draining)
         );
         assert_eq!(c.ledger().committed(), 0);
@@ -3195,10 +3236,12 @@ mod tests {
         // must refuse WITHOUT anchoring drain deadlines at its
         // own instant. Only begin_drain_plan starts the clock.
         let c = AdmissionCoordinator::new(1, 10);
+        let gate = DrainGate::new();
+        gate.begin();
         let a = c.admit(1).unwrap();
         let _b = c.admit(2).unwrap();
         assert_eq!(
-            a.start_with_gates(true, &[false]),
+            a.start_with_gates(&gate, &[false]),
             Err(AdmissionRejection::Draining)
         );
         assert_eq!(c.admit(3).err(), Some(AdmissionRejection::Draining));
@@ -3212,6 +3255,60 @@ mod tests {
         assert_eq!(snap.phase, DrainPhase::Draining);
         assert_eq!(snap.drain_deadline_ms, Some(15_000));
         assert_eq!(snap.logical_deadline_ms, Some(17_000));
+    }
+
+    #[test]
+    fn stale_false_sample_rechecks_live_gate_under_lock() {
+        // Dot P2 interleaving: request samples gate=false, the
+        // signal thread flips the gate (begin_drain_plan still
+        // waiting on the coordinator mutex — not yet applied),
+        // then admit/start acquire the lock. The live re-read
+        // under the lock must refuse both; the stale sampled
+        // false must not admit/start past the cutoff.
+        let c = AdmissionCoordinator::new(1, 10);
+        let gate = DrainGate::new();
+        let a = c.admit(1).unwrap();
+        let sampled = gate.is_draining();
+        assert!(!sampled, "stale false sampled before flip");
+        gate.begin();
+        // begin_drain_plan deliberately NOT called: coordinator
+        // has no drain record and nobody applied drain_signalled.
+        assert_eq!(c.drain_snapshot().phase, DrainPhase::Serving);
+        assert_eq!(
+            a.start_with_gates(&gate, &[false]),
+            Err(AdmissionRejection::Draining)
+        );
+        assert_eq!(
+            c.admit_with_gates(2, &gate, &[false]).err(),
+            Some(AdmissionRejection::Draining)
+        );
+        assert_eq!(c.ledger().committed(), 0, "reservation unwound");
+        // Still no drain clock anchored by the refusals.
+        assert_eq!(c.drain_snapshot().logical_deadline_ms, None);
+    }
+
+    #[test]
+    fn latch_delayed_evidence_conversion_samples_after_deadline() {
+        // Dot P2 production path: evidence conversion crosses
+        // the force deadline. The clock must be sampled after
+        // conversion under the lock, so queued work settles
+        // forced Cancelled, not SharedIntegrityFailure under a
+        // pre-conversion timestamp.
+        struct SlowEvidence;
+        impl From<SlowEvidence> for String {
+            fn from(_: SlowEvidence) -> String {
+                std::thread::sleep(std::time::Duration::from_millis(90));
+                "slow evidence".to_string()
+            }
+        }
+        let c = AdmissionCoordinator::with_drain_config(1, 10, DrainConfig::new(30, 20));
+        let a = c.admit(1).unwrap();
+        c.begin_drain();
+        let latch = c.latch_shared_integrity(IntegrityCauseScope::Unknown, SlowEvidence);
+        let record = a.snapshot().unwrap();
+        assert_eq!(record.terminal, Some(TerminalOutcome::Cancelled));
+        assert!(record.drain_forced);
+        assert_eq!(latch.queued_settled, 0);
     }
 
     #[test]
