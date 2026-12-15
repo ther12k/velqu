@@ -17,12 +17,17 @@
 #
 # Manifest: [{"method":"GET","path":"/health/live","body":null,"headers":{}}, ...]
 # Comparison: status (exact), content-type (normalized, exact), body
-# (exact after masking the top-level RFC 9457 `instance` member of
-# application/problem+json responses ONLY — it is request-scoped by
-# definition and can never match across two services. Application payload
-# members named "instance" are DATA and are compared exactly, #1426. The
-# mask is lossless/textual: every other member is preserved byte-for-byte,
-# including numbers JS cannot represent.)
+# (RAW BYTES exact, after masking the top-level RFC 9457 `instance`
+# member of application/problem+json responses ONLY — it is
+# request-scoped by definition and can never match across two services.
+# Application payload members named "instance" are DATA and are compared
+# exactly, #1426. The mask is lossless/textual and runs only on a
+# strictly decoded UTF-8 problem body: every other member is preserved
+# byte-for-byte, including numbers JS cannot represent. A problem body
+# that is not valid UTF-8, or any body declaring a non-UTF-8 charset, is
+# INCONCLUSIVE (unsupported encoding, fail-closed) — bodies are never
+# lossy-decoded for comparison, so distinct invalid byte sequences can
+# never collapse into equality.)
 # Manifests must otherwise avoid per-instance volatile fields (ids,
 # timestamps); extend the mask if a workload needs more.
 set -uo pipefail
@@ -144,14 +149,49 @@ const mask = (ctype, body) => {
   return out;
 };
 
+// Byte-level comparison (Dot #1431 89): res.text() lossy-decodes, so
+// distinct invalid UTF-8 sequences both became U+FFFD and different raw
+// bodies compared equal (false PASS). Bodies are read as raw bytes and
+// compared as bytes. The textual instance mask runs ONLY on a problem
+// body that strictly decodes as UTF-8 (fatal decoder, BOM preserved so
+// re-encoding round-trips); a declared non-UTF-8 charset or invalid
+// UTF-8 in a problem body is unsupported encoding => INCONCLUSIVE,
+// never a lossy comparison. Non-problem bodies need no decoding at all:
+// byte equality is exact for any encoding.
+const parseCtype = (header) => {
+  const parts = (header ?? "").split(";");
+  const ctype = parts[0].trim().toLowerCase();
+  let charset = null;
+  for (const p of parts.slice(1)) {
+    const eq = p.indexOf("=");
+    if (eq > 0 && p.slice(0, eq).trim().toLowerCase() === "charset") {
+      charset = p.slice(eq + 1).trim().replace(/^"|"$/g, "").toLowerCase();
+    }
+  }
+  return { ctype, charset };
+};
+const utf8Strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const utf8Encode = new TextEncoder();
+// Returns comparable bytes, or null for unsupported encoding.
+const comparableBytes = ({ ctype, charset, bytes }) => {
+  if (charset !== null && charset !== "utf-8" && charset !== "utf8") return null;
+  if (ctype !== "application/problem+json") return bytes;
+  let text;
+  try { text = utf8Strict.decode(bytes); } catch { return null; }
+  return utf8Encode.encode(mask(ctype, text));
+};
+const bytesEqual = (a, b) => a.length === b.length && a.every((v, idx) => v === b[idx]);
+const hexPreview = (bytes) =>
+  `${bytes.length}B:${[...bytes.slice(0, 24)].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+
 const one = async (root, req) => {
   const res = await fetch(root + req.path, {
     method: req.method ?? "GET",
     headers: { ...(req.body ? { "content-type": "application/json" } : {}), ...(req.headers ?? {}) },
     body: req.body ? JSON.stringify(req.body) : undefined,
   });
-  const ctype = (res.headers.get("content-type") ?? "").split(";")[0];
-  return { status: res.status, ctype, body: mask(ctype, await res.text()) };
+  const { ctype, charset } = parseCtype(res.headers.get("content-type"));
+  return { status: res.status, ctype, charset, bytes: new Uint8Array(await res.arrayBuffer()) };
 };
 
 let divergences = 0, unhandled5xx = 0, compared = 0, inconclusive = 0;
@@ -165,15 +205,21 @@ for (let p = 1; p <= passes; p++) {
       console.error(`INCONCLUSIVE ${label}: transport error, data missing/not comparable — ${e}`);
       inconclusive++; continue;
     }
-    compared++;
     if (b.status >= 500 || c.status >= 500) {
+      compared++;
       console.error(`DIVERGENCE ${label}: unhandled 5xx (baseline ${b.status}, candidate ${c.status})`);
       unhandled5xx++; divergences++; continue;
     }
+    const bBytes = comparableBytes(b), cBytes = comparableBytes(c);
+    if (bBytes === null || cBytes === null) {
+      console.error(`INCONCLUSIVE ${label}: unsupported encoding (baseline charset=${b.charset}, candidate charset=${c.charset}), body not strictly decodable UTF-8 problem JSON`);
+      inconclusive++; continue;
+    }
+    compared++;
     const fields = [];
     if (b.status !== c.status) fields.push(`status ${b.status} vs ${c.status}`);
     if (b.ctype !== c.ctype) fields.push(`ctype ${b.ctype} vs ${c.ctype}`);
-    if (b.body !== c.body) fields.push(`body ${JSON.stringify(b.body.slice(0, 160))} vs ${JSON.stringify(c.body.slice(0, 160))}`);
+    if (!bytesEqual(bBytes, cBytes)) fields.push(`body ${hexPreview(bBytes)} vs ${hexPreview(cBytes)}`);
     if (fields.length) {
       console.error(`DIVERGENCE ${label}: ${fields.join("; ")}`);
       divergences++;

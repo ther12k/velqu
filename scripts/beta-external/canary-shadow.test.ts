@@ -200,6 +200,71 @@ describe("canary-shadow mask is lossless (Dot #1431)", () => {
   });
 });
 
+describe("canary-shadow byte-level comparison (Dot #1431 89)", () => {
+  // res.text() lossy-decodes: distinct invalid UTF-8 sequences both become
+  // U+FFFD, so different raw bodies compared equal (false PASS). Comparison
+  // must be on raw bytes; the textual instance mask may only run on a
+  // strictly decoded UTF-8 problem body, anything else is INCONCLUSIVE.
+  const bytes = (status: number, ctype: string, body: Uint8Array) =>
+    new Response(body, { status, headers: { "content-type": ctype } });
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const cat = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  };
+
+  it("reports differing invalid UTF-8 bytes in a non-problem body as divergence", async () => {
+    const base = stub(() => bytes(200, "application/octet-stream", cat(enc("v"), new Uint8Array([0xff]))));
+    const cand = stub(() => bytes(200, "application/octet-stream", cat(enc("v"), new Uint8Array([0xfe]))));
+    const res = await run(base, cand, [{ method: "GET", path: "/bin" }]);
+    expect(res.exit).toBe(1);
+    expect(res.out).toContain("verdict=FAIL");
+    expect(res.err).toContain("DIVERGENCE");
+  });
+
+  it("identical invalid UTF-8 bytes in a non-problem body stay equivalent", async () => {
+    const body = cat(enc("v"), new Uint8Array([0xff, 0xfe, 0x80]));
+    const base = stub(() => bytes(200, "application/octet-stream", body));
+    const cand = stub(() => bytes(200, "application/octet-stream", body));
+    const res = await run(base, cand, [{ method: "GET", path: "/bin" }]);
+    expect(res.exit).toBe(0);
+    expect(res.out).toContain("verdict=PASS");
+  });
+
+  it("invalid UTF-8 in a problem body is INCONCLUSIVE, never masked or lossy-compared", async () => {
+    const mk = (inst: string, tail: number) =>
+      cat(enc(`{"title":"Validation","status":422,"instance":"${inst}","note":"`),
+        new Uint8Array([tail]), enc('"}'));
+    const base = stub(() => bytes(422, "application/problem+json", mk("/x/base", 0xff)));
+    const cand = stub(() => bytes(422, "application/problem+json", mk("/x/cand", 0xfe)));
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(3);
+    expect(res.out).toContain("verdict=INCONCLUSIVE");
+  });
+
+  it("unsupported charset on a problem body is INCONCLUSIVE", async () => {
+    const body = '{"title":"Validation","status":422,"instance":"/x/base"}';
+    const base = stub(() => raw(422, "application/problem+json; charset=utf-16", body));
+    const cand = stub(() => raw(422, "application/problem+json; charset=utf-16",
+      body.replace("base", "cand")));
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(3);
+    expect(res.out).toContain("verdict=INCONCLUSIVE");
+  });
+
+  it("explicit charset=utf-8 problem body still masks instance and passes", async () => {
+    const base = stub(() => raw(422, "application/problem+json; charset=utf-8",
+      '{"title":"Validation","status":422,"instance":"/x/base"}'));
+    const cand = stub(() => raw(422, "application/problem+json; charset=UTF-8",
+      '{"title":"Validation","status":422,"instance":"/x/cand"}'));
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(0);
+    expect(res.out).toContain("verdict=PASS");
+  });
+});
+
 describe("canary-shadow verdict fail-closed (Packet 3C)", () => {
   it("empty manifest is INCONCLUSIVE, never PASS", async () => {
     const base = stub(() => json(200, "application/json", { ok: true }));
