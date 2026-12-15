@@ -156,7 +156,7 @@ pub struct ShutdownOutcome {
     /// requires this to be exactly zero; a nonzero value is
     /// incomplete shutdown even if every engine exited and every
     /// connection task was joined.
-    pub logical_pending: usize,
+    pub logical_pending: u64,
     /// Every engine worker thread actually exited by the teardown
     /// deadline (not merely logically settled).
     pub engine_complete: bool,
