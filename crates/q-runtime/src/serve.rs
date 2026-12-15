@@ -858,6 +858,22 @@ fn dispatch_through_gate(
     }
 }
 
+/// Production gate-refusal settlement: never dispatched, so no
+/// worker ack is owed; host-side terminal settle + publish +
+/// acknowledge releases the physical unit. Extracted so the
+/// dispatch-gate test exercises this exact path (removing the
+/// acknowledge here must fail that test's capacity assertion).
+fn settle_gate_refusal(
+    ownership: &q_capabilities::InvocationOwnership,
+    owner: q_capabilities::InvocationOwner,
+    admission: &q_capabilities::Admission,
+) {
+    let _ = ownership.settle_terminal_as(owner, q_capabilities::TerminalOutcome::Cancelled);
+    let _ = admission.settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
+    let _ = admission.try_publish();
+    admission.acknowledge_terminal();
+}
+
 async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, String, &'static str) {
     let NativeRequest {
         request_id,
@@ -1569,14 +1585,7 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 tx,
             );
             if !dispatched {
-                let _ = state.ownership.settle_terminal_as(
-                    invocation_owner,
-                    q_capabilities::TerminalOutcome::Cancelled,
-                );
-                let _ =
-                    admission.settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
-                let _ = admission.try_publish();
-                admission.acknowledge_terminal();
+                settle_gate_refusal(&state.ownership, invocation_owner, &admission);
                 cancel_guard.disarm();
                 state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
                 let body = problems::body(
@@ -2554,7 +2563,7 @@ mod dispatch_gate_tests {
         );
         engine
             .load(
-                "async function test_slow(ctx) { await ctx.native.timer.delay(30000); return { ok: true }; }",
+                "async function test_slow(ctx) { await ctx.native.timer.delay(30000); return { ok: true }; } __velquRegister(\"test.slow\", test_slow);",
                 None,
                 q_engine::EngineLoadPlan::Legacy {
                     expected_handlers: std::collections::BTreeMap::from([(
@@ -2587,12 +2596,9 @@ mod dispatch_gate_tests {
             !dispatch_through_gate(&ownership, owner, &engine, spec(1), tx),
             "claim-first invocation must not dispatch"
         );
-        // Pipeline refusal settlement (typed 503 draining path):
-        // never dispatched, so no worker ack is owed.
-        let _ = ownership.settle_terminal_as(owner, q_capabilities::TerminalOutcome::Cancelled);
-        let _ = admission.settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
-        let _ = admission.try_publish();
-        admission.acknowledge_terminal();
+        // Production refusal settlement (typed 503 draining
+        // path): never dispatched, so no worker ack is owed.
+        settle_gate_refusal(&ownership, owner, &admission);
         assert_eq!(handler_calls(&engine), 0, "handler must not run");
         let ledger = health.ledger();
         assert_eq!(
@@ -2632,9 +2638,28 @@ mod dispatch_gate_tests {
             1,
             "still charged until worker terminal ack"
         );
-        // Cancel reaches the pending record; ack releases.
+        // Cancel reaches the pending record; the worker drops
+        // the reply sender as its terminal ack, so the channel
+        // must close within deadline (an elapsed timeout fails
+        // here, before any manual acknowledge) and the engine
+        // cancelled counter must record the cancellation.
+        let cancelled_before = engine.lock().unwrap().stats().cancelled_invocations;
         health.cancel_worker(owner.identity.worker_index, 2);
-        let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Err(_closed)) => {}
+            Ok(Ok(outcome)) => panic!("cancelled work replied instead of ack-close: {outcome:?}"),
+            Err(_elapsed) => panic!("worker terminal ack never arrived"),
+        }
+        assert_eq!(
+            engine.lock().unwrap().stats().cancelled_invocations,
+            cancelled_before + 1,
+            "worker recorded exactly one cancellation"
+        );
+        assert_eq!(
+            health.ledger().live,
+            1,
+            "reply alone does not release; ack does"
+        );
         admission.acknowledge_terminal();
         let ledger = health.ledger();
         assert_eq!((ledger.live, ledger.reserved), (0, 0), "ack releases");
