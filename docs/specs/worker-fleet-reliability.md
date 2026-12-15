@@ -319,8 +319,16 @@ thread (`sigwait`; SIGTERM/SIGINT are blocked in `run()` before
 any worker thread exists, so all threads inherit the mask),
 never by a Tokio task: a pool starved before SIGTERM cannot
 delay signal handling. That thread arms a process watchdog
-FIRST, before taking the coordinator drain lock or publishing
-the plan to the host, exiting incomplete at `force_at + 13s`
+FIRST — if the watchdog thread cannot spawn, the process exits
+incomplete (`4`) immediately rather than proceed without the
+only starvation-proof bound — then flips the lock-free drain
+gate and publishes the plan and host force deadline BEFORE
+taking the coordinator drain lock, so a contended coordinator
+mutex cannot delay the host cutoff or leave host joins
+classified with no deadline published. A racing admit/start
+sampling the drain signal in that window refuses without
+starting the coordinator drain clock; deadlines anchor only at
+the plan. The watchdog exits incomplete at `force_at + 13s`
 (reap cap + fetch-pool drain + engine teardown + report grace
 + bounded runtime shutdown + slack) if the process has not
 already exited: every Tokio worker stuck before the force
@@ -468,8 +476,13 @@ as aborted).
 
 ## Shared-integrity fault containment (B5)
 
-On latch: new admission rejected (`shared-integrity`); queued
-invocations settle typed failure; in-flight aborted/interrupted per B3;
+On latch: drain expiry linearizes first under the coordinator
+mutex — a latch first observed after the logical deadline does
+not rewrite already-due force-settlement (queued work settles
+forced `Cancelled`, counted aborted, exactly as a poll at that
+instant would have done). Then: new admission rejected
+(`shared-integrity`); remaining queued invocations settle typed
+failure; in-flight aborted/interrupted per B3;
 results whose publication has not linearized before the latch are
 suppressed as untrusted (R1: committed terminal outcome unchanged,
 delivery recorded `suppressed_untrusted`, never resurrected by

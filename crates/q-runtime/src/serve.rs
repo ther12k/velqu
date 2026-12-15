@@ -384,12 +384,14 @@ impl MultiEngineHealth {
         self.workers.iter().map(|w| w.is_quarantined()).collect()
     }
 
-    /// Drain flip from the one trusted shutdown plan, called by
-    /// the shutdown driver BEFORE the DrainGate flips (so a request
-    /// sampling `draining` can never start the coordinator clock
-    /// itself): coordinator deadlines derive from the plan's
-    /// single start instant, and admission/start revalidation and
-    /// fleet readiness observe draining from that moment.
+    /// Drain flip from the one trusted shutdown plan. The signal
+    /// thread flips the DrainGate and publishes the host deadline
+    /// before this takes the coordinator mutex (a contended lock
+    /// must not delay the host cutoff); a request sampling
+    /// `draining` in between refuses via the coordinator's
+    /// drain-signalled flag and never starts the coordinator
+    /// clock itself. Deadlines derive from the plan's single
+    /// start instant whenever this linearizes.
     pub fn begin_drain(&self, plan: q_capabilities::ShutdownPlan) {
         self.coordinator.begin_drain_plan(plan);
     }
@@ -876,7 +878,9 @@ fn settle_gate_refusal(
 ) {
     let _ = ownership.settle_terminal_as(owner, q_capabilities::TerminalOutcome::Cancelled);
     let _ = admission.settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
-    let _ = admission.try_publish();
+    // Never dispatched: no result exists to publish, and
+    // try_publish would count a delivery that never happened.
+    admission.abandon_delivery();
     admission.acknowledge_terminal();
 }
 

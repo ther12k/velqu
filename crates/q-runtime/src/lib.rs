@@ -241,8 +241,12 @@ pub fn shutdown_watchdog_deadline(plan: q_capabilities::ShutdownPlan) -> Instant
 /// the plan is published to the host, makes the bound hold under
 /// runtime starvation. A shutdown completing normally exits the
 /// process before the deadline and the watchdog never fires.
-/// Returns `false` if the thread could not spawn; drain then
-/// proceeds best-effort and the report-path watchdog remains.
+/// Returns `false` if the thread could not spawn; the caller
+/// must then fail closed (see [`enforce_shutdown_watchdog`]) —
+/// proceeding best-effort would silently drop the only bound
+/// that holds under runtime starvation / coordinator-lock
+/// contention, exactly when thread quota exhaustion makes
+/// spawn failure plausible.
 pub fn arm_shutdown_watchdog(plan: q_capabilities::ShutdownPlan) -> bool {
     arm_forced_exit_watchdog_at(
         ShutdownOutcome {
@@ -254,6 +258,18 @@ pub fn arm_shutdown_watchdog(plan: q_capabilities::ShutdownPlan) -> bool {
         },
         shutdown_watchdog_deadline(plan),
     )
+}
+
+/// Fail closed when the signal-time watchdog could not arm
+/// (Astra P2): without it there is no shutdown bound under
+/// Tokio starvation or a contended coordinator mutex, so the
+/// process exits [`EXIT_SHUTDOWN_INCOMPLETE`] immediately
+/// rather than hang unbounded. `exit` is injected for tests;
+/// production passes `std::process::exit`.
+pub fn enforce_shutdown_watchdog(armed: bool, exit: impl FnOnce(i32)) {
+    if !armed {
+        exit(EXIT_SHUTDOWN_INCOMPLETE);
+    }
 }
 
 /// Write `report` to stdout on a dedicated writer thread, waiting
@@ -766,13 +782,26 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // run, but this OS thread still exits the process
             // incomplete at the total cleanup bound. Normal
             // completion exits first.
-            let _ = arm_shutdown_watchdog(plan);
-            // Linearize drain BEFORE any shutdown notification:
-            // coordinator admission/readiness and the drain gate
-            // refuse new work from this instant, in this thread,
-            // not whenever the drain driver is next scheduled.
-            // Only then publish the plan and notify the HTTP host.
-            sig_health.begin_drain(plan);
+            // Fail closed if the watchdog could not spawn: no
+            // watchdog, no bounded shutdown — exit incomplete
+            // now instead of hanging past every stated bound.
+            enforce_shutdown_watchdog(arm_shutdown_watchdog(plan), |code| {
+                std::process::exit(code)
+            });
+            // Flip the lock-free drain gate FIRST: admission
+            // refuses new work from this instant without taking
+            // any mutex. Then publish the plan + host force
+            // deadline BEFORE `begin_drain` takes the coordinator
+            // mutex (Astra P2): a contended coordinator lock must
+            // not delay the host cutoff — joins the host consumes
+            // while publication waits would be classified with no
+            // deadline published and could report reap-complete
+            // for cleanup only observed after the reap cutoff.
+            // A racing admit/start sampling `draining=true` in
+            // this window refuses via the coordinator's
+            // drain-signalled flag without starting the drain
+            // clock; deadlines anchor only at `begin_drain(plan)`
+            // below (or the driver's idempotent call).
             sig_drain_gate.begin();
             // Pre-arm the worker interrupt deadline NOW, at signal
             // time: the atomic deadline is in the future (plan
@@ -780,11 +809,16 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // at T+drain even if the shutdown driver task is not
             // scheduled until after the force boundary. Physical
             // interruption must not depend on driver scheduling;
-            // no new work admits after drain begins, so the armed
-            // deadline cannot hit post-drain work.
+            // no new work admits after the gate flips, so the
+            // armed deadline cannot hit post-drain work.
             sig_health.request_worker_interrupt(plan.interrupt_at());
             let _ = sig_plan_tx.send(Some(plan));
             let _ = sig_tx.send(Some(plan.force_at()));
+            // Linearize coordinator drain from the same plan
+            // instant. This may wait on the coordinator mutex;
+            // the watchdog, gate, interrupt, and host deadline
+            // above already bound the process meanwhile.
+            sig_health.begin_drain(plan);
         };
         #[cfg(unix)]
         if !spawn_shutdown_signal_thread(on_signal) {
@@ -927,11 +961,14 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         });
         let handler = serve::make_handler(Arc::clone(&state));
         // Spec B3 shutdown driver: the single task that walks the
-        // trusted plan's boundaries. At T (signal) it latches the
-        // coordinator drain from the plan instant BEFORE flipping
-        // the DrainGate, so no request sampling `draining` can start
-        // the coordinator clock itself; new admissions are refused
-        // from that moment (the accept loop also stops, but
+        // trusted plan's boundaries. At T (signal) the signal
+        // thread flips the DrainGate and publishes the plan/host
+        // deadline before taking the coordinator mutex, then
+        // latches coordinator drain from the plan instant; a
+        // request sampling `draining` in between refuses via the
+        // drain-signalled flag and cannot start the coordinator
+        // clock itself. New admissions are refused from the gate
+        // flip (the accept loop also stops, but
         // established keep-alive connections keep being served, and
         // every request they carry re-checks the gate). At
         // T+drain (default T+10s) it arms the coordinator interrupt
@@ -1470,5 +1507,18 @@ mod detached_log_tests {
             super::SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE,
             Duration::from_secs(13)
         );
+    }
+
+    #[test]
+    fn unarmed_shutdown_watchdog_exits_incomplete_immediately() {
+        // Astra P2: spawn failure (thread quota exhausted) must
+        // fail closed with exit 4, never proceed best-effort
+        // without the only starvation-proof shutdown bound.
+        let mut exited = None;
+        super::enforce_shutdown_watchdog(false, |code| exited = Some(code));
+        assert_eq!(exited, Some(super::EXIT_SHUTDOWN_INCOMPLETE));
+        let mut exited = None;
+        super::enforce_shutdown_watchdog(true, |code| exited = Some(code));
+        assert_eq!(exited, None, "armed watchdog proceeds with drain");
     }
 }

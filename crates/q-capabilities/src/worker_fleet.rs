@@ -971,6 +971,16 @@ struct CoordinatorInner {
     cursor: usize,
     drain_config: DrainConfig,
     drain: Option<DrainRecord>,
+    /// Caller-sampled drain signal applied via `apply_gates_locked`
+    /// before the trusted plan's `begin_drain_plan` linearized.
+    /// Admission/readiness refuse from this flag, but it carries
+    /// NO deadlines: only `begin_drain_plan` (the one trusted
+    /// shutdown instant) may start the drain clock. Letting a
+    /// racing admit/start that sampled `draining=true` begin the
+    /// drain itself would anchor deadlines at that request's
+    /// instant — arbitrarily late under coordinator-lock
+    /// contention — instead of the plan's.
+    drain_signalled: bool,
     integrity_latch: Option<LatchRecord>,
     /// Next latch-incident generation. Minted per incident (never
     /// reused in-process, starts at 1 so 0 is never a valid proof
@@ -1038,7 +1048,7 @@ impl CoordinatorInner {
     }
 
     fn draining(&self) -> bool {
-        self.drain.is_some()
+        self.drain.is_some() || self.drain_signalled
     }
 
     fn latched(&self) -> bool {
@@ -1347,6 +1357,7 @@ impl AdmissionCoordinator {
                 cursor: 0,
                 drain_config,
                 drain: None,
+                drain_signalled: false,
                 integrity_latch: None,
                 next_latch_generation: 1,
                 next_latch_epoch: 1,
@@ -1583,6 +1594,15 @@ impl AdmissionCoordinator {
             evidence.pop();
         }
         let mut g = self.inner.lock().unwrap();
+        // Drain expiry linearizes before the latch mutation
+        // (Astra P2): a latch first observed after the logical
+        // deadline, with no intervening poll, must not rewrite
+        // already-due force-settlement — queued work settles
+        // forced `Cancelled` (drain_forced) at the boundary,
+        // not `SharedIntegrityFailure` at latch time, and the
+        // drain phase/accounting advance exactly as a poll at
+        // this instant would have done.
+        g.advance_drain_locked(now_ms.saturating_mul(1_000_000));
         // Every incident mints a fresh generation — including a
         // later same-scope fault coalesced into an already-latched
         // cause — so revalidation proof produced against the earlier
@@ -1915,8 +1935,16 @@ impl AdmissionCoordinator {
             }
         }
         if draining {
-            let now = g.now_ns();
-            g.begin_drain_locked(now);
+            // Refuse admission/readiness from the sampled signal,
+            // but do NOT begin the drain here: deadlines derive
+            // only from the trusted plan's `begin_drain_plan`.
+            // The signal thread publishes the host force deadline
+            // before taking this mutex (so a contended coordinator
+            // lock cannot delay the host cutoff), which means a
+            // racing admit/start can observe `draining=true`
+            // before the plan linearized — it must not anchor
+            // the drain clock at its own instant.
+            g.drain_signalled = true;
         }
     }
 
@@ -2183,10 +2211,9 @@ impl Admission {
         let mut g = self.inner.lock().unwrap();
         let now = g.now_ns();
         g.advance_drain_locked(now);
-        let live = g
-            .records
-            .get(&self.admission_id)
-            .is_some_and(|r| r.terminal.is_none() && !r.drain_forced);
+        let live = g.records.get(&self.admission_id).is_some_and(|r| {
+            r.started && !r.physical_acked && r.terminal.is_none() && !r.drain_forced
+        });
         if !live {
             return false;
         }
@@ -3129,6 +3156,62 @@ mod tests {
         let mut enqueued2 = false;
         assert!(a2.dispatch_if_live(|| enqueued2 = true));
         assert!(enqueued2);
+    }
+
+    #[test]
+    fn latch_after_logical_deadline_does_not_rewrite_force_settlement() {
+        // Astra P2: admit -> begin_drain_at(0) -> latch at
+        // 12_001 with NO intervening poll. The logical deadline
+        // (12_000) already fell due, so queued work must settle
+        // forced `Cancelled` with drain_forced set — the latch
+        // must not claim it as `SharedIntegrityFailure` and
+        // leave drain_forced=false for a later poll to never fix.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        let snap = c.begin_drain_at(0);
+        assert_eq!(snap.logical_deadline_ms, Some(12_000));
+        let latch = c.latch_shared_integrity_at(IntegrityCauseScope::Unknown, "late latch", 12_001);
+        let record = a.snapshot().unwrap();
+        assert_eq!(record.terminal, Some(TerminalOutcome::Cancelled));
+        assert!(record.drain_forced, "force-settled at the boundary");
+        assert_eq!(latch.queued_settled, 0, "latch settled nothing itself");
+        let snap = c.drain_snapshot();
+        assert_eq!(snap.phase, DrainPhase::LogicalSettled);
+        assert_eq!(snap.logical_pending, 0);
+        assert_eq!((snap.completed, snap.aborted), (0, 1));
+        // A later poll cannot rewrite the committed outcome.
+        assert_eq!(c.poll_drain_at(20_000).aborted, 1);
+        assert_eq!(
+            a.snapshot().unwrap().terminal,
+            Some(TerminalOutcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn sampled_draining_signal_refuses_without_starting_drain_clock() {
+        // The signal thread publishes the host force deadline
+        // before taking the coordinator mutex; a racing
+        // admit/start sampling `draining=true` in that window
+        // must refuse WITHOUT anchoring drain deadlines at its
+        // own instant. Only begin_drain_plan starts the clock.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        let _b = c.admit(2).unwrap();
+        assert_eq!(
+            a.start_with_gates(true, &[false]),
+            Err(AdmissionRejection::Draining)
+        );
+        assert_eq!(c.admit(3).err(), Some(AdmissionRejection::Draining));
+        assert!(!c.gates().fleet_ready);
+        let snap = c.drain_snapshot();
+        assert_eq!(snap.phase, DrainPhase::Serving, "no drain clock yet");
+        assert_eq!(snap.drain_deadline_ms, None);
+        assert_eq!(snap.logical_deadline_ms, None);
+        // The trusted plan then anchors deadlines at ITS start.
+        let snap = c.begin_drain_at(5_000);
+        assert_eq!(snap.phase, DrainPhase::Draining);
+        assert_eq!(snap.drain_deadline_ms, Some(15_000));
+        assert_eq!(snap.logical_deadline_ms, Some(17_000));
     }
 
     #[test]
