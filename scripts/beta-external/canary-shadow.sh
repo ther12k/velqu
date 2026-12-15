@@ -176,9 +176,17 @@ const mask = (ctype, body) => {
 // quoted-string, a valueless parameter, or a malformed media type all
 // mark the header ambiguous; comparableBytes then refuses the body.
 // Metadata (status/ctype/Location) divergence still FAILs first.
+// Token grammar applies to EVERY bare parameter value, not just charset
+// (Dot #1431 89): note=a/b, note=a,b, note=a=b are not RFC 9110 tokens
+// and must be ambiguous, while the same bytes inside a valid
+// quoted-string (note="a/b, c=d") are data and pass. Empty vs missing
+// Content-Type are distinct: missing => ctype null (byte comparison
+// still exact), present-but-empty/whitespace => ctype "" + ambiguous
+// (INCONCLUSIVE when both sides empty; metadata FAIL when only one
+// side is empty, since null !== "" — precedence preserved).
 const parseCtype = (header) => {
   if (header === null || header === undefined)
-    return { ctype: "", charset: null, ambiguous: false };
+    return { ctype: null, charset: null, ambiguous: false };
   let ambiguous = false;
   const parts = [];
   let cur = "", inQuote = false;
@@ -200,7 +208,7 @@ const parseCtype = (header) => {
   if (ctype !== "" &&
       (slash <= 0 || !token.test(ctype.slice(0, slash)) || !token.test(ctype.slice(slash + 1))))
     ambiguous = true;
-  if (ctype === "" && header.trim() !== "") ambiguous = true;
+  if (ctype === "") ambiguous = true; // present but no media type (incl. empty)
   // Whole-value quoted-string -> unescaped value, or null if malformed.
   const unquote = (raw) => {
     let out = "";
@@ -228,8 +236,8 @@ const parseCtype = (header) => {
     if (rawVal.startsWith("\"")) {
       value = unquote(rawVal);
       if (value === null) { ambiguous = true; continue; }
-    } else if (/["\s\x00-\x1f\x7f]/.test(rawVal)) {
-      ambiguous = true; continue; // unquoted value must be one token-ish run
+    } else if (!token.test(rawVal)) {
+      ambiguous = true; continue; // bare value must be a full RFC 9110 token
     } else value = rawVal;
     if (name === "charset") {
       if (charsetSeen) ambiguous = true; // duplicate: conflicting or not, ambiguous

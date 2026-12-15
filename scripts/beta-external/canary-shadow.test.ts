@@ -464,4 +464,115 @@ describe("canary-shadow Content-Type quoted-string + charset ambiguity (Astra #1
     expect(res.out).toContain("verdict=FAIL");
     expect(res.out).toContain("0 inconclusive");
   });
+
+  // Dot #1431 89: token grammar must cover every bare parameter value,
+  // not just charset; separators are only legal inside quoted-string.
+  it("invalid bare parameter values are INCONCLUSIVE exit 3", async () => {
+    for (const ctype of [
+      "application/problem+json; note=a/b; charset=utf-8",
+      "application/problem+json; note=a,b; charset=utf-8",
+      "application/problem+json; note=a=b; charset=utf-8",
+      "application/problem+json; note=(x); charset=utf-8",
+      "application/problem+json; note=a[b]; charset=utf-8",
+      "application/problem+json; charset=utf-8/x",
+    ]) {
+      const [base, cand] = pair(ctype);
+      const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+      expect(res.exit).toBe(3);
+      expect(res.out).toContain("verdict=INCONCLUSIVE");
+      expect(res.err).toContain("ambiguous=true");
+    }
+  });
+
+  it("same separators inside a valid quoted-string are data and pass", async () => {
+    const [base, cand] = pair(
+      'application/problem+json; note="a/b, c=d (x) [y]"; charset=utf-8',
+    );
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(0);
+    expect(res.out).toContain("verdict=PASS");
+  });
+
+  it("valid bare token values on non-charset parameters pass", async () => {
+    const [base, cand] = pair(
+      "application/problem+json; note=abc-1.2_x; charset=utf-8",
+    );
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(0);
+    expect(res.out).toContain("verdict=PASS");
+  });
+
+  it("status mismatch FAILs over invalid bare value (metadata precedence)", async () => {
+    const ctype = "application/problem+json; note=a/b; charset=utf-8";
+    const base = stub(() => raw(422, ctype, problem("/x/base")));
+    const cand = stub(() => raw(404, ctype, problem("/x/base")));
+    const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(1);
+    expect(res.out).toContain("verdict=FAIL");
+    expect(res.out).toContain("0 inconclusive");
+  });
+});
+
+describe("canary-shadow empty vs missing Content-Type (Dot #1431 89)", () => {
+  // Raw TCP: fetch/Response normalization may drop an empty header, so
+  // empty-vs-missing must be exercised on the wire.
+  const wire = (ctypeLine: string | null, body = '{"ok":true}', status = 200) => {
+    const net = createServer((socket) => {
+      socket.once("data", () => {
+        socket.end(
+          `HTTP/1.1 ${status} X\r\n${ctypeLine === null ? "" : `content-type:${ctypeLine}\r\n`}content-length: ${body.length}\r\nconnection: close\r\n\r\n${body}`,
+        );
+      });
+    });
+    return new Promise<Stub>((resolve) => {
+      net.listen(0, "127.0.0.1", () => {
+        const addr = net.address() as { port: number };
+        const s = {
+          url: new URL(`http://127.0.0.1:${addr.port}`),
+          stop: () => net.close(),
+        } as unknown as Stub;
+        servers.push(s);
+        resolve(s);
+      });
+    });
+  };
+
+  it("both missing Content-Type: byte comparison is exact, PASS", async () => {
+    const res = await run(await wire(null), await wire(null), [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(0);
+    expect(res.out).toContain("verdict=PASS");
+  });
+
+  it("both empty Content-Type: present-but-empty is ambiguous INCONCLUSIVE exit 3", async () => {
+    const res = await run(await wire(""), await wire(""), [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(3);
+    expect(res.out).toContain("verdict=INCONCLUSIVE");
+    expect(res.err).toContain("ambiguous=true");
+  });
+
+  it("whitespace-only Content-Type is empty, INCONCLUSIVE exit 3", async () => {
+    const res = await run(await wire("   "), await wire("   "), [{ method: "GET", path: "/x" }]);
+    expect(res.exit).toBe(3);
+    expect(res.out).toContain("verdict=INCONCLUSIVE");
+  });
+
+  it("empty vs missing is metadata divergence FAIL, not inconclusive (precedence)", async () => {
+    for (const [b, c] of [["", null], [null, ""]] as const) {
+      const res = await run(await wire(b), await wire(c), [{ method: "GET", path: "/x" }]);
+      expect(res.exit).toBe(1);
+      expect(res.out).toContain("verdict=FAIL");
+      expect(res.out).toContain("0 inconclusive");
+      expect(res.err).toContain("ctype");
+    }
+  });
+
+  it("missing vs typed Content-Type is FAIL", async () => {
+    const res = await run(
+      await wire(null),
+      await wire(" application/json"),
+      [{ method: "GET", path: "/x" }],
+    );
+    expect(res.exit).toBe(1);
+    expect(res.out).toContain("verdict=FAIL");
+  });
 });
