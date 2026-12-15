@@ -364,6 +364,11 @@ pub enum AdmissionRejection {
     PhysicalCapacity,
     Saturated,
     NoEligibleWorker,
+    /// Start-time (Queued -> Running) revalidation failed: the
+    /// reserved worker's generation moved or it left the eligible
+    /// set between admission and dispatch. Start-only; never an
+    /// admission-precedence reason.
+    WorkerIneligible,
 }
 
 impl AdmissionRejection {
@@ -374,6 +379,7 @@ impl AdmissionRejection {
             AdmissionRejection::PhysicalCapacity => "physical-capacity",
             AdmissionRejection::Saturated => "saturated",
             AdmissionRejection::NoEligibleWorker => "no-eligible-worker",
+            AdmissionRejection::WorkerIneligible => "worker-ineligible",
         }
     }
 
@@ -384,6 +390,7 @@ impl AdmissionRejection {
             AdmissionRejection::PhysicalCapacity => 2,
             AdmissionRejection::Saturated => 3,
             AdmissionRejection::NoEligibleWorker => 4,
+            AdmissionRejection::WorkerIneligible => 5,
         }
     }
 }
@@ -400,8 +407,13 @@ impl std::error::Error for AdmissionRejection {}
 /// point: `live + reserved <= bound` (spec round-4 R2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LedgerSnapshot {
+    /// Live units, including units whose caller already timed out /
+    /// dropped but whose worker terminal ack has not arrived yet
+    /// (`awaiting_ack` subset). A physical unit is released only
+    /// by the worker terminal ack, never by caller abandonment.
     pub live: u64,
     pub reserved: u64,
+    pub awaiting_ack: u64,
     pub bound: u64,
 }
 
@@ -423,7 +435,11 @@ struct CoordinatorInner {
     live: u64,
     reserved: u64,
     bound: u64,
-    rejections: [u64; 5],
+    rejections: [u64; 6],
+    /// Owners whose live unit outlived their caller (outer
+    /// timeout / future drop) and is held until the worker
+    /// terminal ack (`acknowledge_terminal`).
+    pending_terminal_acks: std::collections::HashSet<InvocationOwner>,
 }
 
 impl CoordinatorInner {
@@ -431,6 +447,7 @@ impl CoordinatorInner {
         LedgerSnapshot {
             live: self.live,
             reserved: self.reserved,
+            awaiting_ack: self.pending_terminal_acks.len() as u64,
             bound: self.bound,
         }
     }
@@ -474,7 +491,8 @@ impl AdmissionCoordinator {
                 live: 0,
                 reserved: 0,
                 bound,
-                rejections: [0; 5],
+                rejections: [0; 6],
+                pending_terminal_acks: std::collections::HashSet::new(),
             })),
         }
     }
@@ -500,6 +518,21 @@ impl AdmissionCoordinator {
 
     pub fn rejection_count(&self, reason: AdmissionRejection) -> u64 {
         self.inner.lock().unwrap().rejections[reason.index()]
+    }
+
+    /// Worker terminal ack for an owner whose caller already
+    /// abandoned it (timeout/drop): releases the held physical
+    /// unit exactly once. Returns false if no such unit is
+    /// pending (duplicate/late ack is a no-op, never a
+    /// double release).
+    pub fn acknowledge_terminal(&self, owner: InvocationOwner) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.pending_terminal_acks.remove(&owner) {
+            g.live = g.live.saturating_sub(1);
+            true
+        } else {
+            false
+        }
     }
 
     /// Worker transition linearized against admission.
@@ -606,14 +639,23 @@ impl AdmissionCoordinator {
 enum AdmissionPhase {
     Reserved,
     Live,
+    /// Caller abandoned (outer timeout / drop) before the worker
+    /// terminal ack: the physical unit stays counted in `live`
+    /// and registered in `pending_terminal_acks` until acked.
+    AwaitingAck,
     Released,
 }
 
 /// One admitted invocation's physical-ledger unit. `start`
-/// converts reserved -> live atomically (Queued -> Running, total
-/// unchanged); `finish` (or drop) releases exactly once from
-/// whichever phase it is in. No path releases both a reservation
-/// and a live unit, and none releases neither.
+/// revalidates generation + eligibility and converts
+/// reserved -> live atomically (Queued -> Running, total
+/// unchanged), or unwinds the reservation and rejects. The live
+/// unit is released ONLY by the worker terminal ack
+/// (`acknowledge_terminal` / `finish`): caller timeout or drop
+/// moves it to the pending-ack registry, still counted against
+/// the bound, so delayed worker cleanup can never oversubscribe
+/// the physical bound. A never-started reservation is released
+/// on drop (it never reached a worker).
 pub struct Admission {
     owner: InvocationOwner,
     inner: std::sync::Arc<Mutex<CoordinatorInner>>,
@@ -629,23 +671,70 @@ impl Admission {
         self.owner.identity.worker_index
     }
 
-    /// Queued -> Running linearization: reservation becomes live.
-    /// Returns false if already started/released (no double charge).
-    pub fn start(&self) -> bool {
+    /// Queued -> Running linearization with revalidation: the
+    /// reserved worker must still carry the exact admitted
+    /// generation and still be admission-eligible, and the
+    /// drain / shared-integrity gates must still be open. On
+    /// any failure the reservation is unwound in the same step
+    /// and the typed reason returned; the caller must not
+    /// dispatch and may re-admit (a healthy peer can take it).
+    pub fn start(&self) -> Result<(), AdmissionRejection> {
         let mut phase = self.phase.lock().unwrap();
         if *phase != AdmissionPhase::Reserved {
-            return false;
+            return Err(AdmissionRejection::WorkerIneligible);
         }
         let mut g = self.inner.lock().unwrap();
+        let (identity, state) = g
+            .slots
+            .get(self.owner.identity.worker_index)
+            .map(|slot| slot.snapshot())
+            .unwrap_or((self.owner.identity, WorkerState::Stopped));
+        let rejection = if g.shared_integrity_latched {
+            Some(AdmissionRejection::SharedIntegrity)
+        } else if g.draining {
+            Some(AdmissionRejection::Draining)
+        } else if identity != self.owner.identity || !state.is_admission_eligible() {
+            Some(AdmissionRejection::WorkerIneligible)
+        } else {
+            None
+        };
+        if let Some(reason) = rejection {
+            g.reserved = g.reserved.saturating_sub(1);
+            g.rejections[reason.index()] += 1;
+            *phase = AdmissionPhase::Released;
+            return Err(reason);
+        }
         g.reserved = g.reserved.saturating_sub(1);
         g.live += 1;
         *phase = AdmissionPhase::Live;
-        true
+        Ok(())
     }
 
-    /// Terminal release, exactly once. Safe to call repeatedly;
-    /// drop releases if the caller never does (cancellation path).
-    pub fn finish(&self) {
+    /// Caller is abandoning before the worker terminal ack
+    /// (outer timeout): hold the live unit in the pending-ack
+    /// registry instead of releasing it. Idempotent. A
+    /// never-started admission just releases its reservation.
+    pub fn detach_awaiting_terminal_ack(&self) {
+        let mut phase = self.phase.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        match *phase {
+            AdmissionPhase::Reserved => {
+                g.reserved = g.reserved.saturating_sub(1);
+                *phase = AdmissionPhase::Released;
+            }
+            AdmissionPhase::Live => {
+                g.pending_terminal_acks.insert(self.owner);
+                *phase = AdmissionPhase::AwaitingAck;
+            }
+            AdmissionPhase::AwaitingAck | AdmissionPhase::Released => {}
+        }
+    }
+
+    /// Worker terminal ack: the worker has finished cleanup for
+    /// this invocation, so its physical unit is released exactly
+    /// once, from whichever phase the ack finds it. Safe to call
+    /// repeatedly; a duplicate ack never double-releases.
+    pub fn acknowledge_terminal(&self) {
         let mut phase = self.phase.lock().unwrap();
         let mut g = self.inner.lock().unwrap();
         match *phase {
@@ -655,15 +744,29 @@ impl Admission {
             AdmissionPhase::Live => {
                 g.live = g.live.saturating_sub(1);
             }
+            AdmissionPhase::AwaitingAck => {
+                if g.pending_terminal_acks.remove(&self.owner) {
+                    g.live = g.live.saturating_sub(1);
+                }
+            }
             AdmissionPhase::Released => return,
         }
         *phase = AdmissionPhase::Released;
+    }
+
+    /// Alias kept for call sites that already hold the worker
+    /// outcome (that outcome IS the terminal ack).
+    pub fn finish(&self) {
+        self.acknowledge_terminal();
     }
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        self.finish();
+        // Never-started: release the reservation. Live: the
+        // worker may still be cleaning up, so hold the unit in
+        // the pending-ack registry until its terminal ack.
+        self.detach_awaiting_terminal_ack();
     }
 }
 
@@ -962,18 +1065,20 @@ mod tests {
             LedgerSnapshot {
                 live: 0,
                 reserved: 2,
+                awaiting_ack: 0,
                 bound: 2
             }
         );
         assert_eq!(c.admit(3).err(), Some(AdmissionRejection::PhysicalCapacity));
         // Start converts, total unchanged, no double charge.
-        assert!(a.start());
-        assert!(!a.start());
+        assert_eq!(a.start(), Ok(()));
+        assert_eq!(a.start(), Err(AdmissionRejection::WorkerIneligible));
         assert_eq!(
             c.ledger(),
             LedgerSnapshot {
                 live: 1,
                 reserved: 1,
+                awaiting_ack: 0,
                 bound: 2
             }
         );
@@ -985,6 +1090,7 @@ mod tests {
             LedgerSnapshot {
                 live: 0,
                 reserved: 1,
+                awaiting_ack: 0,
                 bound: 2
             }
         );
@@ -995,6 +1101,7 @@ mod tests {
             LedgerSnapshot {
                 live: 0,
                 reserved: 0,
+                awaiting_ack: 0,
                 bound: 2
             }
         );
@@ -1033,5 +1140,94 @@ mod tests {
         assert_eq!(a.owner().identity.worker_index, 0);
         assert_eq!(c.admit(2).unwrap().worker_index(), 1);
         assert!(c.gates().fleet_ready, "one quarantined, fleet stays up");
+    }
+
+    #[test]
+    fn start_revalidates_quarantine_unwinds_and_peer_takes_over() {
+        // Bound 1: if the rejected reservation were not unwound,
+        // the healthy peer could not be admitted at all.
+        let c = AdmissionCoordinator::new(2, 1);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.worker_index(), 0);
+        c.quarantine(0);
+        assert_eq!(a.start(), Err(AdmissionRejection::WorkerIneligible));
+        assert_eq!(
+            c.ledger(),
+            LedgerSnapshot {
+                live: 0,
+                reserved: 0,
+                awaiting_ack: 0,
+                bound: 1
+            },
+            "rejected start unwinds the reservation"
+        );
+        assert_eq!(c.rejection_count(AdmissionRejection::WorkerIneligible), 1);
+        // Healthy peer takes the invocation.
+        let b = c.admit(2).unwrap();
+        assert_eq!(b.worker_index(), 1);
+        assert_eq!(b.start(), Ok(()));
+        b.acknowledge_terminal();
+    }
+
+    #[test]
+    fn start_revalidates_generation_after_recovery() {
+        let c = AdmissionCoordinator::new(1, 1);
+        let a = c.admit(1).unwrap();
+        // Worker quarantined and recovered under generation 1
+        // while the reservation sat queued: Ready again, but not
+        // the admitted generation.
+        c.quarantine(0);
+        c.apply_event(0, WorkerEvent::ReplacementBuildBegins)
+            .unwrap();
+        c.apply_event(0, WorkerEvent::RecoveryOk).unwrap();
+        assert_eq!(c.worker_state(0), Some(WorkerState::Ready));
+        assert_eq!(a.start(), Err(AdmissionRejection::WorkerIneligible));
+        assert_eq!(c.ledger().committed(), 0, "stale reservation unwound");
+        let b = c.admit(2).unwrap();
+        assert_eq!(b.owner().identity.generation, 1);
+        assert_eq!(b.start(), Ok(()));
+        b.acknowledge_terminal();
+    }
+
+    #[test]
+    fn live_unit_held_until_terminal_ack_across_drop_and_timeout() {
+        // Drop path: caller future dropped while worker cleanup
+        // is delayed; the unit must stay counted.
+        let c = AdmissionCoordinator::new(2, 1);
+        let a = c.admit(1).unwrap();
+        let owner = a.owner();
+        assert_eq!(a.start(), Ok(()));
+        drop(a);
+        assert_eq!(
+            c.ledger(),
+            LedgerSnapshot {
+                live: 1,
+                reserved: 0,
+                awaiting_ack: 1,
+                bound: 1
+            },
+            "dropped live admission still holds its physical unit"
+        );
+        assert_eq!(
+            c.admit(2).err(),
+            Some(AdmissionRejection::PhysicalCapacity),
+            "delayed cleanup cannot oversubscribe the bound"
+        );
+        // Worker terminal ack releases exactly once.
+        assert!(c.acknowledge_terminal(owner));
+        assert!(!c.acknowledge_terminal(owner), "duplicate ack no-op");
+        assert_eq!(c.ledger().committed(), 0);
+
+        // Timeout path: explicit detach, then drop, then late ack.
+        let b = c.admit(3).unwrap();
+        let owner_b = b.owner();
+        assert_eq!(b.start(), Ok(()));
+        b.detach_awaiting_terminal_ack();
+        b.detach_awaiting_terminal_ack();
+        assert_eq!(c.ledger().awaiting_ack, 1);
+        drop(b);
+        assert_eq!(c.ledger().live, 1, "still held after detach + drop");
+        assert!(c.acknowledge_terminal(owner_b));
+        assert_eq!(c.ledger().committed(), 0);
     }
 }

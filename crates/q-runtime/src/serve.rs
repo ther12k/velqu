@@ -1207,7 +1207,7 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             // set + physical-ledger reservation (spec B2). Typed
             // rejection is an immediate 503 + Retry-After, counted
             // by reason in the coordinator; no unbounded queueing.
-            let admission = match state.health.admit(invocation_id) {
+            let admission = match state.health.admit(invocation_id).map(Arc::new) {
                 Ok(admission) => admission,
                 Err(reason) => {
                     state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
@@ -1372,8 +1372,35 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 state,
                 owner: invocation_owner,
                 armed: true,
+                ack_waiter: Some((rx, Arc::clone(&admission))),
             };
-            admission.start();
+            // Packet 2 Phase 2 (Dot P2): Queued -> Running
+            // revalidates generation + eligibility. A worker
+            // quarantined/replaced since admission must not
+            // receive the invocation; the reservation is already
+            // unwound by `start`, so unwind ownership/metrics and
+            // fail closed with the typed reason (client retries,
+            // a healthy peer can take it).
+            if let Err(reason) = admission.start() {
+                let _ = state.ownership.settle_terminal_as(
+                    invocation_owner,
+                    q_capabilities::TerminalOutcome::Cancelled,
+                );
+                cancel_guard.disarm();
+                state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
+                let body = problems::body(
+                    "overload",
+                    Some(503),
+                    Some(reason.as_str()),
+                    &[],
+                    &[],
+                    &ctx.request_id,
+                );
+                let mut response = problem_response(503, &body);
+                response.head_only = head;
+                response.headers.push(("retry-after".into(), "1".into()));
+                return (Ok(response), route_id, "admission.rejected");
+            }
             {
                 let mut eng = state.engines[worker_idx].lock().unwrap();
                 eng.invoke(spec, tx);
@@ -1388,18 +1415,26 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 OuterTimeout,
                 ChannelClosed,
             }
-            let completion =
-                match tokio::time::timeout(Duration::from_millis(route.deadline_ms + 1000), rx)
-                    .await
-                {
-                    Ok(Ok(outcome)) => Completion::Engine(outcome),
-                    Ok(Err(_closed)) => Completion::ChannelClosed,
-                    Err(_elapsed) => Completion::OuterTimeout,
-                };
-            let (outcome, needs_cancel_notify, timeout_label) = match completion {
-                Completion::Engine(outcome) => (outcome, false, "engine.timeout"),
-                Completion::OuterTimeout => (Outcome::Timeout, true, "outer.timeout"),
-                Completion::ChannelClosed => (Outcome::Timeout, true, "engine.no-completion"),
+            // Borrow the outcome receiver from the guard so the
+            // guard still owns it if this future is dropped or
+            // the outer timeout fires: the receiver is the worker
+            // terminal ack that releases the physical unit.
+            let completion = match tokio::time::timeout(
+                Duration::from_millis(route.deadline_ms + 1000),
+                cancel_guard.ack_receiver(),
+            )
+            .await
+            {
+                Ok(Ok(outcome)) => Completion::Engine(outcome),
+                Ok(Err(_closed)) => Completion::ChannelClosed,
+                Err(_elapsed) => Completion::OuterTimeout,
+            };
+            let (outcome, needs_cancel_notify, timeout_label, worker_acked) = match completion {
+                Completion::Engine(outcome) => (outcome, false, "engine.timeout", true),
+                Completion::OuterTimeout => (Outcome::Timeout, true, "outer.timeout", false),
+                // Sender gone: no outcome will ever arrive, the
+                // closed channel is the terminal signal.
+                Completion::ChannelClosed => (Outcome::Timeout, true, "engine.no-completion", true),
             };
             // M3-007-A: the terminal transition settles the ownership
             // binding FIRST — settle is the exactly-once gate. If this
@@ -1434,7 +1469,18 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                     }
                 }
             }
-            admission.finish();
+            // Packet 2 Phase 2 (Dot P1): the physical unit is
+            // released only by the worker terminal ack. Engine
+            // outcome / closed channel IS that ack. Outer timeout
+            // is not: hand receiver + admission to a waiter that
+            // acknowledges when the worker actually finishes
+            // cleanup, however delayed; until then the unit stays
+            // counted against the bound.
+            if !worker_acked {
+                cancel_guard.spawn_ack_waiter();
+            } else {
+                admission.acknowledge_terminal();
+            }
             state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
 
             // client gone (connection dropped) → cancel invocation
@@ -1907,11 +1953,46 @@ struct CancelOnDrop<'a> {
     /// recorded owner, never a bare invocation id.
     owner: q_capabilities::InvocationOwner,
     armed: bool,
+    /// Worker terminal-ack waiter parts: outcome receiver +
+    /// admission whose physical unit it releases. Owned here so
+    /// drop/timeout can hand them to a spawned waiter instead of
+    /// releasing the unit while worker cleanup is still delayed.
+    ack_waiter: Option<(
+        tokio::sync::oneshot::Receiver<Outcome>,
+        Arc<q_capabilities::Admission>,
+    )>,
 }
 
 impl CancelOnDrop<'_> {
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    fn ack_receiver(&mut self) -> &mut tokio::sync::oneshot::Receiver<Outcome> {
+        &mut self
+            .ack_waiter
+            .as_mut()
+            .expect("ack waiter present until terminal handling")
+            .0
+    }
+
+    /// Hand receiver + admission to a waiter that releases the
+    /// physical unit only when the worker terminal ack arrives
+    /// (outcome or channel close), however delayed. Without a
+    /// runtime to spawn on, detach into the pending-ack registry
+    /// (unit held fail-closed until an ack is recorded).
+    fn spawn_ack_waiter(&mut self) {
+        if let Some((rx, admission)) = self.ack_waiter.take() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    handle.spawn(async move {
+                        let _ = rx.await;
+                        admission.acknowledge_terminal();
+                    });
+                }
+                Err(_) => admission.detach_awaiting_terminal_ack(),
+            }
+        }
     }
 }
 
@@ -1936,6 +2017,9 @@ impl Drop for CancelOnDrop<'_> {
                     }
                 }
             }
+            // Hold the physical unit until the worker terminal
+            // ack even though this caller is gone (Dot P1).
+            self.spawn_ack_waiter();
         }
     }
 }
