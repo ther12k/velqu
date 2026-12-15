@@ -858,10 +858,11 @@ export function openapiFor(app: ExtractedApp): Record<string, unknown> {
       }
       if (v.kind === "optional") return conv(v.inner as Record<string, unknown>);
       if (v.kind === "nullable") {
-        // OpenAPI 3.1: null is a type, distinct from missing/optional.
-        const inner = conv(v.inner as Record<string, unknown>);
-        const t = inner.type;
-        return { ...inner, type: Array.isArray(t) ? [...t, "null"] : [t, "null"] };
+        // OpenAPI 3.1: wrap, don't merge "null" into the inner schema.
+        // Merging breaks enum/literal (enum lacks null) and union (no type);
+        // an outer anyOf accepts exactly inner values plus explicit null,
+        // distinct from missing/optional.
+        return { anyOf: [conv(v.inner as Record<string, unknown>), { type: "null" }] };
       }
       if (v.kind === "object") {
         out.type = "object";
