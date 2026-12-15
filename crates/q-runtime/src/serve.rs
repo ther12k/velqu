@@ -325,34 +325,102 @@ mod route_metrics_tests {
 #[derive(Clone)]
 pub struct MultiEngineHealth {
     workers: Vec<q_engine_quickjs::EngineHealth>,
-    /// Packet 2 Phase 1: per-worker state machine slots
-    /// (generation-fenced identity). Engines reaching this
-    /// aggregator are initialized, so slots start Ready at
-    /// generation 0. Admission over eligible states is Phase 2;
-    /// readiness/quarantine queries below keep current behavior.
-    slots: Vec<std::sync::Arc<q_capabilities::WorkerSlot>>,
+    /// Packet 2 Phase 2: atomic admission coordinator (eligible-set
+    /// selection + physical ledger + typed rejection). Engines
+    /// reaching this aggregator are initialized, so workers start
+    /// Ready at generation 0.
+    coordinator: std::sync::Arc<q_capabilities::AdmissionCoordinator>,
 }
 
 impl MultiEngineHealth {
-    pub fn new(workers: Vec<q_engine_quickjs::EngineHealth>) -> Self {
-        let slots = (0..workers.len())
-            .map(|i| {
-                let slot = q_capabilities::WorkerSlot::new(i);
-                let _ = slot.apply(q_capabilities::WorkerEvent::InitOk);
-                std::sync::Arc::new(slot)
-            })
-            .collect();
-        MultiEngineHealth { workers, slots }
+    pub fn new(workers: Vec<q_engine_quickjs::EngineHealth>, physical_bound: u64) -> Self {
+        let coordinator = std::sync::Arc::new(q_capabilities::AdmissionCoordinator::new(
+            workers.len(),
+            physical_bound,
+        ));
+        MultiEngineHealth {
+            workers,
+            coordinator,
+        }
+    }
+
+    /// Reconcile engine-level poison into coordinator quarantine
+    /// before any gate/admission decision (isolation, D3: one
+    /// quarantined worker never closes admission for healthy peers).
+    fn sync_quarantine(&self) {
+        for (i, w) in self.workers.iter().enumerate() {
+            if w.is_quarantined() {
+                self.coordinator.quarantine(i);
+            }
+        }
+    }
+
+    /// Snapshot of live engine poison flags, by worker index.
+    /// Sampled-flag contract: flags are read here, BEFORE the
+    /// coordinator lock is taken inside admit/start; they are
+    /// not re-read under that lock. A poison flip after this
+    /// sampling is not guaranteed visible to the decision that
+    /// consumes the snapshot — the next admission/start (or
+    /// readiness sync) observes it. A flip present in the
+    /// snapshot is applied and decided on atomically. Drain is
+    /// one-way (DrainGate never un-flips) and additionally
+    /// latches directly via `begin_drain`, so a sampled-false
+    /// drain cannot un-latch a coordinator already draining.
+    fn quarantine_flags(&self) -> Vec<bool> {
+        self.workers.iter().map(|w| w.is_quarantined()).collect()
+    }
+
+    /// Drain flip, called by the shutdown task the instant the
+    /// DrainGate flips: coordinator admission/start revalidation
+    /// and fleet readiness observe draining from that moment,
+    /// not only at the next request's gate sync.
+    pub fn begin_drain(&self) {
+        self.coordinator.set_draining(true);
+    }
+
+    /// Atomic admission: eligible worker + ledger reservation.
+    /// `draining` is the DrainGate state read at the call site,
+    /// synced before the decision so a drain that began after
+    /// the route-level gate check still refuses admission typed.
+    pub fn admit(
+        &self,
+        invocation_id: u64,
+        draining: bool,
+    ) -> Result<q_capabilities::Admission, q_capabilities::AdmissionRejection> {
+        self.coordinator
+            .admit_with_gates(invocation_id, draining, &self.quarantine_flags())
+    }
+
+    /// Queued -> Running dispatch boundary: quarantine + drain
+    /// snapshot applied and revalidation taken in ONE
+    /// coordinator lock acquisition (linearized vs the
+    /// shutdown drain flip: start either precedes it as
+    /// in-flight work or rejects typed Draining unwound; a
+    /// worker whose poison is present in the sampled snapshot
+    /// rejects WorkerIneligible — poison flipping after
+    /// sampling is caught by the next decision, per the
+    /// sampled-flag contract). The caller must not invoke the
+    /// engine on Err.
+    pub fn start_admission(
+        &self,
+        admission: &q_capabilities::Admission,
+        draining: bool,
+    ) -> Result<(), q_capabilities::AdmissionRejection> {
+        admission.start_with_gates(draining, &self.quarantine_flags())
+    }
+
+    pub fn ledger(&self) -> q_capabilities::LedgerSnapshot {
+        self.coordinator.ledger()
     }
 
     /// Generation-fenced identity of worker `idx`, if present.
     pub fn identity(&self, idx: usize) -> Option<q_capabilities::WorkerIdentity> {
-        self.slots.get(idx).map(|s| s.identity())
+        self.coordinator.identity(idx)
     }
 
     /// State-machine state of worker `idx`, if present.
     pub fn worker_state(&self, idx: usize) -> Option<q_capabilities::WorkerState> {
-        self.slots.get(idx).map(|s| s.state())
+        self.coordinator.worker_state(idx)
     }
 
     #[inline]
@@ -360,9 +428,13 @@ impl MultiEngineHealth {
         self.workers.iter().any(|w| w.is_quarantined())
     }
 
+    /// Fleet readiness (spec B1): at least one healthy worker and
+    /// no drain/latch. One quarantined worker does NOT fail
+    /// readiness while a healthy peer remains (Phase 2 isolation).
     #[inline]
     pub fn is_ready(&self) -> bool {
-        !self.workers.is_empty() && self.workers.iter().all(|w| w.is_ready())
+        self.sync_quarantine();
+        self.coordinator.gates().fleet_ready
     }
 
     #[inline]
@@ -506,8 +578,6 @@ pub struct ServeState {
     pub engines: Vec<Mutex<QuickJsEngine>>,
     /// #1423: multi-engine health aggregator.
     pub health: MultiEngineHealth,
-    /// #1423: round-robin selection cursor across the engines fleet.
-    pub next_worker: std::sync::atomic::AtomicUsize,
     /// BETA-006-C: linked Postgres pool dialer, if the pack requires
     /// `runtime:postgres` and the runtime configured it. Absent -> the
     /// pools snapshot reports unlinked (zero-cost posture).
@@ -830,23 +900,10 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 return (Ok(resp), route_id, "draining");
             }
 
-            // ---- M2.2.1-r4.2.1: a quarantined engine fails dynamic JS routes
-            // closed at the HTTP boundary (503, retry-after) with a single
-            // lock-free atomic load via EngineHealth (no engine mutex acquisition).
-            if state.health.is_quarantined() {
-                let body = problems::body(
-                    "internal",
-                    Some(503),
-                    Some("engine quarantined"),
-                    &[],
-                    &[],
-                    &request_id,
-                );
-                let mut resp = problem_response(503, &body);
-                resp.head_only = head;
-                resp.headers.push(("retry-after".into(), "1".into()));
-                return (Ok(resp), route_id, "quarantined");
-            }
+            // Packet 2 Phase 2: quarantine is per-worker isolation,
+            // not a fleet-wide gate. Admission below selects over
+            // eligible workers only and rejects typed when none can
+            // take the job (spec B1/B2, D3).
 
             // M23R2: resolve the CompiledRoute once — every subsequent step
             // (validation, invocation, response) reads numeric IDs from it
@@ -1191,25 +1248,41 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             state.metrics.bridge.fetch_add(1, Ordering::Relaxed);
             state.metrics.js.fetch_add(1, Ordering::Relaxed);
             let invocation_id = state.invocation_clock.fetch_add(1, Ordering::Relaxed);
-            // #1423: round-robin selection across initialized worker engines (ADR-0036 §1/§6).
-            // Binds the invocation to its owning worker before the job reaches the engine.
-            let worker_count = state.engines.len().max(1);
-            let worker_idx = state.next_worker.fetch_add(1, Ordering::Relaxed) % worker_count;
+            // Packet 2 Phase 2: atomic admission over the eligible
+            // set + physical-ledger reservation (spec B2). Typed
+            // rejection is an immediate 503 + Retry-After, counted
+            // by reason in the coordinator; no unbounded queueing.
+            let admission = match state
+                .health
+                .admit(invocation_id, state.drain_gate.is_draining())
+                .map(Arc::new)
+            {
+                Ok(admission) => admission,
+                Err(reason) => {
+                    state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
+                    let body = problems::body(
+                        "overload",
+                        Some(503),
+                        Some(reason.as_str()),
+                        &[],
+                        &[],
+                        &ctx.request_id,
+                    );
+                    let mut response = problem_response(503, &body);
+                    response.head_only = head;
+                    response.headers.push(("retry-after".into(), "1".into()));
+                    return (Ok(response), route_id, "admission.rejected");
+                }
+            };
+            let worker_idx = admission.worker_index();
             // M3-007-A: bind the invocation to its owning worker BEFORE
             // the job reaches the engine. The tracking capacity is sized
             // above every admission bound, so exhaustion is a contract
             // condition, not steady state — both rejections fail closed
             // with typed problems and the stage metrics unwind.
-            let invocation_owner = q_capabilities::InvocationOwner {
-                identity: state.health.identity(worker_idx).unwrap_or(
-                    q_capabilities::WorkerIdentity {
-                        worker_index: worker_idx,
-                        generation: 0,
-                    },
-                ),
-                invocation_id,
-            };
+            let invocation_owner = admission.owner();
             if let Err(track_err) = state.ownership.track_owned(invocation_owner) {
+                admission.finish();
                 state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
                 return match track_err {
                     q_capabilities::TrackError::AtCapacity { capacity } => {
@@ -1348,7 +1421,40 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 state,
                 owner: invocation_owner,
                 armed: true,
+                ack_waiter: Some((rx, Arc::clone(&admission))),
             };
+            // Packet 2 Phase 2 (Dot P2 + Astra P1): Queued ->
+            // Running revalidates generation + eligibility after
+            // syncing live engine poison and the drain gate into
+            // the coordinator. A worker quarantined/replaced (or
+            // a drain begun) since admission must not receive the
+            // invocation; the reservation is already unwound by
+            // `start`, so unwind ownership/metrics and fail closed
+            // with the typed reason (client retries, a healthy
+            // peer can take it).
+            if let Err(reason) = state
+                .health
+                .start_admission(&admission, state.drain_gate.is_draining())
+            {
+                let _ = state.ownership.settle_terminal_as(
+                    invocation_owner,
+                    q_capabilities::TerminalOutcome::Cancelled,
+                );
+                cancel_guard.disarm();
+                state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
+                let body = problems::body(
+                    "overload",
+                    Some(503),
+                    Some(reason.as_str()),
+                    &[],
+                    &[],
+                    &ctx.request_id,
+                );
+                let mut response = problem_response(503, &body);
+                response.head_only = head;
+                response.headers.push(("retry-after".into(), "1".into()));
+                return (Ok(response), route_id, "admission.rejected");
+            }
             {
                 let mut eng = state.engines[worker_idx].lock().unwrap();
                 eng.invoke(spec, tx);
@@ -1363,18 +1469,26 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 OuterTimeout,
                 ChannelClosed,
             }
-            let completion =
-                match tokio::time::timeout(Duration::from_millis(route.deadline_ms + 1000), rx)
-                    .await
-                {
-                    Ok(Ok(outcome)) => Completion::Engine(outcome),
-                    Ok(Err(_closed)) => Completion::ChannelClosed,
-                    Err(_elapsed) => Completion::OuterTimeout,
-                };
-            let (outcome, needs_cancel_notify, timeout_label) = match completion {
-                Completion::Engine(outcome) => (outcome, false, "engine.timeout"),
-                Completion::OuterTimeout => (Outcome::Timeout, true, "outer.timeout"),
-                Completion::ChannelClosed => (Outcome::Timeout, true, "engine.no-completion"),
+            // Borrow the outcome receiver from the guard so the
+            // guard still owns it if this future is dropped or
+            // the outer timeout fires: the receiver is the worker
+            // terminal ack that releases the physical unit.
+            let completion = match tokio::time::timeout(
+                Duration::from_millis(route.deadline_ms + 1000),
+                cancel_guard.ack_receiver(),
+            )
+            .await
+            {
+                Ok(Ok(outcome)) => Completion::Engine(outcome),
+                Ok(Err(_closed)) => Completion::ChannelClosed,
+                Err(_elapsed) => Completion::OuterTimeout,
+            };
+            let (outcome, needs_cancel_notify, timeout_label, worker_acked) = match completion {
+                Completion::Engine(outcome) => (outcome, false, "engine.timeout", true),
+                Completion::OuterTimeout => (Outcome::Timeout, true, "outer.timeout", false),
+                // Sender gone: no outcome will ever arrive, the
+                // closed channel is the terminal signal.
+                Completion::ChannelClosed => (Outcome::Timeout, true, "engine.no-completion", true),
             };
             // M3-007-A: the terminal transition settles the ownership
             // binding FIRST — settle is the exactly-once gate. If this
@@ -1408,6 +1522,18 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                         eng.cancel(invocation_id);
                     }
                 }
+            }
+            // Packet 2 Phase 2 (Dot P1): the physical unit is
+            // released only by the worker terminal ack. Engine
+            // outcome / closed channel IS that ack. Outer timeout
+            // is not: hand receiver + admission to a waiter that
+            // acknowledges when the worker actually finishes
+            // cleanup, however delayed; until then the unit stays
+            // counted against the bound.
+            if !worker_acked {
+                cancel_guard.spawn_ack_waiter();
+            } else {
+                admission.acknowledge_terminal();
             }
             state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
 
@@ -1881,11 +2007,46 @@ struct CancelOnDrop<'a> {
     /// recorded owner, never a bare invocation id.
     owner: q_capabilities::InvocationOwner,
     armed: bool,
+    /// Worker terminal-ack waiter parts: outcome receiver +
+    /// admission whose physical unit it releases. Owned here so
+    /// drop/timeout can hand them to a spawned waiter instead of
+    /// releasing the unit while worker cleanup is still delayed.
+    ack_waiter: Option<(
+        tokio::sync::oneshot::Receiver<Outcome>,
+        Arc<q_capabilities::Admission>,
+    )>,
 }
 
 impl CancelOnDrop<'_> {
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    fn ack_receiver(&mut self) -> &mut tokio::sync::oneshot::Receiver<Outcome> {
+        &mut self
+            .ack_waiter
+            .as_mut()
+            .expect("ack waiter present until terminal handling")
+            .0
+    }
+
+    /// Hand receiver + admission to a waiter that releases the
+    /// physical unit only when the worker terminal ack arrives
+    /// (outcome or channel close), however delayed. Without a
+    /// runtime to spawn on, detach into the pending-ack registry
+    /// (unit held fail-closed until an ack is recorded).
+    fn spawn_ack_waiter(&mut self) {
+        if let Some((rx, admission)) = self.ack_waiter.take() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    handle.spawn(async move {
+                        let _ = rx.await;
+                        admission.acknowledge_terminal();
+                    });
+                }
+                Err(_) => admission.detach_awaiting_terminal_ack(),
+            }
+        }
     }
 }
 
@@ -1910,6 +2071,9 @@ impl Drop for CancelOnDrop<'_> {
                     }
                 }
             }
+            // Hold the physical unit until the worker terminal
+            // ack even though this caller is gone (Dot P1).
+            self.spawn_ack_waiter();
         }
     }
 }

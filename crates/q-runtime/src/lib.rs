@@ -472,7 +472,11 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         });
         println!("{startup_line}");
 
-        let health = serve::MultiEngineHealth::new(engines.iter().map(|e| e.health()).collect());
+        let health = serve::MultiEngineHealth::new(
+            engines.iter().map(|e| e.health()).collect(),
+            // Aggregate physical bound: per-engine slot capacity x fleet.
+            (limits.max_queue.max(1) as u64).saturating_mul(startup_workers.max(1) as u64),
+        );
         // Dense schema vector indexed by SchemaId (verification guarantees the
         // manifest is dense and complete whenever the pack carries schemas)
         let schema_vector: Vec<q_schema_runtime::SchemaIr> =
@@ -534,7 +538,6 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             context_plans,
             engines: engines.into_iter().map(std::sync::Mutex::new).collect(),
             health,
-            next_worker: std::sync::atomic::AtomicUsize::new(0),
             invocation_clock: std::sync::atomic::AtomicU64::new(1),
             // M3-007-A + #1423: fleet size passed to invocation ownership
             // so each invocation binds to its owning worker index.
@@ -565,6 +568,11 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         tokio::spawn(async move {
             let _ = drain_rx.changed().await;
             if *drain_rx.borrow() && drain_state.drain_gate.begin() {
+                // Packet 2 Phase 2 (Astra P1): latch draining into
+                // the admission coordinator at the same instant, so
+                // admit/start revalidation and fleet readiness
+                // observe the drain immediately.
+                drain_state.health.begin_drain();
                 let ownership = drain_state.ownership.stats();
                 println!(
                     "{}",

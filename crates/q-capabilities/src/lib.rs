@@ -43,9 +43,9 @@ pub mod stream_buffer;
 pub mod text_encoding;
 pub mod worker_fleet;
 pub use worker_fleet::{
-    fleet_gates, saturation_event, transition, FleetGateSnapshot, IllegalTransition,
-    InvocationOwner, TerminalOutcome, TerminalSettlement, WorkerEvent, WorkerIdentity, WorkerSlot,
-    WorkerState,
+    fleet_gates, saturation_event, transition, Admission, AdmissionCoordinator, AdmissionRejection,
+    FleetGateSnapshot, IllegalTransition, InvocationOwner, LedgerSnapshot, TerminalOutcome,
+    TerminalSettlement, WorkerEvent, WorkerIdentity, WorkerSlot, WorkerState,
 };
 pub mod url_model;
 
