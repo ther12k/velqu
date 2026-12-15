@@ -33,15 +33,19 @@ use std::time::{Duration, Instant};
 
 pub use dialer::{
     parse_params_json, pool_config_from_lookup, pool_from_url, pool_from_url_and_env,
-    PostgresQueryDialer, PostgresQueryHandle, ENV_POOL_CONNECT_TIMEOUT_MS,
+    result_budget_from_lookup, BudgetedQueryPool, PostgresQueryDialer, PostgresQueryHandle,
+    ENV_MAX_RESULT_BYTES, ENV_MAX_RESULT_ROWS, ENV_POOL_CONNECT_TIMEOUT_MS,
     ENV_POOL_IDLE_TIMEOUT_MS, ENV_POOL_MAX,
 };
 pub use executor::ClientExecutor;
 pub use query::{
-    validate_deadline, validate_query, QueryError, QueryExecutor, SqlParam, SqlRow, SqlValue,
-    DEFAULT_QUERY_DEADLINE_MS, MAX_PARAM_COUNT, MAX_QUERY_DEADLINE_MS, MAX_QUERY_TEXT_LEN,
+    estimate_result_bytes, estimate_row_bytes, validate_deadline, validate_query, QueryError,
+    QueryExecutor, ResultBudget, SqlParam, SqlRow, SqlValue, DEFAULT_MAX_RESULT_BYTES,
+    DEFAULT_MAX_RESULT_ROWS, DEFAULT_QUERY_DEADLINE_MS, MAX_PARAM_COUNT, MAX_QUERY_DEADLINE_MS,
+    MAX_QUERY_TEXT_LEN, MAX_RESULT_BYTES_CEILING, MAX_RESULT_ROWS_CEILING,
+    RESULT_JSON_OVERHEAD_BYTES,
 };
-pub use transaction::{run_transaction, Outcome};
+pub use transaction::{begin_transaction, run_transaction, Outcome, TransactionHandle};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::Client;
@@ -361,6 +365,23 @@ impl<F: Connector> LazyPool<F> {
                 detail: "acquire wait must be positive",
             });
         }
+        self.acquire_until(Instant::now() + Duration::from_millis(wait_ms))
+            .await
+    }
+
+    /// Acquire against an ABSOLUTE deadline instant (Packet 3A): the
+    /// caller fixes one instant at admission and capacity wait +
+    /// connect + later execution share it exactly, with no
+    /// millisecond rounding between stages. An already-expired
+    /// instant is a typed at-capacity error, never a hang.
+    pub async fn acquire_until(
+        &self,
+        abs_deadline: Instant,
+    ) -> Result<PooledConnection<F>, PoolError> {
+        // original budget, for typed-error reporting only
+        let budget = abs_deadline.saturating_duration_since(Instant::now());
+        let budget_ms =
+            budget.as_millis() as u64 + u64::from(!budget.subsec_micros().is_multiple_of(1000));
         {
             let st = self.inner.state.lock().expect("pool state mutex");
             if st.shutting_down {
@@ -373,7 +394,7 @@ impl<F: Connector> LazyPool<F> {
         }
         let waited = Instant::now();
         let permit = match tokio::time::timeout(
-            Duration::from_millis(wait_ms),
+            abs_deadline.saturating_duration_since(Instant::now()),
             self.inner.permits.clone().acquire_owned(),
         )
         .await
@@ -392,18 +413,35 @@ impl<F: Connector> LazyPool<F> {
             }
         };
 
-        let conn = self.take_or_connect(permit, wait_ms).await?;
+        // one absolute instant: capacity wait + connect together
+        // never pass abs_deadline (Packet 3A deadline-from-admission)
+        let remaining = abs_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.inner
+                .counters
+                .at_capacity
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(PoolError::AtCapacity {
+                max: self.inner.config.max_connections,
+                waited_ms: waited.elapsed().as_millis() as u64,
+            });
+        }
+        let conn = self
+            .take_or_connect(permit, abs_deadline, budget_ms)
+            .await?;
         Ok(PooledConnection {
             inner: Some(conn),
             pool: self.inner.clone(),
-            poisoned: false,
+            poisoned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            unknown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
     async fn take_or_connect(
         &self,
         permit: OwnedSemaphorePermit,
-        wait_ms: u64,
+        abs_deadline: Instant,
+        budget_ms: u64,
     ) -> Result<LeasedConn<F::Conn>, PoolError> {
         // scan idle connections first; the state lock is never held
         // across the connect await below
@@ -449,7 +487,8 @@ impl<F: Connector> LazyPool<F> {
         }
 
         let connect = self.inner.connector.connect();
-        let conn = match tokio::time::timeout(Duration::from_millis(wait_ms), connect).await {
+        let left = abs_deadline.saturating_duration_since(Instant::now());
+        let conn = match tokio::time::timeout(left, connect).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
                 self.inner
@@ -463,7 +502,7 @@ impl<F: Connector> LazyPool<F> {
                     .counters
                     .connect_timeouts
                     .fetch_add(1, Ordering::Relaxed);
-                return Err(PoolError::ConnectTimeout { ms: wait_ms });
+                return Err(PoolError::ConnectTimeout { ms: budget_ms });
             }
         };
         self.inner.connects.fetch_add(1, Ordering::Relaxed);
@@ -488,10 +527,20 @@ impl<F: Connector> LazyPool<F> {
 pub struct PooledConnection<F: Connector> {
     inner: Option<LeasedConn<F::Conn>>,
     pool: Arc<PoolInner<F>>,
-    /// set by `discard()`: a connection that failed or timed out
-    /// mid-operation may hold backend state — closing is the only safe
-    /// release (BETA-004-D)
-    poisoned: bool,
+    /// Fail-closed lease return (Packet 3A Dot88): a lease starts
+    /// POISONED and parks only after positively-clean completion
+    /// (`mark_reusable`, or an executor bound to this flag clearing
+    /// it after a clean idle success). Abandon/cancel/drop without
+    /// that proof closes the connection. Shared so a driver-owned
+    /// executor scope can poison/clear it while borrowing the conn.
+    poisoned: Arc<std::sync::atomic::AtomicBool>,
+    /// Sticky unknown backend state (Dot89): set when typed
+    /// transaction-control I/O is interrupted or errors, so the
+    /// backend may or may not have applied BEGIN/COMMIT/ROLLBACK.
+    /// NEVER clearable — not by a later successful op on the same
+    /// lease, not by rebinding a fresh executor, not by
+    /// `mark_reusable`. Discard is the only outcome.
+    unknown: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct LeasedConn<C> {
@@ -512,7 +561,36 @@ impl<F: Connector> PooledConnection<F> {
     /// Mark the lease poisoned: on drop the connection closes instead
     /// of returning to the idle queue.
     pub fn discard(&mut self) {
-        self.poisoned = true;
+        self.poisoned.store(true, Ordering::SeqCst);
+    }
+
+    /// Shared poison flag for a driver-owned executor scope bound
+    /// to this lease's return (see `ClientExecutor::leased`).
+    pub fn poison_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.poisoned.clone()
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::SeqCst) || self.unknown.load(Ordering::SeqCst)
+    }
+
+    /// Shared sticky-unknown flag for the executor scope bound to
+    /// this lease (see `unknown` field). Crate-internal: only the
+    /// driver scope may set it, nobody may clear it.
+    pub(crate) fn unknown_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.unknown.clone()
+    }
+
+    /// Clear a prior `discard()`: only after the lease's work completed
+    /// cleanly and the connection is proven reusable. Callers that
+    /// poison up front (so cancellation/disconnect drops close the
+    /// connection instead of parking a dirty one) call this on success.
+    pub fn mark_reusable(&mut self) {
+        // sticky unknown (interrupted control I/O) can never be
+        // cleared back to reusable — discard only (Dot89)
+        if !self.unknown.load(Ordering::SeqCst) {
+            self.poisoned.store(false, Ordering::SeqCst);
+        }
     }
 
     pub fn get(&self) -> &F::Conn {
@@ -523,6 +601,19 @@ impl<F: Connector> PooledConnection<F> {
             .as_ref()
             .expect("connection present while leased")
     }
+
+    /// Mutable connection access for executors that must drive
+    /// transaction-scoped protocol (BEGIN/portal fetches/COMMIT,
+    /// #1425). The lease owns the connection exclusively, so `&mut`
+    /// never aliases another user of the same connection.
+    pub fn get_mut(&mut self) -> &mut F::Conn {
+        self.inner
+            .as_mut()
+            .expect("connection present while leased")
+            .conn
+            .as_mut()
+            .expect("connection present while leased")
+    }
 }
 
 impl<F: Connector> Drop for PooledConnection<F> {
@@ -530,14 +621,14 @@ impl<F: Connector> Drop for PooledConnection<F> {
         if let Some(leased) = self.inner.take() {
             let mut st = self.pool.state.lock().expect("pool state mutex");
             st.in_use = st.in_use.saturating_sub(1);
-            if !st.shutting_down && !self.poisoned {
+            if !st.shutting_down && !self.is_poisoned() {
                 if let Some(conn) = leased.conn {
                     st.idle.push_back(Idle {
                         conn,
                         idle_since: Instant::now(),
                     });
                 }
-            } else if self.poisoned {
+            } else if self.is_poisoned() {
                 self.pool
                     .counters
                     .discarded_error
@@ -687,10 +778,11 @@ mod tests {
         let pool = LazyPool::with_connector(connector.clone(), PoolConfig::default_config());
 
         {
-            let conn = pool.acquire(1_000).await.unwrap();
+            let mut conn = pool.acquire(1_000).await.unwrap();
             assert_eq!(connector.connect_count(), 1);
             assert_eq!(pool.stats().in_use, 1);
             let _ = conn.get();
+            conn.mark_reusable(); // positively clean: may park
         }
         // released to idle, not closed
         let s = pool.stats();
@@ -698,11 +790,43 @@ mod tests {
         assert_eq!(connector.alive.load(Ordering::SeqCst), 1);
 
         {
-            let _conn = pool.acquire(1_000).await.unwrap();
+            let mut conn = pool.acquire(1_000).await.unwrap();
+            conn.mark_reusable();
             // reused the idle connection: still exactly one connect
             assert_eq!(connector.connect_count(), 1);
         }
         assert_eq!(pool.stats().created_total, 1);
+    }
+
+    #[tokio::test]
+    async fn lease_starts_poisoned_only_positively_clean_reuse_parks() {
+        // Packet 3A cancel/disconnect: dialer poisons before executing,
+        // so a dropped future closes the connection; only proven-clean
+        // completion (mark_reusable) may park it again.
+        let connector = MockConnector::new();
+        let pool = LazyPool::with_connector(connector.clone(), PoolConfig::default_config());
+        {
+            let conn = pool.acquire(1_000).await.unwrap();
+            assert!(conn.is_poisoned(), "lease starts poisoned (Dot88)");
+            // dropped without mark_reusable == abandoned/cancelled
+        }
+        assert_eq!(pool.stats().idle, 0, "dirty connection must not park");
+        assert_eq!(pool.counters().discarded_error, 1);
+        {
+            let mut conn = pool.acquire(1_000).await.unwrap();
+            conn.discard();
+            conn.mark_reusable();
+        }
+        assert_eq!(pool.stats().idle, 1, "proven-clean lease parks");
+        // Dot89 sticky unknown: interrupted control I/O sticks the
+        // lease unknown; mark_reusable cannot reset it, discard only
+        {
+            let mut conn = pool.acquire(1_000).await.unwrap();
+            conn.unknown_flag().store(true, Ordering::SeqCst);
+            conn.mark_reusable();
+            assert!(conn.is_poisoned(), "sticky unknown survives mark_reusable");
+        }
+        assert_eq!(pool.stats().idle, 0, "unknown lease discarded, never parks");
     }
 
     #[tokio::test]
@@ -758,7 +882,8 @@ mod tests {
             PoolConfig::new(10, 5_000, 30_000).unwrap(),
         );
         {
-            let _c = pool.acquire(1_000).await.unwrap();
+            let mut c = pool.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         assert_eq!(pool.stats().idle, 1);
         // force the idle connection stale by shrinking the window is not
@@ -767,11 +892,13 @@ mod tests {
         let tiny =
             LazyPool::with_connector(connector.clone(), PoolConfig::new(10, 5_000, 1).unwrap());
         {
-            let _c = tiny.acquire(1_000).await.unwrap();
+            let mut c = tiny.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
         {
-            let _c = tiny.acquire(1_000).await.unwrap();
+            let mut c = tiny.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         // the stale connection was discarded and a fresh one created
         let before = connector.connect_count();
@@ -783,7 +910,8 @@ mod tests {
         let connector = MockConnector::new();
         let pool = LazyPool::with_connector(connector.clone(), PoolConfig::default_config());
         {
-            let _c = pool.acquire(1_000).await.unwrap();
+            let mut c = pool.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         assert_eq!(pool.stats().idle, 1);
         pool.begin_shutdown();
@@ -838,7 +966,8 @@ mod tests {
         };
         let pool = LazyPool::with_connector(connector, PoolConfig::default_config());
         {
-            let _c = pool.acquire(1_000).await.unwrap();
+            let mut c = pool.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         assert_eq!(pool.stats().idle, 1);
         // the backend closes the parked connection
@@ -861,10 +990,12 @@ mod tests {
         let connector = MockConnector::new();
         let pool = LazyPool::with_connector(connector, PoolConfig::new(2, 5_000, 30_000).unwrap());
         {
-            let _c = pool.acquire(1_000).await.unwrap();
+            let mut c = pool.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         {
-            let _c = pool.acquire(1_000).await.unwrap();
+            let mut c = pool.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         // hold both slots; the third acquire must fail typed at capacity
         let held1 = pool.acquire(1_000).await.unwrap();
