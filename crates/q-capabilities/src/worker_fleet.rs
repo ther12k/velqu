@@ -1113,7 +1113,10 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|i| {
                 let c = c.clone();
-                std::thread::spawn(move || c.admit(i).map(|a| a.worker_index()))
+                // Keep the Admission alive in the result: mapping to
+                // worker_index would drop it, releasing the reservation
+                // so the next thread could also win the last unit.
+                std::thread::spawn(move || c.admit(i))
             })
             .collect();
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -1121,7 +1124,7 @@ mod tests {
         assert_eq!(
             results
                 .iter()
-                .filter(|r| **r == Err(AdmissionRejection::PhysicalCapacity))
+                .filter(|r| matches!(r, Err(AdmissionRejection::PhysicalCapacity)))
                 .count(),
             7
         );
