@@ -307,7 +307,17 @@ never arm interrupt marking before the precise interrupt
 Cancel delivery is claimed exactly once per invocation through
 the ownership registry — shutdown driver, connection-drop guard,
 and outer-timeout notify share one claim gate, so no
-interleaving delivers cancel twice. Report units stay separate:
+interleaving delivers cancel twice. A claim landing before
+dispatch (admission started, invocation not yet enqueued to the
+engine) is durable, never spent: dispatch commits through the
+registry under the engine lock — the same lock the shutdown
+driver claims under — so a pre-dispatch claim refuses the
+enqueue and the invocation settles cancelled without running;
+the worker independently tombstones a Cancel that arrives
+before its Invoke (bounded set, monotonic ids) and refuses the
+later Invoke. Either ordering yields exactly one effective
+cancellation: refused before execution, or delivered to a
+worker that observes the invocation ahead of the cancel. Report units stay separate:
 `drain.aborted` counts aborted connections, defensive-sweep
 invocation bindings are reported as `drain.sweptInvocations`
 (never folded into the connection count), and coordinator drain

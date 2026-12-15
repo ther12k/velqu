@@ -1749,6 +1749,42 @@ async fn cancellation_before_completion() {
 }
 
 #[tokio::test]
+async fn cancel_before_invoke_refuses_dispatch_at_worker() {
+    // Dot P2 deterministic ordering: Cancel is enqueued (and
+    // processed) before the Invoke for the same id — the exact
+    // admission->enqueue window the shutdown driver can hit.
+    // The worker must remember the cancellation and refuse the
+    // later Invoke instead of running it un-cancellable.
+    let mut eng = engine();
+    load_default(&mut eng).unwrap();
+    let before = eng.stats();
+    eng.cancel(77);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    eng.invoke(spec(77, "js.text", &[200], 10_000), tx);
+    // Refused: reply dropped (host channel-closed signal), no
+    // handler execution.
+    let closed = tokio::time::timeout(Duration::from_secs(5), rx).await;
+    assert!(
+        matches!(closed, Ok(Err(_))),
+        "pre-cancelled invoke must be refused, got {closed:?}"
+    );
+    let after = eng.stats();
+    assert_eq!(
+        after.handler_calls, before.handler_calls,
+        "handler must not run for a pre-cancelled invocation"
+    );
+    assert_eq!(
+        after.cancelled_invocations,
+        before.cancelled_invocations + 1,
+        "refusal counts as the cancelled invocation"
+    );
+    // A fresh id still dispatches normally afterwards.
+    let out = run(&mut eng, spec(78, "js.text", &[200], 10_000)).await;
+    assert!(matches!(out, Outcome::Response { .. }), "got {out:?}");
+    eng.shutdown();
+}
+
+#[tokio::test]
 async fn deadline_timeout_interrupts_and_replies() {
     let mut eng = engine();
     load_default(&mut eng).unwrap();

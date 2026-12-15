@@ -79,6 +79,14 @@ struct OwnershipRecord {
     /// delivers; later paths observe the claim and must not
     /// re-deliver cancel to the engine.
     cancel_claimed: bool,
+    /// Dispatch gate (Dot P2): set exactly once when the host
+    /// commits to enqueueing the invocation to the engine,
+    /// under the engine lock. A cancel claimed before dispatch
+    /// is durable in this record: `begin_dispatch` then refuses
+    /// forever, so the invocation is never enqueued after its
+    /// single cancel delivery was already spent on a worker
+    /// that had no pending record for it.
+    dispatched: bool,
 }
 
 struct OwnershipInner {
@@ -187,6 +195,7 @@ impl InvocationOwnership {
                 owner,
                 settlement: TerminalSettlement::new(),
                 cancel_claimed: false,
+                dispatched: false,
             },
         );
         g.registered = g.registered.saturating_add(1);
@@ -313,6 +322,30 @@ impl InvocationOwnership {
         match g.owners.get_mut(&owner.invocation_id) {
             Some(record) if record.owner == owner && !record.cancel_claimed => {
                 record.cancel_claimed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Commit to dispatching `owner`'s invocation to the engine.
+    /// The caller must hold the owning engine's lock and enqueue
+    /// the invocation before releasing it: the shutdown driver
+    /// claims cancel only under that same lock, so claim and
+    /// dispatch linearize — either the claim landed first and
+    /// this returns `false` (the invocation must NOT be
+    /// enqueued; its cancel was already delivered to a worker
+    /// with no pending record), or dispatch commits first and
+    /// a later claim delivers cancel to a worker that will
+    /// observe the queued invocation ahead of it. Double
+    /// dispatch and stale-owner dispatch also return `false`.
+    pub fn begin_dispatch(&self, owner: InvocationOwner) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.owners.get_mut(&owner.invocation_id) {
+            Some(record)
+                if record.owner == owner && !record.cancel_claimed && !record.dispatched =>
+            {
+                record.dispatched = true;
                 true
             }
             _ => false,
@@ -560,6 +593,50 @@ mod tests {
         assert!(!reg.claim_cancel_on(8, 0), "wrong worker cannot claim");
         assert!(reg.claim_cancel_on(8, 1), "recorded worker claims");
         assert!(!reg.claim_cancel_on(8, 1), "claim is exactly once");
+    }
+
+    #[test]
+    fn cancel_claimed_before_dispatch_refuses_dispatch_forever() {
+        // Dot P2: the driver can claim cancel in the window
+        // between admission start and engine enqueue. That claim
+        // must be durable: dispatch afterwards is refused, so
+        // the invocation never reaches a worker whose single
+        // cancel delivery was already dropped as unknown.
+        let reg = InvocationOwnership::new(2);
+        let owner = |id, worker| InvocationOwner {
+            identity: WorkerIdentity {
+                worker_index: worker,
+                generation: 0,
+            },
+            invocation_id: id,
+        };
+        reg.track_owned(owner(7, 1)).unwrap();
+        assert!(reg.claim_cancel_on(7, 1), "driver claims pre-dispatch");
+        assert!(
+            !reg.begin_dispatch(owner(7, 1)),
+            "claimed-before-dispatch invocation must not enqueue"
+        );
+        assert!(
+            !reg.begin_dispatch(owner(7, 1)),
+            "refusal is durable, not one-shot"
+        );
+        // Dispatch-first ordering: claim afterwards still works
+        // (cancel queues behind the invocation at the worker).
+        reg.track_owned(owner(8, 0)).unwrap();
+        assert!(reg.begin_dispatch(owner(8, 0)), "first dispatch commits");
+        assert!(!reg.begin_dispatch(owner(8, 0)), "double dispatch refused");
+        assert!(reg.claim_cancel_on(8, 0), "post-dispatch claim delivers");
+        // Stale owner cannot dispatch another generation's work.
+        reg.track_owned(owner(9, 1)).unwrap();
+        let stale = InvocationOwner {
+            identity: WorkerIdentity {
+                worker_index: 1,
+                generation: 3,
+            },
+            invocation_id: 9,
+        };
+        assert!(!reg.begin_dispatch(stale), "stale generation refused");
+        assert!(reg.begin_dispatch(owner(9, 1)), "recorded owner dispatches");
     }
 
     #[test]

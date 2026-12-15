@@ -1529,9 +1529,47 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 response.headers.push(("retry-after".into(), "1".into()));
                 return (Ok(response), route_id, "admission.rejected");
             }
-            {
+            // Dot P2: dispatch gate under the engine lock. The
+            // shutdown driver claims cancel only while holding
+            // this same lock, so claim and dispatch linearize:
+            // if the driver claimed in the admission->enqueue
+            // window, its cancel reached a worker with no pending
+            // record and was dropped there — enqueueing now would
+            // run work whose single cancel delivery is spent.
+            // Refuse instead: never dispatched, so no worker ack
+            // is owed and the physical unit releases host-side.
+            let dispatched = {
                 let mut eng = state.engines[worker_idx].lock().unwrap();
-                eng.invoke(spec, tx);
+                if state.ownership.begin_dispatch(invocation_owner) {
+                    eng.invoke(spec, tx);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !dispatched {
+                let _ = state.ownership.settle_terminal_as(
+                    invocation_owner,
+                    q_capabilities::TerminalOutcome::Cancelled,
+                );
+                let _ =
+                    admission.settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
+                let _ = admission.try_publish();
+                admission.acknowledge_terminal();
+                cancel_guard.disarm();
+                state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
+                let body = problems::body(
+                    "overload",
+                    Some(503),
+                    Some("draining"),
+                    &[],
+                    &[],
+                    &ctx.request_id,
+                );
+                let mut response = problem_response(503, &body);
+                response.head_only = head;
+                response.headers.push(("retry-after".into(), "1".into()));
+                return (Ok(response), route_id, "drain.aborted");
             }
             // Distinguish engine-delivered timeout (engine already
             // cleaned its slot) from outer timeout / no-completion

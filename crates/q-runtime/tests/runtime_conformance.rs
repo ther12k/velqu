@@ -1982,30 +1982,61 @@ fn ready_signal_bounded_exit_with_blocked_stdout() {
     let pack_path = write_pack(&dir);
     let port = free_port();
 
-    // Pre-filled, undrained stdout pipe.
+    // Pre-filled, undrained stdout pipe. Owned descriptors and
+    // checked fcntl throughout (Dot P3): a failed nonblocking
+    // setup must fail the test explicitly, never block the fill.
     let mut fds = [0i32; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
-    let (read_fd, write_fd) = (fds[0], fds[1]);
-    unsafe {
-        libc::fcntl(write_fd, libc::F_SETPIPE_SZ, 4096);
-        let flags = libc::fcntl(write_fd, libc::F_GETFL);
-        libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    // SAFETY: pipe() just created both descriptors; each File
+    // takes sole ownership of one end.
+    let read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    {
+        use std::os::unix::io::AsRawFd;
+        let write_fd = write_end.as_raw_fd();
+        let set_flags = |flags: i32| {
+            assert_ne!(
+                unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags) },
+                -1,
+                "F_SETFL {flags:#x}: {}",
+                std::io::Error::last_os_error()
+            );
+        };
+        let get_flags = || {
+            let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+            assert_ne!(flags, -1, "F_GETFL: {}", std::io::Error::last_os_error());
+            flags
+        };
+        assert_ne!(
+            unsafe { libc::fcntl(write_fd, libc::F_SETPIPE_SZ, 4096) },
+            -1,
+            "F_SETPIPE_SZ: {}",
+            std::io::Error::last_os_error()
+        );
+        set_flags(get_flags() | libc::O_NONBLOCK);
         let filler = [b'x'; 8192];
         loop {
-            let n = libc::write(
-                write_fd,
-                filler.as_ptr() as *const libc::c_void,
-                filler.len(),
-            );
+            let n = unsafe {
+                libc::write(
+                    write_fd,
+                    filler.as_ptr() as *const libc::c_void,
+                    filler.len(),
+                )
+            };
             if n <= 0 {
-                break; // EAGAIN: pipe is full
+                // EAGAIN is the only acceptable stop: pipe full.
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EAGAIN),
+                    "pipe fill must stop on EAGAIN, not another error"
+                );
+                break;
             }
         }
         // Child inherits a blocking write end (its stdout).
-        let flags = libc::fcntl(write_fd, libc::F_GETFL);
-        libc::fcntl(write_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        set_flags(get_flags() & !libc::O_NONBLOCK);
     }
-    let stdout = unsafe { std::fs::File::from_raw_fd(write_fd) };
+    let stdout = write_end;
     let mut child = Command::new(env!("CARGO_BIN_EXE_velqu-runtime"))
         .arg("--pack")
         .arg(&pack_path)
@@ -2017,6 +2048,19 @@ fn ready_signal_bounded_exit_with_blocked_stdout() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn velqu-runtime");
+    // Kill/reap on any failure path below (Dot P3): a failed
+    // health assertion must not leak the child process.
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut child_guard = ChildGuard(Some(child));
+    let child = child_guard.0.as_mut().unwrap();
 
     // Serving comes up despite the blocked ready line.
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -2074,7 +2118,7 @@ fn ready_signal_bounded_exit_with_blocked_stdout() {
         "exit bounded despite blocked stdout: {:?}",
         signaled.elapsed()
     );
-    unsafe { libc::close(read_fd) };
+    drop(read_end);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

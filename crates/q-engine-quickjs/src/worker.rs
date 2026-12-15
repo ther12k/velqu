@@ -6,7 +6,7 @@
 //! before leaving the closure.
 
 use q_bridge::{BridgeCounters, RequestStore};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -534,6 +534,14 @@ pub(crate) struct WorkerInner {
     ops: Arc<OpRegistry>,
     /// in-flight invocations awaiting promise settlement
     pending: BTreeMap<u64, PendingInvocation>,
+    /// Durable pre-dispatch cancellation (Dot P2): ids whose
+    /// Cancel arrived before any Invoke (shutdown driver claimed
+    /// in the admission->enqueue window). The matching Invoke,
+    /// if it is ever enqueued afterwards, is refused instead of
+    /// running with its single cancel delivery already spent.
+    /// Bounded: invocation ids are monotonic per process, so
+    /// evicting the smallest id drops the oldest tombstone.
+    cancelled_before_dispatch: BTreeSet<u64>,
     /// watchdog for drain-time jobs when nothing is pending
     job_deadline: Duration,
     /// per-drain job cap (M2.2.1-r4.1, configurable for tests; default
@@ -628,6 +636,7 @@ impl WorkerInner {
             sync_deadline,
             ops,
             pending: BTreeMap::new(),
+            cancelled_before_dispatch: BTreeSet::new(),
             job_deadline: Duration::from_millis(config.job_deadline_ms),
             max_invocation_jobs: config.max_invocation_jobs,
             defer_deadline: Duration::from_millis(config.defer_deadline_ms),
@@ -1049,6 +1058,15 @@ impl WorkerInner {
 
     pub(crate) fn begin_invocation(&mut self, job: InvokeJob) -> InvocationDisposition {
         let InvokeJob { mut spec, reply } = job;
+        // Dot P2: a Cancel that arrived before this Invoke is
+        // durable — refuse the invocation (reply dropped, the
+        // host's channel-closed terminal signal) rather than
+        // running work whose cancel delivery is already spent.
+        if self.cancelled_before_dispatch.remove(&spec.id) {
+            self.shared.cancelled.fetch_add(1, Ordering::Relaxed);
+            drop(reply);
+            return InvocationDisposition::Resolved;
+        }
         self.shared.interrupted.store(false, Ordering::SeqCst);
 
         // M24-003-B: the typed capability is minted here — any pair the spec
@@ -1614,6 +1632,17 @@ impl WorkerInner {
 
     fn cancel_invocation(&mut self, id: u64) {
         let Some(mut p) = self.pending.remove(&id) else {
+            // No pending record: either already settled (id never
+            // reused; tombstone is harmless) or not yet dispatched
+            // (Dot P2 — remember it so a later Invoke is refused
+            // instead of running un-cancellable). Bounded set,
+            // oldest (smallest monotonic id) evicted first.
+            const MAX_CANCEL_TOMBSTONES: usize = 4_096;
+            self.cancelled_before_dispatch.insert(id);
+            while self.cancelled_before_dispatch.len() > MAX_CANCEL_TOMBSTONES {
+                let oldest = *self.cancelled_before_dispatch.iter().next().unwrap();
+                self.cancelled_before_dispatch.remove(&oldest);
+            }
             return;
         };
         self.shared.cancelled.fetch_add(1, Ordering::Relaxed);
