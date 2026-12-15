@@ -30,28 +30,62 @@ const BLOCKED_STDOUT_CHILD_ENV: &str = "VELQU_SHUTDOWN_BLOCKED_STDOUT_CHILD";
 #[test]
 fn exit_contract_mapping() {
     let complete = ShutdownOutcome {
+        logical_pending: 0,
         engine_complete: true,
         connection_cleanup_complete: true,
         connection_cleanup_unfinished: 0,
+        connection_cleanup_failed: 0,
     };
     assert!(complete.complete());
     assert_eq!(complete.exit_code(), 0, "only complete shutdown exits 0");
 
     for outcome in [
         ShutdownOutcome {
+            logical_pending: 0,
             engine_complete: false,
             connection_cleanup_complete: true,
             connection_cleanup_unfinished: 0,
+            connection_cleanup_failed: 0,
         },
         ShutdownOutcome {
+            logical_pending: 0,
             engine_complete: true,
             connection_cleanup_complete: false,
             connection_cleanup_unfinished: 1,
+            connection_cleanup_failed: 0,
         },
         ShutdownOutcome {
+            logical_pending: 0,
             engine_complete: false,
             connection_cleanup_complete: false,
             connection_cleanup_unfinished: 2,
+            connection_cleanup_failed: 0,
+        },
+        // Logical pending alone blocks exit 0, even with every
+        // engine exited and every connection task joined.
+        ShutdownOutcome {
+            logical_pending: 1,
+            engine_complete: true,
+            connection_cleanup_complete: true,
+            connection_cleanup_unfinished: 0,
+            connection_cleanup_failed: 0,
+        },
+        // Abnormally failed cleanup blocks exit 0.
+        ShutdownOutcome {
+            logical_pending: 0,
+            engine_complete: true,
+            connection_cleanup_complete: false,
+            connection_cleanup_unfinished: 0,
+            connection_cleanup_failed: 1,
+        },
+        // Inconsistent snapshot fails closed: cleanup claimed
+        // complete while tasks remain unfinished.
+        ShutdownOutcome {
+            logical_pending: 0,
+            engine_complete: true,
+            connection_cleanup_complete: true,
+            connection_cleanup_unfinished: 1,
+            connection_cleanup_failed: 0,
         },
     ] {
         assert!(!outcome.complete());
@@ -158,9 +192,11 @@ fn child_scenario() -> ! {
             "unfinished cleanup is explicit: {drain:?}"
         );
         ShutdownOutcome {
+            logical_pending: 0,
             engine_complete,
             connection_cleanup_complete: drain.reap_complete,
             connection_cleanup_unfinished: drain.reap_unfinished,
+            connection_cleanup_failed: drain.reap_failed,
         }
     });
     // Same report + policy as run(): watchdog-armed emit, then
@@ -253,9 +289,11 @@ fn clean_engine_exit_with_unfinished_cleanup_exits_bounded_nonzero() {
 fn incomplete_shutdown_exits_bounded_with_blocked_stdout() {
     if std::env::var_os(BLOCKED_STDOUT_CHILD_ENV).is_some() {
         let outcome = ShutdownOutcome {
+            logical_pending: 0,
             engine_complete: false,
             connection_cleanup_complete: true,
             connection_cleanup_unfinished: 0,
+            connection_cleanup_failed: 0,
         };
         // Far larger than any pipe buffer: println! blocks partway
         // because the parent deliberately never reads stdout.
@@ -310,5 +348,79 @@ fn incomplete_shutdown_exits_bounded_with_blocked_stdout() {
     assert!(
         elapsed < bound,
         "watchdog exit bounded despite blocked stdout: {elapsed:?}"
+    );
+}
+
+const COMPLETE_BLOCKED_STDOUT_CHILD_ENV: &str = "VELQU_SHUTDOWN_COMPLETE_BLOCKED_STDOUT_CHILD";
+
+/// Regression (Dot P2, #1453): complete reporting was a
+/// synchronous print before the bounded runtime shutdown, so an
+/// undrained stdout could block a fully complete shutdown
+/// forever before exit 0. Complete reporting is now best-effort
+/// under the same independent report deadline: the child emits
+/// an oversized report into a pipe nobody drains and must still
+/// exit 0 boundedly (code 0 attests shutdown completeness, not
+/// report delivery).
+#[test]
+fn complete_shutdown_exits_bounded_with_blocked_stdout() {
+    if std::env::var_os(COMPLETE_BLOCKED_STDOUT_CHILD_ENV).is_some() {
+        let outcome = ShutdownOutcome {
+            logical_pending: 0,
+            engine_complete: true,
+            connection_cleanup_complete: true,
+            connection_cleanup_unfinished: 0,
+            connection_cleanup_failed: 0,
+        };
+        assert!(outcome.complete());
+        let report = serde_json::json!({
+            "event": "shutdown.complete",
+            "padding": "x".repeat(4 * 1024 * 1024),
+        })
+        .to_string();
+        velqu_runtime::emit_shutdown_report(&report, outcome);
+        std::process::exit(outcome.exit_code());
+    }
+    let exe = std::env::current_exe().expect("current exe");
+    let started = Instant::now();
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "complete_shutdown_exits_bounded_with_blocked_stdout",
+            "--nocapture",
+        ])
+        .env(COMPLETE_BLOCKED_STDOUT_CHILD_ENV, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+    // Deliberately do NOT read child.stdout: the pipe fills and
+    // the report write blocks; emit must return at its deadline.
+    let bound = Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => break status,
+            None => {
+                if started.elapsed() > bound {
+                    let _ = child.kill();
+                    panic!(
+                        "complete shutdown with blocked stdout exceeded {bound:?} — \
+                         complete reporting was not bounded"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    let elapsed = started.elapsed();
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "complete shutdown exits 0 even when the report is truncated"
+    );
+    assert!(
+        elapsed < bound,
+        "complete emit bounded despite blocked stdout: {elapsed:?}"
     );
 }

@@ -249,20 +249,32 @@ Tokio worker tasks, and the host reap wait is capped
 reported explicitly (`connectionCleanup.complete=false` +
 `unfinished` count in `shutdown.complete`, propagated from
 `ServeDrain.reap_complete`/`reap_unfinished`) — it is never
-silently detached. Either incomplete kind (engine teardown OR
-connection cleanup) triggers the same bounded forced exit after
-the report, because normal Tokio runtime drop can wait on a
+silently detached. Cleanup that fails abnormally (a panicked
+cleanup drop) is accounted separately (`reap_failed` /
+`connectionCleanup.failed`): expected cancellation counts as
+joined, a finished reap task never upgrades unaccounted or
+failed cleanup, and completeness is derived from accounted
+joins alone. Any incomplete kind (logical pending, engine
+teardown, or connection cleanup) triggers the same bounded
+forced exit, because normal Tokio runtime drop can wait on a
 blocked cleanup worker even when every engine exited cleanly; a
 complete shutdown instead shuts the runtime down with a bounded
 timeout. Operator exit contract: `0` only when logical
-settlement, engine exit, and connection cleanup all complete;
+settlement (`logical_pending == 0`, part of the predicate
+directly), engine exit, and connection cleanup all complete;
 `2` startup rejected; `3` bundle-load failure; `4`
 bounded-but-incomplete shutdown — a supervisor must not read `4`
-as graceful success. The forced exit does not depend on stdout
-being read: a watchdog is armed before the `shutdown.complete`
-report is written and exits the process after a short report
-grace even if the report write/flush blocks on a full pipe (the
-report is best-effort within that grace). Detector/operator wiring for the
+as graceful success. Reporting never blocks exit for either
+outcome: the `shutdown.complete` write runs on a writer thread
+under one absolute report deadline; for an incomplete outcome a
+single forced-exit watchdog is armed for that same deadline
+before the write starts. The report is best-effort within the
+deadline — exit `0` attests shutdown completeness, not report
+delivery, so a blocked stdout may truncate the report while the
+exit code stays truthful. The bounded worker join likewise
+carries its completion timestamp and fails closed when it cannot
+prove completion by the teardown deadline (including an
+already-expired deadline). Detector/operator wiring for the
 shared-integrity latch remains unimplemented; no
 production-readiness claim follows from this contract.
 

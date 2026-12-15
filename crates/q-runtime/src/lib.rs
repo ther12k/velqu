@@ -126,25 +126,37 @@ pub fn print_fingerprint(source: &PackSource) -> i32 {
 
 /// Operator-facing process exit contract (spec B3):
 ///
-/// - `0` — graceful shutdown complete: logical settlement, engine
-///   worker exit, AND connection cleanup all finished.
+/// - `0` — graceful shutdown complete: logical settlement
+///   (`logical_pending == 0`), engine worker exit, AND connection
+///   cleanup all finished. Code `0` attests the shutdown facts
+///   only; it does NOT guarantee the `shutdown.complete` report
+///   reached stdout — reporting is best-effort within
+///   [`SHUTDOWN_REPORT_GRACE`] (see [`emit_shutdown_report`]), so
+///   with a blocked stdout the report may be truncated or absent
+///   while the exit code still truthfully reports a complete
+///   shutdown.
 /// - `2` — startup rejected before serving (pack/config/profile).
 /// - `3` — bundle load failed at startup.
 /// - `4` ([`EXIT_SHUTDOWN_INCOMPLETE`]) — shutdown was bounded but
-///   INCOMPLETE: an engine worker did not exit by the teardown
-///   deadline and/or connection cleanup was still unfinished at the
-///   HTTP reap cap. The process exits forcibly after printing the
-///   `shutdown.complete` report instead of unwinding into unbounded
+///   INCOMPLETE: logical settlement, an engine worker exit, and/or
+///   connection cleanup did not finish by its deadline. The
+///   process exits forcibly instead of unwinding into unbounded
 ///   joins (engine Drop, Tokio runtime drop waiting on a blocked
 ///   connection-cleanup worker). A supervisor must not read `4` as
 ///   graceful success.
 pub const EXIT_SHUTDOWN_INCOMPLETE: i32 = 4;
 
-/// Shutdown completeness across the three separate facts of spec B3.
-/// Logical settlement is reported in the drain accounting and never
-/// substitutes for either field here.
+/// Shutdown completeness across the separate facts of spec B3.
+/// Every fact is part of the exit-0 predicate directly — none is
+/// inferred from another, and an inconsistent snapshot (e.g.
+/// cleanup claimed complete with unfinished tasks) fails closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShutdownOutcome {
+    /// Invocations not yet terminally settled logically. Exit `0`
+    /// requires this to be exactly zero; a nonzero value is
+    /// incomplete shutdown even if every engine exited and every
+    /// connection task was joined.
+    pub logical_pending: usize,
     /// Every engine worker thread actually exited by the teardown
     /// deadline (not merely logically settled).
     pub engine_complete: bool,
@@ -153,11 +165,18 @@ pub struct ShutdownOutcome {
     pub connection_cleanup_complete: bool,
     /// Connection tasks still unjoined at the reap cap (snapshot).
     pub connection_cleanup_unfinished: usize,
+    /// Connection tasks whose cleanup failed abnormally (panicked)
+    /// instead of completing; surfaced separately from unfinished.
+    pub connection_cleanup_failed: usize,
 }
 
 impl ShutdownOutcome {
     pub fn complete(&self) -> bool {
-        self.engine_complete && self.connection_cleanup_complete
+        self.logical_pending == 0
+            && self.engine_complete
+            && self.connection_cleanup_complete
+            && self.connection_cleanup_unfinished == 0
+            && self.connection_cleanup_failed == 0
     }
 
     /// Exit code per the contract above: `0` only when complete.
@@ -170,59 +189,99 @@ impl ShutdownOutcome {
     }
 }
 
-/// Grace for the `shutdown.complete` report to reach stdout before
-/// the forced exit fires regardless. Bounded shutdown must not
-/// depend on a supervisor reading stdout: a full pipe (or a
-/// supervisor that stopped reading) would otherwise block the
-/// report `println!`/`flush()` before `process::exit` is reached.
+/// Independent deadline for the `shutdown.complete` report to
+/// reach stdout, for BOTH complete and incomplete outcomes.
+/// Bounded shutdown must not depend on a supervisor reading
+/// stdout: a full pipe (or a supervisor that stopped reading)
+/// would otherwise block the report write before the process can
+/// exit — on the complete path just as much as the forced path.
 pub const SHUTDOWN_REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Arm a watchdog thread that force-exits with the outcome's code
-/// after `grace`, independent of stdout. Returns `false` if the
-/// watchdog could not be spawned — callers then exit immediately
-/// without attempting blocking output (fail closed, still bounded).
-pub fn arm_forced_exit_watchdog(outcome: ShutdownOutcome, grace: std::time::Duration) -> bool {
+/// Arm the single forced-exit watchdog: one timer from one
+/// absolute `deadline`, exiting with the outcome's code
+/// independent of stdout. Returns `false` if the watchdog could
+/// not be spawned — callers then exit immediately without
+/// attempting blocking output (fail closed, still bounded).
+pub fn arm_forced_exit_watchdog_at(outcome: ShutdownOutcome, deadline: Instant) -> bool {
     std::thread::Builder::new()
         .name("velqu-forced-exit-watchdog".into())
         .spawn(move || {
-            std::thread::sleep(grace);
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             std::process::exit(outcome.exit_code());
         })
         .is_ok()
 }
 
-/// Emit the `shutdown.complete` report and, for an incomplete
-/// outcome, force-exit boundedly. The watchdog is armed BEFORE
-/// the report is written, so a blocked stdout (full pipe, dead
-/// supervisor) cannot delay the exit past
-/// [`SHUTDOWN_REPORT_GRACE`]; the report is best-effort within
-/// that grace. A complete outcome just prints and returns.
+/// Write `report` to stdout on a dedicated writer thread, waiting
+/// on the caller only until `deadline`. Returns `true` iff the
+/// write+flush completed by the deadline. On expiry (blocked
+/// stdout) or spawn failure the report is best-effort/truncated
+/// and `false` is returned at the deadline — the caller never
+/// blocks inside the write itself. A writer left blocked holds
+/// the stdout lock; callers must not print again afterwards
+/// (the shutdown path exits the process next).
+fn write_shutdown_report_bounded(report: &str, deadline: Instant) -> bool {
+    let report = report.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("velqu-shutdown-report-writer".into())
+        .spawn(move || {
+            use std::io::Write as _;
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            let _ = writeln!(lock, "{report}");
+            let _ = lock.flush();
+            let _ = tx.send(());
+        });
+    if spawned.is_err() {
+        return false;
+    }
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .is_ok()
+}
+
+/// Emit the `shutdown.complete` report boundedly for every
+/// outcome, from one absolute report deadline
+/// (`now + SHUTDOWN_REPORT_GRACE`):
+///
+/// - Complete: the write runs on a writer thread with that
+///   deadline; on expiry this returns anyway (report truncated /
+///   best-effort — exit `0` attests shutdown completeness, not
+///   report delivery) and the caller proceeds to its bounded
+///   runtime shutdown.
+/// - Incomplete: the single forced-exit watchdog is armed for
+///   the same absolute deadline BEFORE the write starts, the
+///   write is bounded by it, and the process then exits with
+///   [`EXIT_SHUTDOWN_INCOMPLETE`] without unwinding and without
+///   arming a second watchdog. Blocked stdout cannot delay the
+///   exit past the deadline.
 pub fn emit_shutdown_report(report: &str, outcome: ShutdownOutcome) {
+    let deadline = Instant::now() + SHUTDOWN_REPORT_GRACE;
     if outcome.complete() {
-        println!("{report}");
+        let _ = write_shutdown_report_bounded(report, deadline);
         return;
     }
-    if !arm_forced_exit_watchdog(outcome, SHUTDOWN_REPORT_GRACE) {
+    if !arm_forced_exit_watchdog_at(outcome, deadline) {
         // No watchdog: do not risk blocking on stdout at all.
         std::process::exit(outcome.exit_code());
     }
-    println!("{report}");
-    exit_for_incomplete_shutdown(outcome);
+    let _ = write_shutdown_report_bounded(report, deadline);
+    std::process::exit(outcome.exit_code());
 }
 
-/// Forced-exit half of the bounded-shutdown policy: flush stdout (the
-/// `shutdown.complete` report) and exit with the outcome's code
-/// WITHOUT unwinding — unwinding would drop the Tokio runtime and
-/// engine handles, either of which can wait without bound on the
-/// very cleanup/worker that already missed its deadline. The flush
-/// itself is watchdog-bounded: if stdout is blocked, the watchdog
-/// exits the process within [`SHUTDOWN_REPORT_GRACE`] anyway.
-/// Callers invoke this only for an incomplete outcome; a complete
-/// outcome returns normally and the runtime is shut down with a
-/// timeout.
+/// Forced exit for an incomplete outcome when no report emit
+/// precedes it: arm the single watchdog for one absolute
+/// deadline, best-effort flush stdout within it, and exit with
+/// the outcome's code WITHOUT unwinding — unwinding would drop
+/// the Tokio runtime and engine handles, either of which can
+/// wait without bound on the very cleanup/worker that already
+/// missed its deadline. Callers invoke this only for an
+/// incomplete outcome; after [`emit_shutdown_report`] it is
+/// unreachable (that path already exited under its watchdog).
 pub fn exit_for_incomplete_shutdown(outcome: ShutdownOutcome) -> ! {
     debug_assert!(!outcome.complete());
-    if arm_forced_exit_watchdog(outcome, SHUTDOWN_REPORT_GRACE) {
+    let deadline = Instant::now() + SHUTDOWN_REPORT_GRACE;
+    if arm_forced_exit_watchdog_at(outcome, deadline) {
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
     }
@@ -882,6 +941,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             mut drain_aborted,
             connection_cleanup_complete,
             connection_cleanup_unfinished,
+            connection_cleanup_failed,
         ) = match serve_drain {
             Ok(d) => (
                 d.completed,
@@ -889,8 +949,9 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 d.aborted,
                 d.reap_complete,
                 d.reap_unfinished,
+                d.reap_failed,
             ),
-            Err(_) => (0, 0, 0, false, 0),
+            Err(_) => (0, 0, 0, false, 0, 0),
         };
         // M3-007-D: defensive ownership sweep. Every aborted connection's
         // CancelOnDrop guard already settled its binding during the
@@ -1031,15 +1092,20 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // every admission reached a terminal transition.
             let ownership = state.ownership.stats();
             let teardown_complete = incomplete_workers.is_empty();
-            // Bounded shutdown covers BOTH incomplete kinds: engine
-            // teardown and connection cleanup are separate facts,
-            // and either one unfinished forces the bounded exit
-            // below (runtime drop could otherwise wait on a blocked
-            // cleanup worker even with every engine exited).
+            // Bounded shutdown covers EVERY incomplete kind:
+            // logical settlement, engine teardown, and connection
+            // cleanup are separate facts, and any one unfinished
+            // forces the bounded exit below (runtime drop could
+            // otherwise wait on a blocked cleanup worker even with
+            // every engine exited). Logical pending is part of the
+            // exit-0 predicate directly, not inferred from the
+            // other facts.
             let outcome = ShutdownOutcome {
+                logical_pending: coordinator_drain.logical_pending,
                 engine_complete: teardown_complete,
                 connection_cleanup_complete,
                 connection_cleanup_unfinished,
+                connection_cleanup_failed,
             };
             let done = serde_json::json!({
                 "level": if outcome.complete() { "info" } else { "warn" },
@@ -1109,6 +1175,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 "connectionCleanup": {
                     "complete": connection_cleanup_complete,
                     "unfinished": connection_cleanup_unfinished,
+                    "failed": connection_cleanup_failed,
                 },
                 // Operator exit contract: exitCode 0 only when
                 // shutdown is complete; EXIT_SHUTDOWN_INCOMPLETE
@@ -1116,24 +1183,22 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 // never reads a forced exit as graceful success.
                 "shutdownOutcome": {
                     "complete": outcome.complete(),
+                    "logicalPending": outcome.logical_pending,
                     "exitCode": outcome.exit_code(),
                 },
             });
-            // Watchdog-armed emit: a blocked stdout cannot delay
-            // the forced exit for an incomplete outcome.
+            // Bounded emit for every outcome from one absolute
+            // report deadline: blocked stdout cannot delay exit.
+            // For ANY incomplete kind (logical pending, detached
+            // engine worker / contended engine mutex whose Drop
+            // would join unbounded, connection cleanup blocked on
+            // a Tokio worker) emit arms the single forced-exit
+            // watchdog before writing and exits with
+            // EXIT_SHUTDOWN_INCOMPLETE instead of unwinding into
+            // runtime/engine Drop — it never returns here. Only a
+            // complete outcome returns, to the bounded runtime
+            // shutdown below.
             emit_shutdown_report(&done.to_string(), outcome);
-            if !outcome.complete() {
-                // Supervisor-owned forced exit for EITHER
-                // incomplete kind: a detached engine worker, a
-                // contended engine mutex whose Drop would join
-                // unbounded, or connection cleanup still blocked
-                // on a Tokio worker must not keep the process alive
-                // past the bounded shutdown — normal runtime drop
-                // can wait on that blocked worker. The report above
-                // is the explicit incomplete state; exit now with
-                // EXIT_SHUTDOWN_INCOMPLETE instead of unwinding.
-                exit_for_incomplete_shutdown(outcome);
-            }
         }
         0
     });

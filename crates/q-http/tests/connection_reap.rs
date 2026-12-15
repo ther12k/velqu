@@ -467,3 +467,76 @@ async fn force_deadline_blocked_cleanup_reap_is_bounded() {
     assert_eq!(drain.reap_unfinished, 1);
     drop(sock);
 }
+
+struct PanickingCleanupGuard;
+impl Drop for PanickingCleanupGuard {
+    fn drop(&mut self) {
+        panic!("injected connection cleanup failure");
+    }
+}
+
+/// Dot P3 (#1453): a cleanup drop that panics at the force
+/// boundary is a FAILED cleanup, not a finished one. The reap
+/// must surface it (`reap_failed`) and never report
+/// `reap_complete` with a contradictory unfinished count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_deadline_panicking_cleanup_is_failed_not_complete() {
+    let host = HttpHost::new(Limits::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(None::<std::time::Instant>);
+    let started = Arc::new(AtomicUsize::new(0));
+    let handler = {
+        let started = Arc::clone(&started);
+        move |_req: q_http::NativeRequest| {
+            let started = Arc::clone(&started);
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                let _guard = PanickingCleanupGuard;
+                std::future::pending::<()>().await;
+                (
+                    Ok(plain_ok()),
+                    "panicking-cleanup".to_string(),
+                    "panicking-cleanup",
+                )
+            }
+        }
+    };
+    let serve_host = host.clone();
+    let serve = tokio::spawn(async move {
+        serve_host
+            .serve(listener, handler, shutdown_rx, Duration::from_secs(10))
+            .await
+    });
+    let mut sock = TcpStream::connect(addr).await.expect("connect");
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write request");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while started.load(Ordering::SeqCst) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "handler did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    shutdown_tx
+        .send(Some(std::time::Instant::now() + Duration::from_millis(300)))
+        .expect("publish force deadline");
+    let drain = tokio::time::timeout(Duration::from_secs(10), serve)
+        .await
+        .expect("serve returns despite panicking cleanup")
+        .expect("join serve")
+        .expect("serve ok");
+    assert_eq!((drain.completed, drain.aborted), (0, 1));
+    assert!(
+        !drain.reap_complete,
+        "panicked cleanup is never complete: {drain:?}"
+    );
+    assert_eq!(drain.reap_failed, 1, "failure surfaced: {drain:?}");
+    assert_eq!(
+        drain.reap_unfinished, 0,
+        "failed is accounted, not unfinished: {drain:?}"
+    );
+    drop(sock);
+}

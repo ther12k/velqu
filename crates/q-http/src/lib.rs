@@ -55,9 +55,17 @@ pub struct ServeDrain {
     /// policy instead of dropping the runtime and waiting on it.
     /// The `Default` is fail-closed (`false`).
     pub reap_complete: bool,
-    /// Aborted connection tasks not yet joined when the reap cap
-    /// fired (snapshot at the cap; 0 when `reap_complete`).
+    /// Aborted connection tasks not yet accounted when the reap
+    /// cap fired (snapshot at the cap; 0 when `reap_complete`).
     pub reap_unfinished: usize,
+    /// Aborted connection tasks whose cleanup FAILED abnormally
+    /// (panicked in a cleanup drop) rather than completing.
+    /// Expected cancellation (`JoinError::is_cancelled`) is
+    /// accounted as joined, never as failed. Any nonzero value
+    /// makes `reap_complete` false and is surfaced to the caller
+    /// separately from `reap_unfinished`, so a failed cleanup can
+    /// never hide inside a complete-looking count.
+    pub reap_failed: usize,
 }
 
 /// Admission/body limits (RUN-005). Defaults per docs/specs/pack-format-v1.md.
@@ -461,6 +469,10 @@ impl HttpHost {
         // is allowed to finish; stragglers that outlive the drain
         // budget are force-aborted (M3-007-D).
         let mut completed: usize = 0;
+        // Connection tasks whose cleanup panicked during drain:
+        // accounted as failed, never as completed, and they make
+        // the cleanup outcome incomplete below.
+        let mut cleanup_failed: usize = 0;
         // Hard abort at the plan's absolute force instant (T+12s by
         // default), however late this loop woke. `drain_budget` is
         // only a fallback ceiling if that instant is somehow beyond
@@ -484,8 +496,11 @@ impl HttpHost {
                     graceful_done = true;
                 }
                 joined = connections.join_next() => {
-                    if joined.is_some() {
-                        completed += 1;
+                    match joined {
+                        // Ok, or expected cancellation: cleanup ran.
+                        Some(Err(e)) if !e.is_cancelled() => cleanup_failed += 1,
+                        Some(_) => completed += 1,
+                        None => {}
                     }
                 }
                 _ = tokio::time::sleep_until(deadline) => {
@@ -496,8 +511,11 @@ impl HttpHost {
         if timed_out {
             // Collect any results that became ready at the deadline
             // before classifying the remainder as stragglers.
-            while connections.try_join_next().is_some() {
-                completed += 1;
+            while let Some(joined) = connections.try_join_next() {
+                match joined {
+                    Err(e) if !e.is_cancelled() => cleanup_failed += 1,
+                    _ => completed += 1,
+                }
             }
             if !connections.is_empty() {
                 // M3-007-D: the budget fired with ACTIVE stragglers
@@ -527,14 +545,28 @@ impl HttpHost {
                 // detached (dropping its JoinHandle), there is no
                 // background reaper, and the aborted tasks finish
                 // on their own threads.
-                // Count joins so the cap outcome is explicit: the
-                // caller learns whether connection cleanup actually
-                // finished or was left unfinished on its runtime.
+                // Account every join so the cap outcome is
+                // explicit: the caller learns whether connection
+                // cleanup actually finished, failed abnormally, or
+                // was left unfinished on its runtime. A cancelled
+                // task is the expected abort outcome (its cleanup
+                // drops ran) and counts as joined; a panicked
+                // cleanup counts as failed, never as finished.
                 let joined = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let joined_reap = Arc::clone(&joined);
+                let failed_reap = Arc::clone(&failed);
                 let reap_task = tokio::spawn(async move {
-                    while connections.join_next().await.is_some() {
-                        joined_reap.fetch_add(1, Ordering::SeqCst);
+                    while let Some(result) = connections.join_next().await {
+                        match result {
+                            // Ok, or expected cancellation: joined.
+                            Err(e) if !e.is_cancelled() => {
+                                failed_reap.fetch_add(1, Ordering::SeqCst);
+                            }
+                            _ => {
+                                joined_reap.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
                     }
                 });
                 let (cap_tx, cap_rx) = tokio::sync::oneshot::channel::<()>();
@@ -542,25 +574,45 @@ impl HttpHost {
                     std::thread::sleep(FORCE_REAP_BUDGET);
                     let _ = cap_tx.send(());
                 });
-                let reap_task_finished = tokio::select! {
-                    _ = reap_task => true,
+                // The reap task's own outcome is checked, never
+                // assumed: a panicked reaper is not a finished
+                // reap. Cap expiry is distinguished from the
+                // reaper ending, because only the latter can be
+                // abnormal.
+                enum ReapWait {
+                    ReaperEnded(bool),
+                    CapFired,
+                }
+                let reap_wait = tokio::select! {
+                    result = reap_task => ReapWait::ReaperEnded(result.is_ok()),
                     _ = cap_rx => {
                         // Cap reached: reap_task's JoinHandle drops
                         // here, detaching it; serve() returns now and
                         // reports the unfinished cleanup below.
-                        false
+                        ReapWait::CapFired
                     }
                 };
-                let reap_unfinished = aborted.saturating_sub(joined.load(Ordering::SeqCst));
+                let reap_joined = joined.load(Ordering::SeqCst);
+                let reap_failed = cleanup_failed + failed.load(Ordering::SeqCst);
+                let reap_unfinished =
+                    aborted.saturating_sub(reap_joined + failed.load(Ordering::SeqCst));
+                // Completeness comes from accounted joins: every
+                // aborted task joined (cancelled counts, cleanup
+                // ran), none failed, none unaccounted. A finished
+                // reap task never upgrades unaccounted/failed
+                // cleanup; cap expiry after every task was
+                // already accounted does not downgrade it; a
+                // reaper that ended abnormally never completes.
+                let reap_complete = reap_unfinished == 0
+                    && reap_failed == 0
+                    && !matches!(reap_wait, ReapWait::ReaperEnded(false));
                 return Ok(ServeDrain {
                     completed,
                     aborted,
                     reaped_while_serving,
-                    // Complete only when every aborted task was
-                    // joined; a finished reap task with all joins
-                    // counted is the same fact from the other side.
-                    reap_complete: reap_task_finished || reap_unfinished == 0,
+                    reap_complete,
                     reap_unfinished,
+                    reap_failed,
                 });
             }
         }
@@ -569,9 +621,11 @@ impl HttpHost {
             aborted: 0,
             reaped_while_serving,
             // Drain finished inside the budget: every connection
-            // task was joined above, cleanup is complete.
-            reap_complete: true,
+            // task was joined above; cleanup is complete only if
+            // none of those joins was an abnormal failure.
+            reap_complete: cleanup_failed == 0,
             reap_unfinished: 0,
+            reap_failed: cleanup_failed,
         })
     }
 

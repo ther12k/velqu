@@ -530,17 +530,22 @@ impl Engine for QuickJsEngine {
 
 /// Join `handle` on a dedicated joiner thread, waiting on the
 /// caller only until `deadline`. Returns `true` iff the join
-/// completed by the deadline. On expiry (or joiner spawn failure)
-/// the worker detaches and `false` is returned at/before the
-/// deadline — the caller never blocks in `join()` itself, so a
-/// held thread-local destructor cannot stretch teardown.
+/// provably completed by the deadline: the joiner carries the
+/// completion timestamp taken immediately after `join()` returns,
+/// and a timestamp after `deadline` fails closed — including the
+/// already-expired-deadline case, where a ready channel alone
+/// proves nothing about when the join finished. On expiry (or
+/// joiner spawn failure) the worker detaches and `false` is
+/// returned at/before the deadline — the caller never blocks in
+/// `join()` itself, so a held thread-local destructor cannot
+/// stretch teardown.
 fn join_bounded(handle: JoinHandle<()>, deadline: std::time::Instant) -> bool {
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (tx, rx) = std::sync::mpsc::channel::<std::time::Instant>();
     let spawned = std::thread::Builder::new()
         .name("velqu-engine-joiner".into())
         .spawn(move || {
             let _ = handle.join();
-            let _ = tx.send(());
+            let _ = tx.send(std::time::Instant::now());
         });
     if spawned.is_err() {
         // Fail closed: without a joiner we cannot prove exit by
@@ -548,11 +553,12 @@ fn join_bounded(handle: JoinHandle<()>, deadline: std::time::Instant) -> bool {
         // its handle, detaching the worker; report incomplete.
         return false;
     }
-    let now = std::time::Instant::now();
-    if now >= deadline {
-        return rx.try_recv().is_ok();
-    }
-    rx.recv_timeout(deadline - now).is_ok()
+    let completed_at =
+        match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(at) => at,
+            Err(_) => return false,
+        };
+    completed_at <= deadline
 }
 
 impl Drop for QuickJsEngine {
@@ -616,5 +622,30 @@ mod state_ownership_tests {
             handle,
             std::time::Instant::now() + std::time::Duration::from_secs(5)
         ));
+    }
+
+    #[test]
+    fn join_bounded_expired_deadline_fails_closed() {
+        // Already-expired deadline: even a thread that exits
+        // immediately cannot prove its join completed BY the
+        // deadline (completion timestamp is after it), so the
+        // result is incomplete — never upgraded by a ready
+        // channel. A held thread likewise returns false at once.
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let exited = std::thread::spawn(|| {});
+        assert!(
+            !join_bounded(exited, past),
+            "expired deadline fails closed for an exited thread"
+        );
+        let started = std::time::Instant::now();
+        let held = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+        assert!(!join_bounded(held, past));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "expired deadline returns immediately: {:?}",
+            started.elapsed()
+        );
     }
 }
