@@ -917,16 +917,31 @@ fn completion_log_json(
 /// settles it host-side as a typed refusal with no worker ack
 /// owed. The outcome is typed (Astra P2): a shared-integrity
 /// refusal must be labelled `shared-integrity`, not draining.
-fn dispatch_through_gate(
-    health: &MultiEngineHealth,
+/// Borrowed dispatch context: the fleet handles one gated
+/// dispatch linearizes against, bundled so the gate signature
+/// stays the invocation itself (spec + reply channel).
+struct DispatchGate<'a> {
+    health: &'a MultiEngineHealth,
     worker_index: usize,
-    ownership: &q_capabilities::InvocationOwnership,
+    ownership: &'a q_capabilities::InvocationOwnership,
     owner: q_capabilities::InvocationOwner,
-    admission: &q_capabilities::Admission,
-    engine: &Mutex<QuickJsEngine>,
+    admission: &'a q_capabilities::Admission,
+    engine: &'a Mutex<QuickJsEngine>,
+}
+
+fn dispatch_through_gate(
+    gate: DispatchGate<'_>,
     spec: InvocationSpec,
     tx: tokio::sync::oneshot::Sender<Outcome>,
 ) -> q_capabilities::DispatchOutcome {
+    let DispatchGate {
+        health,
+        worker_index,
+        ownership,
+        owner,
+        admission,
+        engine,
+    } = gate;
     let mut eng = engine.lock().unwrap();
     if !ownership.begin_dispatch(owner) {
         // Claim consumed pre-dispatch (Dot P2): the claim does
@@ -1667,12 +1682,14 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             // Refuse instead: never dispatched, so no worker ack
             // is owed and the physical unit releases host-side.
             let dispatched = dispatch_through_gate(
-                &state.health,
-                worker_idx,
-                &state.ownership,
-                invocation_owner,
-                &admission,
-                &state.engines[worker_idx],
+                DispatchGate {
+                    health: &state.health,
+                    worker_index: worker_idx,
+                    ownership: &state.ownership,
+                    owner: invocation_owner,
+                    admission: &admission,
+                    engine: &state.engines[worker_idx],
+                },
                 spec,
                 tx,
             );
@@ -2707,14 +2724,16 @@ mod dispatch_gate_tests {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert_eq!(
             dispatch_through_gate(
-                &health,
-                0,
-                &ownership,
-                owner,
-                &admission,
-                &engine,
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner,
+                    admission: &admission,
+                    engine: &engine,
+                },
                 spec(1),
-                tx
+                tx,
             ),
             q_capabilities::DispatchOutcome::RefusedNotLive,
             "claim-first invocation must not dispatch"
@@ -2748,14 +2767,16 @@ mod dispatch_gate_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert_eq!(
             dispatch_through_gate(
-                &health,
-                0,
-                &ownership,
-                owner,
-                &admission,
-                &engine,
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner,
+                    admission: &admission,
+                    engine: &engine,
+                },
                 spec(2),
-                tx
+                tx,
             ),
             q_capabilities::DispatchOutcome::Dispatched,
             "dispatch-first commits"
@@ -2863,14 +2884,16 @@ mod dispatch_gate_tests {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert_eq!(
             dispatch_through_gate(
-                &health,
-                0,
-                &ownership,
-                owner,
-                &admission,
-                &engine,
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner,
+                    admission: &admission,
+                    engine: &engine,
+                },
                 spec(1),
-                tx
+                tx,
             ),
             q_capabilities::DispatchOutcome::RefusedNotLive,
             "force-settled invocation must not dispatch"
@@ -2929,14 +2952,16 @@ mod dispatch_gate_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert_eq!(
             dispatch_through_gate(
-                &health,
-                0,
-                &ownership,
-                owner,
-                &admission,
-                &engine,
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner,
+                    admission: &admission,
+                    engine: &engine,
+                },
                 spec(1),
-                tx
+                tx,
             ),
             q_capabilities::DispatchOutcome::Dispatched
         );
@@ -3008,14 +3033,16 @@ mod dispatch_gate_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert_eq!(
             dispatch_through_gate(
-                &health,
-                0,
-                &ownership,
-                owner,
-                &admission,
-                &engine,
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner,
+                    admission: &admission,
+                    engine: &engine,
+                },
                 spec(1),
-                tx
+                tx,
             ),
             q_capabilities::DispatchOutcome::Dispatched
         );
@@ -3106,14 +3133,16 @@ mod dispatch_gate_tests {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert_eq!(
             dispatch_through_gate(
-                &health,
-                0,
-                &ownership,
-                old_owner,
-                &old,
-                &engine,
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner: old_owner,
+                    admission: &old,
+                    engine: &engine,
+                },
                 spec(1),
-                tx
+                tx,
             ),
             q_capabilities::DispatchOutcome::RefusedSharedIntegrity,
             "tainted admission never dispatches after reopen"
@@ -3136,14 +3165,16 @@ mod dispatch_gate_tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         assert_eq!(
             dispatch_through_gate(
-                &health,
-                0,
-                &ownership,
-                fresh_owner,
-                &fresh,
-                &engine,
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner: fresh_owner,
+                    admission: &fresh,
+                    engine: &engine,
+                },
                 spec(2),
-                tx
+                tx,
             ),
             q_capabilities::DispatchOutcome::Dispatched
         );
@@ -3228,14 +3259,16 @@ mod dispatch_gate_tests {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert_eq!(
             dispatch_through_gate(
-                &health,
-                0,
-                &ownership,
-                owner,
-                &admission,
-                &engine,
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner,
+                    admission: &admission,
+                    engine: &engine,
+                },
                 spec(1),
-                tx
+                tx,
             ),
             q_capabilities::DispatchOutcome::RefusedSharedIntegrity,
             "claim-first latch refusal is typed shared-integrity, not draining"
