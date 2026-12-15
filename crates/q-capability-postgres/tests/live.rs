@@ -32,7 +32,7 @@ async fn live_pool_connects_queries_and_stays_bounded() {
 
     // a real round trip against the seeded dataset
     {
-        let conn = pool.acquire(5_000).await.expect("acquire within deadline");
+        let mut conn = pool.acquire(5_000).await.expect("acquire within deadline");
         let messages = conn
             .get()
             .simple_query("SELECT count(*) AS n FROM users")
@@ -48,13 +48,15 @@ async fn live_pool_connects_queries_and_stays_bounded() {
             })
             .expect("a row with the count");
         assert_eq!(n, 1_000, "seeded user count");
+        conn.mark_reusable(); // positively clean completion (Dot88)
     }
     let after_first = pool.stats();
     assert_eq!((after_first.created_total, after_first.idle), (1, 1));
 
     // sequential acquires reuse the idle connection
     {
-        let _conn = pool.acquire(5_000).await.expect("second acquire");
+        let mut conn = pool.acquire(5_000).await.expect("second acquire");
+        conn.mark_reusable();
     }
     assert_eq!(
         pool.stats().created_total,
@@ -117,7 +119,7 @@ async fn live_parameterized_queries_and_transactions() {
     // scratch table (idempotent)
     {
         let mut conn = pool.acquire(5_000).await.unwrap();
-        let mut exec = ClientExecutor::new(conn.get_mut());
+        let mut exec = ClientExecutor::leased(&mut conn);
         exec.execute(
             "CREATE TABLE IF NOT EXISTS pgcap_tx_test (id TEXT PRIMARY KEY, qty INT NOT NULL)",
             &[],
@@ -244,7 +246,7 @@ async fn live_result_budget_rejects_oversized_results_while_streaming() {
 
     // row budget: 5-row result against a 2-row budget
     let mut exec =
-        ClientExecutor::with_budget(lease.get_mut(), ResultBudget::new(2, 1_048_576).unwrap());
+        ClientExecutor::leased_with_budget(&mut lease, ResultBudget::new(2, 1_048_576).unwrap());
     let err = exec
         .query(
             "SELECT i AS n FROM generate_series(1, $1::int8) AS i",
@@ -262,8 +264,9 @@ async fn live_result_budget_rejects_oversized_results_while_streaming() {
     );
 
     // byte budget: 4 KiB texts against a 8 KiB budget (3 rows ≈ 12 KiB)
+    drop(exec); // end prior driver scope before rebind
     let mut exec =
-        ClientExecutor::with_budget(lease.get_mut(), ResultBudget::new(1000, 8192).unwrap());
+        ClientExecutor::leased_with_budget(&mut lease, ResultBudget::new(1000, 8192).unwrap());
     let err = exec
         .query(
             "SELECT repeat('x', 4096) AS payload FROM generate_series(1, $1::int8) AS i",
@@ -281,7 +284,8 @@ async fn live_result_budget_rejects_oversized_results_while_streaming() {
     );
 
     // within budget: same shapes succeed and return every row
-    let mut exec = ClientExecutor::with_budget(lease.get_mut(), ResultBudget::default());
+    drop(exec); // end prior driver scope before rebind
+    let mut exec = ClientExecutor::leased_with_budget(&mut lease, ResultBudget::default());
     let rows = exec
         .query(
             "SELECT i AS n FROM generate_series(1, $1::int8) AS i",
@@ -309,7 +313,7 @@ async fn live_absolute_deadline_bounds_total_query_time() {
 
     let pool = PostgresPool::postgres(url, PoolConfig::new(2, 5_000, 30_000).unwrap());
     let mut lease = pool.acquire(5_000).await.expect("acquire");
-    let mut exec = ClientExecutor::new(lease.get_mut());
+    let mut exec = ClientExecutor::leased(&mut lease);
 
     let started = std::time::Instant::now();
     let err = exec
@@ -355,7 +359,7 @@ async fn live_single_oversized_row_rejected_before_owned_conversion() {
     // 100 KiB text against an 8 KiB budget: rejected from the borrowed
     // wire view (no owned String copy of the row is needed to decide).
     let mut exec =
-        ClientExecutor::with_budget(lease.get_mut(), ResultBudget::new(1000, 8192).unwrap());
+        ClientExecutor::leased_with_budget(&mut lease, ResultBudget::new(1000, 8192).unwrap());
     let err = exec
         .query("SELECT repeat('x', 100000) AS payload", &[], 5_000)
         .await
@@ -369,7 +373,8 @@ async fn live_single_oversized_row_rejected_before_owned_conversion() {
     );
 
     // Same row under the default budget (16 MiB): succeeds in full.
-    let mut exec = ClientExecutor::new(lease.get_mut());
+    drop(exec); // end prior driver scope before rebind
+    let mut exec = ClientExecutor::leased(&mut lease);
     let rows = exec
         .query("SELECT repeat('x', 100000) AS payload", &[], 5_000)
         .await
@@ -395,7 +400,7 @@ async fn live_large_result_spans_multiple_fetch_pages() {
 
     let pool = PostgresPool::postgres(url, PoolConfig::new(2, 5_000, 30_000).unwrap());
     let mut lease = pool.acquire(5_000).await.expect("acquire");
-    let mut exec = ClientExecutor::new(lease.get_mut());
+    let mut exec = ClientExecutor::leased(&mut lease);
 
     // 700 rows across 3 fetches (256 + 256 + 188), non-multiple boundary
     let rows = exec
@@ -453,7 +458,7 @@ async fn live_query_inside_transaction_uses_savepoint_not_commit() {
     };
     let pool = PostgresPool::postgres(url, PoolConfig::new(2, 5_000, 30_000).unwrap());
     let mut lease = pool.acquire(5_000).await.expect("acquire");
-    let mut exec = ClientExecutor::new(lease.get_mut());
+    let mut exec = ClientExecutor::leased(&mut lease);
     exec.execute(
         "CREATE TABLE IF NOT EXISTS pgcap_sp_test (id TEXT PRIMARY KEY)",
         &[],
@@ -493,8 +498,9 @@ async fn live_query_inside_transaction_uses_savepoint_not_commit() {
 
     // budget breach inside the tx: savepoint rollback only, outer
     // inserts before AND after the breach still commit
+    drop(exec); // end prior driver scope before rebind
     let mut exec =
-        ClientExecutor::with_budget(lease.get_mut(), ResultBudget::new(1, 1_048_576).unwrap());
+        ClientExecutor::leased_with_budget(&mut lease, ResultBudget::new(1, 1_048_576).unwrap());
     run_transaction(&mut exec, |tx| {
         Box::pin(async move {
             tx.execute(
@@ -526,7 +532,7 @@ async fn live_query_inside_transaction_uses_savepoint_not_commit() {
     // through it would breach its own budget. Verify through a fresh
     // default-budget executor on a separate lease instead.
     let mut verify_lease = pool.acquire(5_000).await.expect("verify lease");
-    let mut verify = ClientExecutor::new(verify_lease.get_mut());
+    let mut verify = ClientExecutor::leased(&mut verify_lease);
     let rows = verify
         .query("SELECT id FROM pgcap_sp_test ORDER BY id", &[], 5_000)
         .await
@@ -551,7 +557,8 @@ async fn live_tiny_byte_budget_charges_exact_array_overhead() {
     let pool = PostgresPool::postgres(url, PoolConfig::new(2, 5_000, 30_000).unwrap());
     let mut lease = pool.acquire(5_000).await.expect("acquire");
 
-    let mut exec = ClientExecutor::with_budget(lease.get_mut(), ResultBudget::new(10, 1).unwrap());
+    let mut exec =
+        ClientExecutor::leased_with_budget(&mut lease, ResultBudget::new(10, 1).unwrap());
     let err = exec
         .query("SELECT 1 AS n WHERE false", &[], 5_000)
         .await
@@ -563,13 +570,119 @@ async fn live_tiny_byte_budget_charges_exact_array_overhead() {
 
     // exact fit: 2 brackets + row estimate for {n: int}
     // (2 braces + name worst 6 + 3 + int worst 20 = 31) = 33
-    let mut exec = ClientExecutor::with_budget(lease.get_mut(), ResultBudget::new(10, 33).unwrap());
+    drop(exec); // end prior driver scope before rebind
+    let mut exec =
+        ClientExecutor::leased_with_budget(&mut lease, ResultBudget::new(10, 33).unwrap());
     let rows = exec.query("SELECT 1 AS n", &[], 5_000).await.unwrap();
     assert_eq!(rows.len(), 1);
-    let mut exec = ClientExecutor::with_budget(lease.get_mut(), ResultBudget::new(10, 32).unwrap());
+    drop(exec); // end prior driver scope before rebind
+    let mut exec =
+        ClientExecutor::leased_with_budget(&mut lease, ResultBudget::new(10, 32).unwrap());
     let err = exec.query("SELECT 1 AS n", &[], 5_000).await.unwrap_err();
     assert!(
         matches!(err, QueryError::ResultBytesExceeded { bytes: 33, max: 32 }),
         "one byte under exact fit breaches, got {err}"
     );
+}
+
+/// Packet 3A (Dot88): abandon/cancel inside a typed transaction
+/// must discard the lease — the next acquire gets a FRESH
+/// connection, the uncommitted insert never persists, and no
+/// dirty connection parks. Also: a clean commit through the
+/// leased scope is positively clean and may park/reuse.
+#[tokio::test]
+async fn live_cancelled_transaction_discards_lease_never_parks() {
+    use q_capability_postgres::{
+        begin_transaction, run_transaction, ClientExecutor, Outcome, QueryError, QueryExecutor,
+        SqlParam,
+    };
+    let Some(url) = live_url() else {
+        eprintln!("live: skipped (set VELQU_PG_LIVE_TEST=1 and start the benchmark stack)");
+        return;
+    };
+    let pool = PostgresPool::postgres(url, PoolConfig::new(2, 5_000, 30_000).unwrap());
+    {
+        let mut lease = pool.acquire(5_000).await.expect("acquire");
+        let mut exec = ClientExecutor::leased(&mut lease);
+        exec.execute(
+            "CREATE TABLE IF NOT EXISTS pgcap_cancel_test (id TEXT PRIMARY KEY)",
+            &[],
+            5_000,
+        )
+        .await
+        .unwrap();
+        exec.execute("DELETE FROM pgcap_cancel_test", &[], 5_000)
+            .await
+            .unwrap();
+        // clean idle completion: positively clean, lease may park
+        drop(exec);
+        assert!(!lease.is_poisoned(), "clean scope clears poison");
+    }
+    assert_eq!(pool.stats().idle, 1, "clean lease parks");
+
+    // abandon: begin + insert, drop handle without outcome
+    let created_before = pool.stats().created_total;
+    {
+        let mut lease = pool.acquire(5_000).await.expect("acquire");
+        let mut exec = ClientExecutor::leased(&mut lease);
+        let mut tx = begin_transaction(&mut exec).await.unwrap();
+        tx.execute(
+            "INSERT INTO pgcap_cancel_test (id) VALUES ($1)",
+            &[SqlParam::text("abandoned")],
+            5_000,
+        )
+        .await
+        .unwrap();
+        drop(tx); // abandon: poison scope
+        drop(exec);
+        assert!(lease.is_poisoned(), "abandoned tx lease stays poisoned");
+    }
+    assert_eq!(
+        pool.stats().idle,
+        0,
+        "abandoned lease discarded, not parked"
+    );
+    assert!(pool.counters().discarded_error >= 1);
+
+    // cancel: run_transaction future dropped mid-work
+    {
+        let mut lease = pool.acquire(5_000).await.expect("acquire");
+        let mut exec = ClientExecutor::leased(&mut lease);
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            run_transaction(&mut exec, |tx| {
+                Box::pin(async move {
+                    tx.execute(
+                        "INSERT INTO pgcap_cancel_test (id) VALUES ($1)",
+                        &[SqlParam::text("cancelled")],
+                        5_000,
+                    )
+                    .await?;
+                    std::future::pending::<()>().await;
+                    Ok::<_, QueryError>(Outcome::Commit(()))
+                })
+            }),
+        )
+        .await;
+        assert!(timed_out.is_err(), "work cancelled by timeout drop");
+        drop(exec);
+        assert!(lease.is_poisoned(), "cancelled tx lease stays poisoned");
+    }
+    assert_eq!(pool.stats().idle, 0, "cancelled lease discarded");
+
+    // fresh connection: neither abandoned nor cancelled insert persists
+    let mut lease = pool.acquire(5_000).await.expect("fresh acquire");
+    assert!(
+        pool.stats().created_total > created_before,
+        "discarded leases force fresh connects"
+    );
+    let mut exec = ClientExecutor::leased(&mut lease);
+    let rows = exec
+        .query("SELECT id FROM pgcap_cancel_test", &[], 5_000)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 0, "abandoned/cancelled inserts never commit");
+    exec.execute("DROP TABLE IF EXISTS pgcap_cancel_test", &[], 5_000)
+        .await
+        .unwrap();
 }

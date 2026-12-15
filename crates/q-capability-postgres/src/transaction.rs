@@ -26,11 +26,27 @@ pub enum Outcome<T> {
 /// [`Self::rollback`] or `run_transaction`'s outcome handling.
 pub struct TransactionHandle<'a> {
     executor: &'a mut dyn QueryExecutor,
+    finished: bool,
+}
+
+/// Abandon/cancel drop (Dot88): a handle dropped without a proven
+/// commit/rollback outcome poisons the executor scope — the bound
+/// lease discards instead of parking a connection whose backend
+/// transaction state is open or unknown.
+impl Drop for TransactionHandle<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.executor.abandon_transaction();
+        }
+    }
 }
 
 impl<'a> TransactionHandle<'a> {
     pub(crate) fn new(executor: &'a mut dyn QueryExecutor) -> Self {
-        TransactionHandle { executor }
+        TransactionHandle {
+            executor,
+            finished: false,
+        }
     }
 
     pub fn execute(
@@ -53,17 +69,29 @@ impl<'a> TransactionHandle<'a> {
 
     /// Commits and consumes the handle — a finished transaction
     /// cannot be reused or double-committed through this API.
-    pub async fn commit(self) -> Result<(), QueryError> {
-        self.executor
+    pub async fn commit(mut self) -> Result<(), QueryError> {
+        // finished only after proven success: cancellation mid-commit
+        // drops the handle unfinished -> abandon -> lease discard.
+        let result = self
+            .executor
             .commit_transaction(DEFAULT_QUERY_DEADLINE_MS)
-            .await
+            .await;
+        if result.is_ok() {
+            self.finished = true;
+        }
+        result
     }
 
     /// Rolls back and consumes the handle.
-    pub async fn rollback(self) -> Result<(), QueryError> {
-        self.executor
+    pub async fn rollback(mut self) -> Result<(), QueryError> {
+        let result = self
+            .executor
             .rollback_transaction(DEFAULT_QUERY_DEADLINE_MS)
-            .await
+            .await;
+        if result.is_ok() {
+            self.finished = true;
+        }
+        result
     }
 }
 
@@ -191,6 +219,10 @@ mod tests {
             Box::pin(async move { next.map(|_| ()) })
         }
 
+        fn abandon_transaction(&mut self) {
+            self.statements.lock().unwrap().push("ABANDON".to_string());
+        }
+
         fn query(
             &mut self,
             text: &str,
@@ -270,7 +302,37 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, QueryError::Backend("serialization failure".into()));
-        assert_eq!(exec.log(), vec!["BEGIN", "COMMIT"]);
+        assert_eq!(exec.log(), vec!["BEGIN", "COMMIT", "ABANDON"]); // failed commit: scope abandoned, lease discards
+    }
+
+    #[tokio::test]
+    async fn abandoned_handle_poisons_scope_without_commit() {
+        // Dot88: begin then drop the handle (abandon) — scope must
+        // be abandoned, never silently left reusable.
+        let mut exec = RecordingExecutor::scripted(&[None]);
+        {
+            let _handle = begin_transaction(&mut exec).await.unwrap();
+        }
+        assert_eq!(exec.log(), vec!["BEGIN", "ABANDON"]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_transaction_abandons_scope() {
+        // Dot88: cancelling run_transaction mid-work drops the
+        // handle unfinished -> abandon, no commit/rollback claim.
+        let mut exec = RecordingExecutor::scripted(&[None]);
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            run_transaction(&mut exec, |_tx| {
+                Box::pin(async {
+                    std::future::pending::<()>().await;
+                    Ok::<_, QueryError>(Outcome::Commit(()))
+                })
+            }),
+        )
+        .await;
+        assert!(timed_out.is_err(), "work never settles");
+        assert_eq!(exec.log(), vec!["BEGIN", "ABANDON"]);
     }
 
     #[tokio::test]

@@ -432,7 +432,7 @@ impl<F: Connector> LazyPool<F> {
         Ok(PooledConnection {
             inner: Some(conn),
             pool: self.inner.clone(),
-            poisoned: false,
+            poisoned: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
     }
 
@@ -526,10 +526,13 @@ impl<F: Connector> LazyPool<F> {
 pub struct PooledConnection<F: Connector> {
     inner: Option<LeasedConn<F::Conn>>,
     pool: Arc<PoolInner<F>>,
-    /// set by `discard()`: a connection that failed or timed out
-    /// mid-operation may hold backend state — closing is the only safe
-    /// release (BETA-004-D)
-    poisoned: bool,
+    /// Fail-closed lease return (Packet 3A Dot88): a lease starts
+    /// POISONED and parks only after positively-clean completion
+    /// (`mark_reusable`, or an executor bound to this flag clearing
+    /// it after a clean idle success). Abandon/cancel/drop without
+    /// that proof closes the connection. Shared so a driver-owned
+    /// executor scope can poison/clear it while borrowing the conn.
+    poisoned: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct LeasedConn<C> {
@@ -550,7 +553,17 @@ impl<F: Connector> PooledConnection<F> {
     /// Mark the lease poisoned: on drop the connection closes instead
     /// of returning to the idle queue.
     pub fn discard(&mut self) {
-        self.poisoned = true;
+        self.poisoned.store(true, Ordering::SeqCst);
+    }
+
+    /// Shared poison flag for a driver-owned executor scope bound
+    /// to this lease's return (see `ClientExecutor::leased`).
+    pub fn poison_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.poisoned.clone()
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::SeqCst)
     }
 
     /// Clear a prior `discard()`: only after the lease's work completed
@@ -558,7 +571,7 @@ impl<F: Connector> PooledConnection<F> {
     /// poison up front (so cancellation/disconnect drops close the
     /// connection instead of parking a dirty one) call this on success.
     pub fn mark_reusable(&mut self) {
-        self.poisoned = false;
+        self.poisoned.store(false, Ordering::SeqCst);
     }
 
     pub fn get(&self) -> &F::Conn {
@@ -589,14 +602,14 @@ impl<F: Connector> Drop for PooledConnection<F> {
         if let Some(leased) = self.inner.take() {
             let mut st = self.pool.state.lock().expect("pool state mutex");
             st.in_use = st.in_use.saturating_sub(1);
-            if !st.shutting_down && !self.poisoned {
+            if !st.shutting_down && !self.is_poisoned() {
                 if let Some(conn) = leased.conn {
                     st.idle.push_back(Idle {
                         conn,
                         idle_since: Instant::now(),
                     });
                 }
-            } else if self.poisoned {
+            } else if self.is_poisoned() {
                 self.pool
                     .counters
                     .discarded_error
@@ -746,10 +759,11 @@ mod tests {
         let pool = LazyPool::with_connector(connector.clone(), PoolConfig::default_config());
 
         {
-            let conn = pool.acquire(1_000).await.unwrap();
+            let mut conn = pool.acquire(1_000).await.unwrap();
             assert_eq!(connector.connect_count(), 1);
             assert_eq!(pool.stats().in_use, 1);
             let _ = conn.get();
+            conn.mark_reusable(); // positively clean: may park
         }
         // released to idle, not closed
         let s = pool.stats();
@@ -757,7 +771,8 @@ mod tests {
         assert_eq!(connector.alive.load(Ordering::SeqCst), 1);
 
         {
-            let _conn = pool.acquire(1_000).await.unwrap();
+            let mut conn = pool.acquire(1_000).await.unwrap();
+            conn.mark_reusable();
             // reused the idle connection: still exactly one connect
             assert_eq!(connector.connect_count(), 1);
         }
@@ -765,16 +780,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn poisoned_up_front_lease_never_parks_dirty_connection() {
+    async fn lease_starts_poisoned_only_positively_clean_reuse_parks() {
         // Packet 3A cancel/disconnect: dialer poisons before executing,
         // so a dropped future closes the connection; only proven-clean
         // completion (mark_reusable) may park it again.
         let connector = MockConnector::new();
         let pool = LazyPool::with_connector(connector.clone(), PoolConfig::default_config());
         {
-            let mut conn = pool.acquire(1_000).await.unwrap();
-            conn.discard();
-            // dropped without mark_reusable == cancelled mid-query
+            let conn = pool.acquire(1_000).await.unwrap();
+            assert!(conn.is_poisoned(), "lease starts poisoned (Dot88)");
+            // dropped without mark_reusable == abandoned/cancelled
         }
         assert_eq!(pool.stats().idle, 0, "dirty connection must not park");
         assert_eq!(pool.counters().discarded_error, 1);
@@ -839,7 +854,8 @@ mod tests {
             PoolConfig::new(10, 5_000, 30_000).unwrap(),
         );
         {
-            let _c = pool.acquire(1_000).await.unwrap();
+            let mut c = pool.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         assert_eq!(pool.stats().idle, 1);
         // force the idle connection stale by shrinking the window is not
@@ -848,11 +864,13 @@ mod tests {
         let tiny =
             LazyPool::with_connector(connector.clone(), PoolConfig::new(10, 5_000, 1).unwrap());
         {
-            let _c = tiny.acquire(1_000).await.unwrap();
+            let mut c = tiny.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
         {
-            let _c = tiny.acquire(1_000).await.unwrap();
+            let mut c = tiny.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         // the stale connection was discarded and a fresh one created
         let before = connector.connect_count();
@@ -864,7 +882,8 @@ mod tests {
         let connector = MockConnector::new();
         let pool = LazyPool::with_connector(connector.clone(), PoolConfig::default_config());
         {
-            let _c = pool.acquire(1_000).await.unwrap();
+            let mut c = pool.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         assert_eq!(pool.stats().idle, 1);
         pool.begin_shutdown();
@@ -919,7 +938,8 @@ mod tests {
         };
         let pool = LazyPool::with_connector(connector, PoolConfig::default_config());
         {
-            let _c = pool.acquire(1_000).await.unwrap();
+            let mut c = pool.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         assert_eq!(pool.stats().idle, 1);
         // the backend closes the parked connection
@@ -942,10 +962,12 @@ mod tests {
         let connector = MockConnector::new();
         let pool = LazyPool::with_connector(connector, PoolConfig::new(2, 5_000, 30_000).unwrap());
         {
-            let _c = pool.acquire(1_000).await.unwrap();
+            let mut c = pool.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         {
-            let _c = pool.acquire(1_000).await.unwrap();
+            let mut c = pool.acquire(1_000).await.unwrap();
+            c.mark_reusable();
         }
         // hold both slots; the third acquire must fail typed at capacity
         let held1 = pool.acquire(1_000).await.unwrap();

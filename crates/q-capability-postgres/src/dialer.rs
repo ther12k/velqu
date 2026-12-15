@@ -187,18 +187,17 @@ fn query_json_budgeted(
             .acquire_until(abs_deadline)
             .await
             .map_err(|e| e.to_string())?;
-        // Poison up front: if this future is cancelled/dropped
-        // mid-query (client disconnect), the lease drop closes the
-        // connection instead of parking a dirty one. Cleared only on
-        // proven-clean completion below.
-        lease.discard();
-        let mut executor = ClientExecutor::with_budget(lease.get_mut(), budget);
+        // Driver-owned scope bound to lease return (Dot88): lease
+        // starts poisoned, executor poisons before I/O and clears
+        // only on positively-clean idle completion. Cancel/drop
+        // mid-query therefore closes, never parks.
+        let mut executor = ClientExecutor::leased_with_budget(&mut lease, budget);
         match executor
             .query_until(&text, &params, abs_deadline, deadline_ms)
             .await
         {
             Ok(rows) => {
-                lease.mark_reusable();
+                // executor already cleared poison on clean success
                 if Instant::now() >= abs_deadline {
                     return Err(format!(
                         "postgres: deadline {deadline_ms}ms exhausted before serialization"
@@ -209,7 +208,7 @@ fn query_json_budgeted(
             // mid-flight failure, timeout, or budget breach: the connection
             // may hold backend state — discard (close), never park
             Err(e) => {
-                lease.discard();
+                // poison flag remains set: lease discards on drop
                 Err(format!("postgres: {e}"))
             }
         }

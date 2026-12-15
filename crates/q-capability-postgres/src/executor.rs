@@ -19,6 +19,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -28,6 +30,27 @@ use crate::query::{
     validate_deadline, validate_query, QueryError, QueryExecutor, ResultBudget, SqlParam, SqlRow,
     RESULT_JSON_OVERHEAD_BYTES,
 };
+use crate::{Connector, PooledConnection};
+
+/// Shared lease-poison flag (Packet 3A Dot88): set BEFORE any I/O
+/// is sent, cleared only after positively-clean completion back at
+/// `Idle`. Abandon/cancel/drop at any other point leaves it set, so
+/// the bound lease discards instead of parking a dirty connection.
+pub type LeasePoison = Arc<AtomicBool>;
+
+fn poison(flag: &Option<LeasePoison>) {
+    if let Some(f) = flag {
+        f.store(true, Ordering::SeqCst);
+    }
+}
+
+fn clear_if_idle(flag: &Option<LeasePoison>, state: TxState) {
+    if state == TxState::Idle {
+        if let Some(f) = flag {
+            f.store(false, Ordering::SeqCst);
+        }
+    }
+}
 
 /// #1425 (measured basis): rows fetched per portal Execute. Each fetch is
 /// one request whose backend messages are delivered only at its
@@ -208,6 +231,7 @@ pub struct ClientExecutor<'c> {
     budget: ResultBudget,
     tx_state: TxState,
     savepoint_seq: u64,
+    lease_poison: Option<LeasePoison>,
 }
 
 impl<'c> ClientExecutor<'c> {
@@ -217,6 +241,7 @@ impl<'c> ClientExecutor<'c> {
             budget: ResultBudget::default(),
             tx_state: TxState::Idle,
             savepoint_seq: 0,
+            lease_poison: None,
         }
     }
 
@@ -227,7 +252,40 @@ impl<'c> ClientExecutor<'c> {
             budget,
             tx_state: TxState::Idle,
             savepoint_seq: 0,
+            lease_poison: None,
         }
+    }
+
+    /// Driver-owned scope bound to a lease's return (Dot88): the
+    /// executor shares the lease poison flag, so abandon/cancel/
+    /// drop mid-transaction (or mid-statement) discards the lease;
+    /// only positively-clean idle completion clears it for reuse.
+    pub fn leased<F: Connector<Conn = tokio_postgres::Client>>(
+        lease: &'c mut PooledConnection<F>,
+    ) -> Self {
+        let flag = lease.poison_flag();
+        let mut exec = ClientExecutor::new(lease.get_mut());
+        exec.lease_poison = Some(flag);
+        exec
+    }
+
+    pub fn leased_with_budget<F: Connector<Conn = tokio_postgres::Client>>(
+        lease: &'c mut PooledConnection<F>,
+        budget: ResultBudget,
+    ) -> Self {
+        let flag = lease.poison_flag();
+        let mut exec = ClientExecutor::with_budget(lease.get_mut(), budget);
+        exec.lease_poison = Some(flag);
+        exec
+    }
+
+    /// Abandon any open/unknown transaction scope: fail-closed,
+    /// lease poisoned for discard. Called by handle drop.
+    pub fn abandon(&mut self) {
+        if self.tx_state != TxState::Idle {
+            self.tx_state = TxState::Failed;
+        }
+        poison(&self.lease_poison);
     }
 
     /// True while an outer transaction opened through this executor
@@ -252,6 +310,14 @@ impl<'c> ClientExecutor<'c> {
             Ok(b) => b,
             Err(e) => return Box::pin(async move { Err(e) }),
         };
+        // poison BEFORE the future exists: interruption at any
+        // point (even before first poll) leaves lease discarded.
+        // Pure rejections (raw control / Failed) send nothing and
+        // do not newly poison a clean idle lease.
+        if self.tx_state != TxState::Failed && classify_control(text).is_none() {
+            poison(&self.lease_poison);
+        }
+        let flag = self.lease_poison.clone();
         let client = &mut *self.client;
         let state = &mut self.tx_state;
         let owned_text = text.to_string();
@@ -260,6 +326,7 @@ impl<'c> ClientExecutor<'c> {
             execute_core(
                 client,
                 state,
+                &flag,
                 owned_text,
                 bound,
                 has_params,
@@ -285,6 +352,13 @@ impl<'c> ClientExecutor<'c> {
             Ok(b) => b,
             Err(e) => return Box::pin(async move { Err(e) }),
         };
+        if self.tx_state != TxState::Failed
+            && classify_control(text).is_none()
+            && self.budget.max_bytes >= RESULT_JSON_OVERHEAD_BYTES
+        {
+            poison(&self.lease_poison);
+        }
+        let flag = self.lease_poison.clone();
         let client = &mut *self.client;
         let state = &mut self.tx_state;
         let seq = &mut self.savepoint_seq;
@@ -294,6 +368,7 @@ impl<'c> ClientExecutor<'c> {
             query_core(
                 client,
                 state,
+                &flag,
                 seq,
                 budget,
                 owned_text,
@@ -314,12 +389,26 @@ impl<'c> ClientExecutor<'c> {
     ) -> Pin<Box<dyn Future<Output = Result<(), QueryError>> + Send + '_>> {
         match validate_deadline(deadline_ms) {
             Ok(ms) => {
+                // Typed begin/commit/rollback interruption = unknown
+                // backend state: poison synchronously before sending
+                // (valid combos only; misuse rejects send nothing).
+                let valid = matches!(
+                    (self.tx_state, control),
+                    (TxState::Idle, Control::Begin)
+                        | (TxState::Outer, Control::Commit)
+                        | (TxState::Outer, Control::Rollback)
+                );
+                if valid {
+                    poison(&self.lease_poison);
+                }
+                let flag = self.lease_poison.clone();
                 let client = &mut *self.client;
                 let state = &mut self.tx_state;
                 Box::pin(async move {
                     control_core(
                         client,
                         state,
+                        &flag,
                         control,
                         CallDeadline {
                             abs: Instant::now() + Duration::from_millis(ms),
@@ -401,6 +490,7 @@ async fn stage_timeout<T>(
 async fn execute_core(
     client: &mut tokio_postgres::Client,
     state: &mut TxState,
+    flag: &Option<LeasePoison>,
     text: String,
     bound: Vec<Box<dyn ToSql + Sync + Send>>,
     _has_params: bool,
@@ -418,7 +508,11 @@ async fn execute_core(
     }
     let refs: Vec<&(dyn ToSql + Sync)> =
         bound.iter().map(|p| &**p as &(dyn ToSql + Sync)).collect();
-    stage_timeout(deadline, client.execute(text.as_str(), &refs)).await
+    let result = stage_timeout(deadline, client.execute(text.as_str(), &refs)).await;
+    if result.is_ok() {
+        clear_if_idle(flag, *state);
+    }
+    result
 }
 
 /// Typed transaction control core: the ONLY path that moves the
@@ -428,6 +522,7 @@ async fn execute_core(
 async fn control_core(
     client: &mut tokio_postgres::Client,
     state: &mut TxState,
+    flag: &Option<LeasePoison>,
     control: Control,
     deadline: CallDeadline,
 ) -> Result<(), QueryError> {
@@ -467,6 +562,11 @@ async fn control_core(
         (Ok(_), Control::Commit | Control::Rollback) => *state = TxState::Idle,
         (Err(_), _) => *state = TxState::Failed,
         _ => {}
+    }
+    if result.is_ok() {
+        // BEGIN success stays poisoned (Outer); COMMIT/ROLLBACK
+        // success back at Idle is positively clean.
+        clear_if_idle(flag, *state);
     }
     result.map(|_| ())
 }
@@ -543,9 +643,11 @@ async fn fetch_pages(
 ///   committed or rolled back by a query. If the savepoint cleanup
 ///   itself fails, the state is `Failed` and the lease must be
 ///   discarded.
+#[allow(clippy::too_many_arguments)] // driver scope params, internal
 async fn query_core(
     client: &mut tokio_postgres::Client,
     state: &mut TxState,
+    flag: &Option<LeasePoison>,
     savepoint_seq: &mut u64,
     budget: ResultBudget,
     text: String,
@@ -578,6 +680,7 @@ async fn query_core(
             let portal = stage_timeout(deadline, tx.bind_raw(text.as_str(), refs)).await?;
             let rows = fetch_pages(&tx, &portal, budget, deadline).await?;
             stage_timeout(deadline, tx.commit()).await?;
+            clear_if_idle(flag, *state);
             Ok(rows)
         }
         TxState::Outer => {
@@ -623,7 +726,22 @@ async fn query_core(
     }
 }
 
+impl<'c> Drop for ClientExecutor<'c> {
+    fn drop(&mut self) {
+        // Scope dropped with an open/failed transaction: lease
+        // must discard, never park (flag already set at BEGIN;
+        // this is belt-and-braces for every abandon path).
+        if self.tx_state != TxState::Idle {
+            poison(&self.lease_poison);
+        }
+    }
+}
+
 impl<'c> QueryExecutor for ClientExecutor<'c> {
+    fn abandon_transaction(&mut self) {
+        self.abandon();
+    }
+
     fn execute(
         &mut self,
         text: &str,

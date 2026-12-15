@@ -335,6 +335,11 @@ pub trait QueryExecutor: Send + Sync {
             ))
         })
     }
+
+    /// Abandon an open/unknown transaction scope (handle drop,
+    /// cancellation): fail-closed — the bound lease must discard,
+    /// never park. Default no-op for stateless fakes.
+    fn abandon_transaction(&mut self) {}
 }
 
 pub const DEFAULT_QUERY_DEADLINE_MS: u64 = 5_000;
