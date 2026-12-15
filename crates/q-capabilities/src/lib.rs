@@ -46,9 +46,10 @@ pub use worker_fleet::{
     fleet_gates, saturation_event, transition, Admission, AdmissionCoordinator, AdmissionRejection,
     DeliveryState, DrainConfig, DrainPhase, DrainSnapshot, FleetGateSnapshot, IllegalTransition,
     IntegrityCauseScope, IntegrityLatchSnapshot, InvocationOwner, InvocationSnapshot,
-    LedgerSnapshot, PublicationDecision, RevalidationError, RevalidationOutcome, RevalidationProof,
-    TerminalOutcome, TerminalSettlement, WorkerEvent, WorkerIdentity, WorkerSlot, WorkerState,
-    DEFAULT_DRAIN_WINDOW_MS, DEFAULT_INTERRUPT_BUDGET_MS,
+    LatchedCauseSnapshot, LedgerSnapshot, PublicationDecision, RevalidationError,
+    RevalidationOutcome, RevalidationProof, ShutdownPlan, TerminalOutcome, TerminalSettlement,
+    WorkerEvent, WorkerIdentity, WorkerSlot, WorkerState, DEFAULT_DRAIN_WINDOW_MS,
+    DEFAULT_INTERRUPT_BUDGET_MS,
 };
 pub mod url_model;
 

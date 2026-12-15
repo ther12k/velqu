@@ -293,6 +293,19 @@ pub(crate) struct WorkerShared {
     /// set by the interrupt handler when it actually fired; distinguishes a
     /// deadline kill from a genuine error that merely happened near the deadline
     pub interrupted: AtomicBool,
+    /// Epoch for `interrupt_at_ms` (worker creation).
+    pub epoch: Instant,
+    /// Externally requested interruption deadline (bounded shutdown,
+    /// spec B3): milliseconds since `epoch`, `u64::MAX` = none. Set
+    /// lock-free from any thread via `request_interrupt`; the
+    /// QuickJS interrupt handler checks it atomically — no blocking
+    /// lock on the interrupt path — so a handler stuck in
+    /// synchronous JS is interrupted at the drain-window boundary
+    /// even though its own invocation deadline is far away and the
+    /// worker message queue cannot reach it. One-way for this worker
+    /// generation: cleared only by worker shutdown cleanup, after
+    /// pending invocations are cancelled.
+    pub interrupt_at_ms: AtomicU64,
 }
 
 impl WorkerShared {
@@ -335,7 +348,22 @@ impl WorkerShared {
             defer_drains_interrupted: AtomicU64::new(0),
             defers_dropped_at_shutdown: AtomicU64::new(0),
             interrupted: AtomicBool::new(false),
+            epoch: Instant::now(),
+            interrupt_at_ms: AtomicU64::new(u64::MAX),
         }
+    }
+
+    /// Request interruption of synchronous JS at/after `at`
+    /// (earliest request wins). Lock-free; safe from any thread.
+    pub(crate) fn request_interrupt(&self, at: Instant) {
+        let ms = u64::try_from(at.saturating_duration_since(self.epoch).as_millis())
+            .unwrap_or(u64::MAX - 1);
+        self.interrupt_at_ms.fetch_min(ms, Ordering::SeqCst);
+    }
+
+    fn interrupt_requested(&self) -> bool {
+        let at = self.interrupt_at_ms.load(Ordering::SeqCst);
+        at != u64::MAX && u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX) >= at
     }
 
     pub(crate) fn stats(&self) -> EngineStats {
@@ -545,7 +573,8 @@ impl WorkerInner {
             let deadline = Arc::clone(&sync_deadline);
             let fired = Arc::clone(&shared);
             rt.set_interrupt_handler(Some(Box::new(move || {
-                let hit = matches!(*deadline.lock().unwrap(), Some(d) if d <= Instant::now());
+                let hit = matches!(*deadline.lock().unwrap(), Some(d) if d <= Instant::now())
+                    || fired.interrupt_requested();
                 if hit {
                     fired.interrupted.store(true, Ordering::SeqCst);
                 }
@@ -786,6 +815,14 @@ impl WorkerInner {
         for id in ids {
             self.cancel_invocation(id);
         }
+        // Pending invocations are cancelled; the externally
+        // requested interrupt deadline has done its work. Clear it
+        // so shutdown cleanup JS (deferred-length probe, watchdog
+        // drain) runs under its own bounded budgets instead of
+        // being interrupted instantly.
+        self.shared
+            .interrupt_at_ms
+            .store(u64::MAX, Ordering::SeqCst);
         {
             let _phase = PhaseScope::enter(ExecutionPhase::Shutdown);
             // M4A-007-C: queued-but-undrained best-effort callbacks are

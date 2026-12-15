@@ -1765,6 +1765,38 @@ async fn deadline_timeout_interrupts_and_replies() {
 }
 
 #[tokio::test]
+async fn external_interrupt_request_kills_stuck_sync_handler() {
+    // Bounded shutdown (spec B3): at the drain-window boundary the
+    // runtime requests worker interruption lock-free. A handler
+    // stuck in synchronous JS with a far-away invocation deadline
+    // (60s) must be interrupted by that request — the worker
+    // message queue cannot reach it — and reply Timeout promptly.
+    let mut eng = engine();
+    load_default(&mut eng).unwrap();
+    let health = eng.health();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    eng.invoke(spec(900, "loop.infinite", &[200], 60_000), tx);
+    // Let the handler enter the loop, then request interruption
+    // (the shutdown driver's T+drain action).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let requested_at = Instant::now();
+    health.request_interrupt(requested_at);
+    let out = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("interrupt request must settle the stuck handler")
+        .expect("reply channel open");
+    assert!(
+        matches!(out, Outcome::Timeout),
+        "externally interrupted loop must reply Timeout, got {out:?}"
+    );
+    assert!(
+        requested_at.elapsed() < Duration::from_secs(5),
+        "interruption must be prompt, not the 60s invocation deadline"
+    );
+    eng.shutdown();
+}
+
+#[tokio::test]
 async fn throw_maps_to_engine_failure_with_detail() {
     let mut eng = engine();
     load_default(&mut eng).unwrap();

@@ -334,10 +334,24 @@ pub struct MultiEngineHealth {
 
 impl MultiEngineHealth {
     pub fn new(workers: Vec<q_engine_quickjs::EngineHealth>, physical_bound: u64) -> Self {
-        let coordinator = std::sync::Arc::new(q_capabilities::AdmissionCoordinator::new(
-            workers.len(),
+        Self::with_drain_config(
+            workers,
             physical_bound,
-        ));
+            q_capabilities::DrainConfig::default(),
+        )
+    }
+
+    pub fn with_drain_config(
+        workers: Vec<q_engine_quickjs::EngineHealth>,
+        physical_bound: u64,
+        drain_config: q_capabilities::DrainConfig,
+    ) -> Self {
+        let coordinator =
+            std::sync::Arc::new(q_capabilities::AdmissionCoordinator::with_drain_config(
+                workers.len(),
+                physical_bound,
+                drain_config,
+            ));
         MultiEngineHealth {
             workers,
             coordinator,
@@ -370,18 +384,19 @@ impl MultiEngineHealth {
         self.workers.iter().map(|w| w.is_quarantined()).collect()
     }
 
-    /// Drain flip, called by the shutdown task the instant the
-    /// DrainGate flips: coordinator admission/start revalidation
-    /// and fleet readiness observe draining from that moment,
-    /// not only at the next request's gate sync.
-    pub fn begin_drain(&self) {
-        self.coordinator.begin_drain();
+    /// Drain flip from the one trusted shutdown plan, called by
+    /// the shutdown driver BEFORE the DrainGate flips (so a request
+    /// sampling `draining` can never start the coordinator clock
+    /// itself): coordinator deadlines derive from the plan's
+    /// single start instant, and admission/start revalidation and
+    /// fleet readiness observe draining from that moment.
+    pub fn begin_drain(&self, plan: q_capabilities::ShutdownPlan) {
+        self.coordinator.begin_drain_plan(plan);
     }
 
     /// Bounded-shutdown timing (spec B3): drain window +
-    /// interrupt budget. The host drain budget derives from
-    /// this so logical settlement is forced at the same bound
-    /// the coordinator enforces.
+    /// interrupt budget. The shutdown plan and the host force
+    /// deadline derive from this same config.
     pub fn drain_config(&self) -> q_capabilities::DrainConfig {
         self.coordinator.drain_config()
     }
@@ -393,12 +408,29 @@ impl MultiEngineHealth {
         self.coordinator.poll_drain()
     }
 
+    pub fn drain_snapshot(&self) -> q_capabilities::DrainSnapshot {
+        self.coordinator.drain_snapshot()
+    }
+
+    /// Drain-window expiry (plan interrupt boundary): request
+    /// interruption of synchronous JS on every worker, lock-free.
+    /// Async-pending invocations are cancelled separately through
+    /// ownership by the shutdown driver. Physical accounting is
+    /// untouched: units stay charged until worker terminal ack.
+    pub fn request_worker_interrupt(&self, at: Instant) {
+        for worker in &self.workers {
+            worker.request_interrupt(at);
+        }
+    }
+
     /// Latch the fleet for a shared-integrity failure (spec
     /// B5): admission rejects `shared-integrity` from this
     /// linearization and unpublished results are suppressed.
-    /// No detector calls this yet — artifact/registry/ownership
-    /// detection wiring is a later packet; the latch, admission
-    /// precedence, and publication suppression are live.
+    /// No detector calls this yet and no operator surface produces
+    /// revalidation proof yet — detection/operator wiring is a
+    /// later packet; the latch, admission precedence, publication
+    /// suppression, and generation-bound revalidation contract are
+    /// live, and claims stop there.
     pub fn latch_shared_integrity(
         &self,
         cause: q_capabilities::IntegrityCauseScope,

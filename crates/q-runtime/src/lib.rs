@@ -421,10 +421,20 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         stages.push(("listen".into(), t.elapsed().as_secs_f64() * 1000.0));
 
         let host = HttpHost::new(limits);
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        // Spec B3: ONE trusted shutdown plan. The signal task
+        // captures a single start instant and publishes the plan;
+        // the coordinator deadlines, the T+drain interrupt request,
+        // the host's hard T+drain+interrupt abort deadline, and the
+        // final drain poll all derive from that one instant. No
+        // watcher re-derives its own clock.
+        let drain_config = q_capabilities::DrainConfig::default();
+        let (_plan_tx, plan_rx) =
+            tokio::sync::watch::channel(None::<q_capabilities::ShutdownPlan>);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None::<Instant>);
 
         // SIGTERM/SIGINT → graceful shutdown (RUN-008)
-        let sig_tx = shutdown_tx.clone();
+        let sig_plan_tx = _plan_tx.clone();
+        let sig_tx = _shutdown_tx.clone();
         tokio::spawn(async move {
             #[cfg(unix)]
             {
@@ -437,7 +447,9 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     _ = int.recv() => {}
                 }
             }
-            let _ = sig_tx.send(true);
+            let plan = q_capabilities::ShutdownPlan::start_now(drain_config);
+            let _ = sig_plan_tx.send(Some(plan));
+            let _ = sig_tx.send(Some(plan.force_at()));
         });
 
         let mode = match source {
@@ -472,10 +484,11 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         });
         println!("{startup_line}");
 
-        let health = serve::MultiEngineHealth::new(
+        let health = serve::MultiEngineHealth::with_drain_config(
             engines.iter().map(|e| e.health()).collect(),
             // Aggregate physical bound: per-engine slot capacity x fleet.
             (limits.max_queue.max(1) as u64).saturating_mul(startup_workers.max(1) as u64),
+            drain_config,
         );
         // Dense schema vector indexed by SchemaId (verification guarantees the
         // manifest is dense and complete whenever the pack carries schemas)
@@ -569,20 +582,36 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 .unwrap_or(serve::MetricsMode::Off),
         });
         let handler = serve::make_handler(Arc::clone(&state));
-        // M3-007-B: the drain gate flips the INSTANT the shutdown signal
-        // fires — new admissions are refused from that moment (the accept
-        // loop also stops, but established keep-alive connections keep
-        // being served, and every request they carry re-checks the gate).
-        let mut drain_rx = shutdown_rx.clone();
+        // Spec B3 shutdown driver: the single task that walks the
+        // trusted plan's boundaries. At T (signal) it latches the
+        // coordinator drain from the plan instant BEFORE flipping
+        // the DrainGate, so no request sampling `draining` can start
+        // the coordinator clock itself; new admissions are refused
+        // from that moment (the accept loop also stops, but
+        // established keep-alive connections keep being served, and
+        // every request they carry re-checks the gate). At
+        // T+drain (default T+10s) it arms the coordinator interrupt
+        // phase under the coordinator mutex, requests worker
+        // interruption lock-free (synchronous JS), and cancels
+        // async-pending invocations through ownership. At
+        // T+drain+interrupt (default T+12s) it force-settles
+        // logically under the coordinator mutex; the host hard-
+        // aborts straggler connections at the same instant.
+        // Physical units stay charged until worker terminal ack —
+        // the driver never acknowledges on a worker's behalf.
+        let mut drain_plan_rx = plan_rx.clone();
         let drain_state = Arc::clone(&state);
         tokio::spawn(async move {
-            let _ = drain_rx.changed().await;
-            if *drain_rx.borrow() && drain_state.drain_gate.begin() {
-                // Packet 2 Phase 2 (Astra P1): latch draining into
-                // the admission coordinator at the same instant, so
-                // admit/start revalidation and fleet readiness
-                // observe the drain immediately.
-                drain_state.health.begin_drain();
+            let plan = loop {
+                if let Some(plan) = *drain_plan_rx.borrow() {
+                    break plan;
+                }
+                if drain_plan_rx.changed().await.is_err() {
+                    return;
+                }
+            };
+            drain_state.health.begin_drain(plan);
+            if drain_state.drain_gate.begin() {
                 let ownership = drain_state.ownership.stats();
                 println!(
                     "{}",
@@ -602,23 +631,100 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     })
                 );
             }
+            // Interrupt boundary (default T+10s).
+            tokio::time::sleep_until(tokio::time::Instant::from_std(plan.interrupt_at())).await;
+            // Arm + mark under the coordinator mutex first, so a
+            // settlement racing the interrupt request counts
+            // aborted, never completed.
+            let armed = drain_state.health.poll_drain();
+            if armed.logical_pending == 0 {
+                // Everything settled inside the drain window: no
+                // interruption to request, nothing to force.
+                return;
+            }
+            // Synchronous JS: lock-free atomic interrupt deadline,
+            // reaches a stuck handler the message queue cannot.
+            drain_state
+                .health
+                .request_worker_interrupt(plan.interrupt_at());
+            // Async-pending work: cancel through ownership. Never
+            // block on an engine mutex — try_lock, retrying missed
+            // cancels until the force boundary.
+            let mut missed: Vec<(u64, usize)> = Vec::new();
+            let mut cancel_requested: u64 = 0;
+            for (id, worker) in drain_state.ownership.snapshot() {
+                match drain_state.engines.get(worker) {
+                    Some(engine) => match engine.try_lock() {
+                        Ok(mut eng) => {
+                            eng.cancel(id);
+                            cancel_requested += 1;
+                        }
+                        Err(_) => missed.push((id, worker)),
+                    },
+                    None => missed.push((id, worker)),
+                }
+            }
+            while !missed.is_empty() && Instant::now() < plan.force_at() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                missed.retain(|(id, worker)| {
+                    match drain_state
+                        .engines
+                        .get(*worker)
+                        .and_then(|engine| engine.try_lock().ok())
+                    {
+                        Some(mut eng) => {
+                            eng.cancel(*id);
+                            cancel_requested += 1;
+                            false
+                        }
+                        None => true,
+                    }
+                });
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "level": "info",
+                    "event": "drain.interrupt",
+                    "phase": armed.phase.as_str(),
+                    "logicalPending": armed.logical_pending,
+                    "stuckGenerations": armed.stuck_generations,
+                    "cancelRequested": cancel_requested,
+                    "cancelMissed": missed.len(),
+                })
+            );
+            // Force boundary (default T+12s): expiry under the
+            // coordinator mutex; host aborts connections at the
+            // same instant from the same plan.
+            tokio::time::sleep_until(tokio::time::Instant::from_std(plan.force_at())).await;
+            let forced = drain_state.health.poll_drain();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "level": "info",
+                    "event": "drain.force",
+                    "phase": forced.phase.as_str(),
+                    "logicalPending": forced.logical_pending,
+                    "physicalLive": forced.physical_live,
+                    "aborted": forced.aborted,
+                })
+            );
         });
         // M3-007-C + Packet 2 Phase 3 (spec B3): in-flight
         // connections are ALLOWED to complete within the bounded
         // drain window (default 10s) + interrupt budget
-        // (default 2s); stragglers are then force-aborted at the
-        // host layer and force-settled logically in the
-        // coordinator. This supersedes the former flat ADR-0031
-        // 5s host budget for worker drain; the fetch-pool
-        // quiescence below keeps its own 5s bound. Operators
-        // must keep drain + interrupt + cleanup inside the
-        // external supervisor's termination grace.
+        // (default 2s); stragglers are then hard-aborted at the
+        // plan's force instant and force-settled logically in the
+        // coordinator. Operators must keep drain + interrupt +
+        // cleanup inside the external supervisor's termination
+        // grace. The fetch-pool quiescence below keeps its own
+        // 5s bound.
         let serve_drain = host
             .serve(
                 listener,
                 handler,
                 shutdown_rx,
-                std::time::Duration::from_millis(state.health.drain_config().total_ms()),
+                std::time::Duration::from_millis(drain_config.total_ms()),
             )
             .await;
         let (drain_completed, drain_reaped, mut drain_aborted) = match serve_drain {
@@ -634,15 +740,19 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             state.ownership.settle(id);
             drain_aborted += 1;
         }
-        // Phase 3: advance the coordinator drain; if its
-        // logical deadline has been reached, any invocation
-        // still pending (stuck handler whose connection abort
-        // did not settle it) is force-settled and counted.
-        // The coordinator deadline starts when the drain task
-        // observes the signal, so it can trail the host budget
-        // by scheduling skew — the snapshot reports the phase
-        // honestly either way. Physical units stay charged
-        // until their worker ack.
+        // Phase 3: final coordinator poll. If work is still
+        // logically pending (stuck handler whose connection is
+        // gone but whose worker has not acked), wait until the
+        // plan's force instant before polling — the final poll
+        // can never run before the coordinator deadline, because
+        // both derive from the one trusted plan instant. Settled
+        // drains do not wait. Physical units stay charged until
+        // their worker ack.
+        if state.health.drain_snapshot().logical_pending > 0 {
+            if let Some(plan) = *plan_rx.borrow() {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(plan.force_at())).await;
+            }
+        }
         let coordinator_drain = state.health.poll_drain();
         let integrity_latch = state.health.integrity_latch();
 
@@ -744,7 +854,12 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     "stuckGenerations": coordinator_drain.stuck_generations,
                 },
                 "sharedIntegrity": integrity_latch.as_ref().map(|latch| serde_json::json!({
+                    "epoch": latch.epoch,
                     "causes": latch.causes.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                    "causeGenerations": latch.cause_generations.iter().map(|c| serde_json::json!({
+                        "scope": c.scope.as_str(),
+                        "generation": c.generation,
+                    })).collect::<Vec<_>>(),
                     "evidence": latch.evidence,
                     "affectedUnpublished": latch.affected_unpublished,
                     "queuedSettled": latch.queued_settled,

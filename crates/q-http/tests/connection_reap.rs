@@ -80,7 +80,7 @@ async fn completed_connections_are_reaped_while_serving() {
     let host = HttpHost::new(Limits::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel(None::<std::time::Instant>);
 
     let serve_host = host.clone();
     let serve = tokio::spawn(async move {
@@ -135,7 +135,9 @@ async fn completed_connections_are_reaped_while_serving() {
     // shutdown accounting: all N+1 connections were reaped during serving,
     // so the drain reports zero completions and zero aborts — the reaped
     // gauge and ServeDrain never double-count the same connection.
-    shutdown_tx.send(true).expect("signal shutdown");
+    shutdown_tx
+        .send(Some(std::time::Instant::now() + Duration::from_secs(10)))
+        .expect("signal shutdown");
     let drain = serve.await.expect("join serve").expect("serve ok");
     assert_eq!(
         (drain.completed, drain.aborted),
@@ -154,7 +156,7 @@ async fn keep_alive_connection_counts_once_until_close() {
     let host = HttpHost::new(Limits::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel(None::<std::time::Instant>);
 
     let serve_host = host.clone();
     let serve = tokio::spawn(async move {
@@ -194,7 +196,9 @@ async fn keep_alive_connection_counts_once_until_close() {
     }
     assert_eq!(host.connections_reaped(), 1);
 
-    shutdown_tx.send(true).expect("signal shutdown");
+    shutdown_tx
+        .send(Some(std::time::Instant::now() + Duration::from_secs(10)))
+        .expect("signal shutdown");
     let drain = serve.await.expect("join serve").expect("serve ok");
     assert_eq!((drain.completed, drain.aborted), (0, 0));
     assert_eq!(drain.reaped_while_serving, 1);
@@ -215,7 +219,7 @@ async fn mixed_drain_counts_completed_and_aborted_separately() {
     let host = HttpHost::new(Limits::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel(None::<std::time::Instant>);
 
     let started = Arc::new(AtomicUsize::new(0));
     let fast_settled = Arc::new(AtomicUsize::new(0));
@@ -268,7 +272,9 @@ async fn mixed_drain_counts_completed_and_aborted_separately() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    shutdown_tx.send(true).expect("signal shutdown");
+    shutdown_tx
+        .send(Some(std::time::Instant::now() + Duration::from_secs(2)))
+        .expect("signal shutdown");
 
     let fast_resp = read_full_response(&mut fast).await;
     assert!(fast_resp.starts_with(b"HTTP/1.1 200"));

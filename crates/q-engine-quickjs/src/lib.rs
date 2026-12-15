@@ -69,6 +69,18 @@ impl EngineHealth {
         !self.is_quarantined()
     }
 
+    /// Bounded shutdown (spec B3): request interruption of
+    /// synchronous JS on this worker at/after `at`, regardless of
+    /// the running invocation's own deadline. Lock-free (atomic);
+    /// the QuickJS interrupt handler observes it without taking any
+    /// lock, so it reaches a handler stuck in a synchronous loop
+    /// that the worker message queue cannot. One-way for this
+    /// worker generation (cleared by worker shutdown cleanup).
+    /// Async-pending work is interrupted via `Engine::cancel`.
+    pub fn request_interrupt(&self, at: std::time::Instant) {
+        self.shared.request_interrupt(at);
+    }
+
     /// M8-002: cumulative worker quarantine/poison events. Lock-free atomic
     /// on the worker-shared block — a metrics scrape must never contend
     /// with the engine mutex.

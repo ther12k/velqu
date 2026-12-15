@@ -318,10 +318,12 @@ impl HttpHost {
     ///
     /// M3-007-C: connection tasks are tracked; after the accept loop
     /// stops, in-flight work is ALLOWED to complete — the drain wait is
-    /// bounded by `drain_budget` (ADR-0031 posture). Connections that
-    /// finish are counted; on budget expiry the stragglers are force-
-    /// aborted and counted (M3-007-D), so the caller can report both
-    /// honestly.
+    /// bounded by the absolute force deadline carried on the shutdown
+    /// channel (spec B3: the one trusted shutdown plan's T+drain+
+    /// interrupt instant, NOT a budget re-derived from when this loop
+    /// happens to wake). Connections that finish are counted; at the
+    /// deadline the stragglers are force-aborted and counted
+    /// (M3-007-D), so the caller can report both honestly.
     ///
     /// #1422: completed connection tasks are reaped (joined) WHILE
     /// SERVING, not only after shutdown. Tokio's `JoinSet` retains a task
@@ -336,7 +338,10 @@ impl HttpHost {
         self,
         listener: TcpListener,
         handler: H,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        mut shutdown: tokio::sync::watch::Receiver<Option<Instant>>,
+        // Fallback bound only if the channel closes without ever
+        // carrying a deadline; production always sends the plan's
+        // absolute force instant.
         drain_budget: std::time::Duration,
     ) -> std::io::Result<ServeDrain>
     where
@@ -353,10 +358,17 @@ impl HttpHost {
         // closes IDLE keep-alive connections immediately and lets
         // IN-FLIGHT requests finish before their connection closes.
         let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-        loop {
+        // The shutdown deadline may already be published before this
+        // loop starts (signal raced startup): `changed()` would not
+        // fire for a value this receiver was cloned after, so check
+        // the current value first and on every wake.
+        let force_deadline = loop {
+            if let Some(deadline) = *shutdown.borrow() {
+                break deadline;
+            }
             tokio::select! {
                 _ = shutdown.changed() => {
-                    if *shutdown.borrow() { break; }
+                    if let Some(deadline) = *shutdown.borrow() { break deadline; }
                 }
                 accepted = listener.accept() => {
                     let (stream, peer_addr) = match accepted {
@@ -400,13 +412,18 @@ impl HttpHost {
                     }
                 }
             }
-        }
+        };
         // M3-007-C/D: allow bounded in-flight completion. Idle
         // keep-alive connections close at once; every in-flight request
         // is allowed to finish; stragglers that outlive the drain
         // budget are force-aborted (M3-007-D).
         let mut completed: usize = 0;
-        let deadline = tokio::time::Instant::now() + drain_budget;
+        // Hard abort at the plan's absolute force instant (T+12s by
+        // default), however late this loop woke. `drain_budget` is
+        // only a fallback ceiling if that instant is somehow beyond
+        // it from signal receipt — it never extends the deadline.
+        let deadline = tokio::time::Instant::from_std(force_deadline)
+            .min(tokio::time::Instant::now() + drain_budget);
         let graceful_wait = graceful.shutdown();
         tokio::pin!(graceful_wait);
         let mut graceful_done = false;

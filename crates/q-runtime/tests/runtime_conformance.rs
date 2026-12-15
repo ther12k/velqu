@@ -2176,12 +2176,11 @@ fn drain_lets_in_flight_request_complete() {
 
 #[test]
 fn drain_waits_bounded_then_detaches_straggler_connection() {
-    // M3-007-C: an ACTIVE straggler — a connection stuck mid-headers
-    // (its 10s header-read timeout outlives the 5s drain budget) — must
-    // NOT extend shutdown unbounded. The drain waits within the budget,
-    // then detaches the straggler honestly (counted in the report) and
-    // still exits 0. No invocation was ever admitted (headers were
-    // incomplete), so ownership stays at zero.
+    // Spec B3 stuck-handler acceptance over the real HTTP/runtime
+    // path: a dispatched handler that outlives the drain window
+    // must NOT extend shutdown unbounded. The one trusted shutdown
+    // plan drives interruption at T+10s and the hard force
+    // boundary at T+12s; the process still exits 0.
     let dir = temp_dir("drain-straggler");
     let pack_path = write_pack(&dir);
     let port = free_port();
@@ -2190,8 +2189,12 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
 
     // A DISPATCHED request whose handler runs 20s (30s route deadline):
     // it is genuinely in flight, owns an invocation, and outlives the
-    // 5s drain budget. (Mid-header connections are closed instantly by
-    // hyper's graceful shutdown — only dispatched work holds the drain.)
+    // 10s drain window. Spec B3: at T+10s the shutdown driver arms
+    // the interrupt phase and requests worker interruption (cancel
+    // through ownership for this async-pending handler); the hard
+    // force boundary is T+12s. (Mid-header connections are closed
+    // instantly by hyper's graceful shutdown — only dispatched work
+    // holds the drain.)
     let mut straggler = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     straggler
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -2207,8 +2210,10 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
     }
 
     let mut complete: Option<String> = None;
-    for _ in 0..200 {
+    let mut all_logs: Vec<String> = Vec::new();
+    for _ in 0..250 {
         let logs = server.drain_logs();
+        all_logs.extend(logs.iter().cloned());
         if let Some(line) = logs
             .iter()
             .find(|l| l.contains("\"event\":\"shutdown.complete\""))
@@ -2218,6 +2223,12 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(
+        all_logs
+            .iter()
+            .any(|l| l.contains("\"event\":\"drain.interrupt\"")),
+        "interrupt boundary must be driven at T+drain: {all_logs:?}"
+    );
     let elapsed = t0.elapsed();
     let complete = complete.unwrap_or_else(|| panic!("shutdown.complete event missing"));
     // #1422: parsed drain assertions — the report also carries
@@ -2227,18 +2238,33 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
         straggler_report["drain"]["refused"], 0,
         "no refusals: {complete}"
     );
+    // The connection itself completes once the interrupted handler
+    // settles and its error response is delivered inside the
+    // interrupt budget; the coordinator counts the work aborted
+    // (interrupt-requested), never completed.
     assert_eq!(
-        straggler_report["drain"]["completed"], 0,
-        "the straggler never completed: {complete}"
+        straggler_report["drain"]["coordinatorCompleted"], 0,
+        "interrupted work is not completed work: {complete}"
     );
     assert_eq!(
-        straggler_report["drain"]["aborted"], 1,
-        "the active straggler is force-aborted at the budget: {complete}"
+        straggler_report["drain"]["coordinatorAborted"], 1,
+        "the straggler is counted aborted at the interrupt boundary: {complete}"
     );
-    // M3-007-D: the abort is THROUGH ownership — the dropped handler
-    // future's CancelOnDrop guard settled the binding and cancelled the
-    // invocation exactly once, so the report pins pending:0
-    // deterministically (no scheduling race, no orphan).
+    assert_eq!(
+        straggler_report["drain"]["coordinatorPhase"], "logical-settled",
+        "logical settlement reached: {complete}"
+    );
+    assert_eq!(
+        straggler_report["drain"]["logicalPending"], 0,
+        "nothing logically pending: {complete}"
+    );
+    assert_eq!(
+        straggler_report["drain"]["physicalLive"], 0,
+        "worker ack released the physical unit: {complete}"
+    );
+    // M3-007-D: interruption is THROUGH ownership — the driver
+    // cancels the exact owning invocation exactly once, so the
+    // report pins pending:0 deterministically (no orphan).
     let report: Value = serde_json::from_str(&complete).unwrap();
     assert_eq!(report["invocations"]["pending"], 0, "no orphan: {complete}");
     assert_eq!(
@@ -2259,12 +2285,12 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
         "bounded drain expiry must still exit 0, got {status:?}"
     );
     assert!(
-        elapsed >= Duration::from_secs(5),
-        "the drain budget was actually honored (not skipped): {elapsed:?}"
+        elapsed >= Duration::from_secs(9),
+        "the 10s drain window was actually honored (not skipped): {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(10),
-        "shutdown stayed within the budget window: {elapsed:?}"
+        elapsed < Duration::from_secs(15),
+        "shutdown bounded by drain + interrupt + cleanup: {elapsed:?}"
     );
     drop(straggler);
 }
