@@ -603,15 +603,22 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 );
             }
         });
-        // M3-007-C: in-flight connections are ALLOWED to complete — the
-        // host awaits them, bounded by the same ADR-0031 shutdown budget
-        // used for every other quiescence step.
+        // M3-007-C + Packet 2 Phase 3 (spec B3): in-flight
+        // connections are ALLOWED to complete within the bounded
+        // drain window (default 10s) + interrupt budget
+        // (default 2s); stragglers are then force-aborted at the
+        // host layer and force-settled logically in the
+        // coordinator. This supersedes the former flat ADR-0031
+        // 5s host budget for worker drain; the fetch-pool
+        // quiescence below keeps its own 5s bound. Operators
+        // must keep drain + interrupt + cleanup inside the
+        // external supervisor's termination grace.
         let serve_drain = host
             .serve(
                 listener,
                 handler,
                 shutdown_rx,
-                std::time::Duration::from_millis(q_capabilities::SHUTDOWN_BUDGET_MS),
+                std::time::Duration::from_millis(state.health.drain_config().total_ms()),
             )
             .await;
         let (drain_completed, drain_reaped, mut drain_aborted) = match serve_drain {
@@ -627,6 +634,17 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             state.ownership.settle(id);
             drain_aborted += 1;
         }
+        // Phase 3: advance the coordinator drain; if its
+        // logical deadline has been reached, any invocation
+        // still pending (stuck handler whose connection abort
+        // did not settle it) is force-settled and counted.
+        // The coordinator deadline starts when the drain task
+        // observes the signal, so it can trail the host budget
+        // by scheduling skew — the snapshot reports the phase
+        // honestly either way. Physical units stay charged
+        // until their worker ack.
+        let coordinator_drain = state.health.poll_drain();
+        let integrity_latch = state.health.integrity_latch();
 
         // M28-009-C: quiescence includes the outbound pool. Drain the
         // shared fetch pool within the shutdown budget (ADR-0031
@@ -715,7 +733,22 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     "completed": drain_completed,
                     "aborted": drain_aborted,
                     "reapedWhileServing": drain_reaped,
+                    // Packet 2 Phase 3 coordinator accounting:
+                    // logical settlement vs physical charge are
+                    // separate facts (spec B3).
+                    "coordinatorPhase": coordinator_drain.phase.as_str(),
+                    "logicalPending": coordinator_drain.logical_pending,
+                    "physicalLive": coordinator_drain.physical_live,
+                    "coordinatorCompleted": coordinator_drain.completed,
+                    "coordinatorAborted": coordinator_drain.aborted,
+                    "stuckGenerations": coordinator_drain.stuck_generations,
                 },
+                "sharedIntegrity": integrity_latch.as_ref().map(|latch| serde_json::json!({
+                    "causes": latch.causes.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                    "evidence": latch.evidence,
+                    "affectedUnpublished": latch.affected_unpublished,
+                    "queuedSettled": latch.queued_settled,
+                })),
                 // M3-008-C: refusals by their closed-set load-shed kind.
                 "loadShed": state.load_shed.snapshot(),
                 "fetchPool": {

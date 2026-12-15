@@ -375,7 +375,40 @@ impl MultiEngineHealth {
     /// and fleet readiness observe draining from that moment,
     /// not only at the next request's gate sync.
     pub fn begin_drain(&self) {
-        self.coordinator.set_draining(true);
+        self.coordinator.begin_drain();
+    }
+
+    /// Bounded-shutdown timing (spec B3): drain window +
+    /// interrupt budget. The host drain budget derives from
+    /// this so logical settlement is forced at the same bound
+    /// the coordinator enforces.
+    pub fn drain_config(&self) -> q_capabilities::DrainConfig {
+        self.coordinator.drain_config()
+    }
+
+    /// Advance/report drain state, forcing logical settlement
+    /// at expiry (spec B3). Physical units of stuck work stay
+    /// charged until their worker terminal ack.
+    pub fn poll_drain(&self) -> q_capabilities::DrainSnapshot {
+        self.coordinator.poll_drain()
+    }
+
+    /// Latch the fleet for a shared-integrity failure (spec
+    /// B5): admission rejects `shared-integrity` from this
+    /// linearization and unpublished results are suppressed.
+    /// No detector calls this yet — artifact/registry/ownership
+    /// detection wiring is a later packet; the latch, admission
+    /// precedence, and publication suppression are live.
+    pub fn latch_shared_integrity(
+        &self,
+        cause: q_capabilities::IntegrityCauseScope,
+        evidence: impl Into<String>,
+    ) -> q_capabilities::IntegrityLatchSnapshot {
+        self.coordinator.latch_shared_integrity(cause, evidence)
+    }
+
+    pub fn integrity_latch(&self) -> Option<q_capabilities::IntegrityLatchSnapshot> {
+        self.coordinator.integrity_latch()
     }
 
     /// Atomic admission: eligible worker + ledger reservation.
@@ -1523,6 +1556,18 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                     }
                 }
             }
+            // Packet 2 Phase 3 (spec R1/B5): record the committed
+            // terminal outcome in the coordinator, then take the
+            // publication linearization point. If a
+            // shared-integrity latch linearized first, the
+            // unpublished result is suppressed (terminal outcome
+            // unchanged) and the client receives typed
+            // shared-integrity failure below instead of the
+            // result. Publication here is the linearization
+            // point: a latch after this instant cannot retract
+            // a delivered result.
+            let _ = admission.settle_terminal(terminal_outcome);
+            let publication = admission.try_publish();
             // Packet 2 Phase 2 (Dot P1): the physical unit is
             // released only by the worker terminal ack. Engine
             // outcome / closed channel IS that ack. Outer timeout
@@ -1536,6 +1581,33 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 admission.acknowledge_terminal();
             }
             state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
+            // Fail closed: only an explicit Delivered decision
+            // authorizes sending the result. Suppressed,
+            // drain-aborted, abandoned, unsettled, or unknown
+            // records never deliver.
+            if !publication.is_delivered() {
+                let (detail, label) = match publication {
+                    q_capabilities::PublicationDecision::SuppressedUntrusted => {
+                        ("shared-integrity", "integrity.suppressed")
+                    }
+                    q_capabilities::PublicationDecision::DrainAborted => {
+                        ("draining", "drain.aborted")
+                    }
+                    _ => ("publication-blocked", "publication.blocked"),
+                };
+                let body = problems::body(
+                    "overload",
+                    Some(503),
+                    Some(detail),
+                    &[],
+                    &[],
+                    &ctx.request_id,
+                );
+                let mut response = problem_response(503, &body);
+                response.head_only = head;
+                response.headers.push(("retry-after".into(), "1".into()));
+                return (Ok(response), route_id, label);
+            }
 
             // client gone (connection dropped) → cancel invocation
             // SCHEMA-003: declared response bodies are validated at runtime.
@@ -2064,6 +2136,15 @@ impl Drop for CancelOnDrop<'_> {
                 .settle_terminal_as(self.owner, q_capabilities::TerminalOutcome::Cancelled)
                 .is_ok()
             {
+                // Phase 3: mirror the logical settlement into the
+                // coordinator so drain pending counts this
+                // invocation settled even while its physical unit
+                // awaits the worker ack. Delivery is abandoned:
+                // the caller is gone, nothing will publish.
+                if let Some((_, admission)) = &self.ack_waiter {
+                    let _ = admission.settle_terminal(q_capabilities::TerminalOutcome::Cancelled);
+                    admission.abandon_delivery();
+                }
                 let owner_idx = self.owner.identity.worker_index;
                 if let Some(engine) = self.state.engines.get(owner_idx) {
                     if let Ok(mut eng) = engine.lock() {

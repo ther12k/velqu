@@ -1,14 +1,15 @@
 //! Worker fleet reliability primitives (Packet 2 Phase 1, #1423).
 //!
 //! Spec: `docs/specs/worker-fleet-reliability.md` (D3 approved,
-//! Astra 99/98). Phase 1 lands the contract primitives only: the
+//! Astra 99/98). Phase 1 lands the contract primitives: the
 //! per-worker state machine, generation-fenced identity, terminal
-//! CAS settle-once, and invocation ownership binding. Admission over
-//! the eligible set, the physical reservation ledger, shutdown /
-//! shared-integrity latch, and replacement/backoff are Phases 2-4
-//! and deliberately NOT implemented here; nothing in this module
-//! changes serving admission behavior by itself. Phase 2 adds
-//! the atomic AdmissionCoordinator + physical ledger below.
+//! CAS settle-once, and invocation ownership binding. Phase 2 adds
+//! the atomic AdmissionCoordinator + physical ledger. Phase 3 adds
+//! bounded shutdown (B3: drain window, interrupt budget, forced
+//! logical settlement; physical units stay charged until the worker
+//! terminal ack) and the shared-integrity latch (B5/R1/R3: cause
+//! scope, publication suppression, scope-matched revalidation only,
+//! never automatic reopen). Replacement/backoff is Phase 4.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
@@ -427,11 +428,368 @@ impl LedgerSnapshot {
     }
 }
 
+/// Default drain window (spec D3/B3): 10s, configurable via
+/// [`DrainConfig`].
+pub const DEFAULT_DRAIN_WINDOW_MS: u64 = 10_000;
+/// Default interruption budget after the drain window (spec B3):
+/// logical settlement is forced at drain + interrupt expiry.
+pub const DEFAULT_INTERRUPT_BUDGET_MS: u64 = 2_000;
+
+/// Bounded-shutdown timing (spec B3). The drain deadline is fixed
+/// when drain begins: quarantine, latch, or a repeated shutdown
+/// signal never extends it. At drain expiry the interrupt phase
+/// arms; at drain + interrupt expiry every still-unsettled
+/// invocation is force-settled logically (`Cancelled`, counted
+/// aborted) while its physical unit stays charged until the
+/// worker terminal ack — a stuck handler cannot deadlock logical
+/// shutdown and its resources are never reclaimed early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainConfig {
+    pub drain_window_ms: u64,
+    pub interrupt_budget_ms: u64,
+}
+
+impl Default for DrainConfig {
+    fn default() -> Self {
+        DrainConfig {
+            drain_window_ms: DEFAULT_DRAIN_WINDOW_MS,
+            interrupt_budget_ms: DEFAULT_INTERRUPT_BUDGET_MS,
+        }
+    }
+}
+
+impl DrainConfig {
+    pub fn new(drain_window_ms: u64, interrupt_budget_ms: u64) -> Self {
+        DrainConfig {
+            drain_window_ms,
+            interrupt_budget_ms,
+        }
+    }
+
+    /// Drain + interrupt: the logical-settlement bound.
+    pub fn total_ms(self) -> u64 {
+        self.drain_window_ms
+            .saturating_add(self.interrupt_budget_ms)
+    }
+}
+
+/// Shutdown phase. `LogicalSettled` proves only logical
+/// settlement (`logical_pending == 0`); physical execution may
+/// still be detached and charged (spec B3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainPhase {
+    Serving,
+    Draining,
+    InterruptArmed,
+    LogicalSettled,
+}
+
+impl DrainPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DrainPhase::Serving => "serving",
+            DrainPhase::Draining => "draining",
+            DrainPhase::InterruptArmed => "interrupt-armed",
+            DrainPhase::LogicalSettled => "logical-settled",
+        }
+    }
+}
+
+/// Drain accounting snapshot. Completed = pending at drain begin
+/// and caller-settled without forcing; aborted = force-settled
+/// at expiry, queued work rejected by the drain/latch, or
+/// caller-abandoned. Normally-completed work is never counted
+/// aborted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainSnapshot {
+    pub phase: DrainPhase,
+    pub started_at_ms: Option<u64>,
+    pub drain_deadline_ms: Option<u64>,
+    pub logical_deadline_ms: Option<u64>,
+    pub logical_pending: u64,
+    pub physical_live: u64,
+    pub completed: u64,
+    pub aborted: u64,
+    /// Distinct generations with started, unacked work once the
+    /// interrupt phase has armed (operator signal, spec B3).
+    pub stuck_generations: u64,
+}
+
+/// Shared-integrity cause scope (spec R3/B5). Classification is by
+/// integrity scope, never by where first detected; a fault whose
+/// scope cannot be proven worker-local is `Unknown` and fails
+/// closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntegrityCauseScope {
+    ArtifactIdentity,
+    SharedRegistry,
+    OwnershipTracking,
+    HostBug,
+    Unknown,
+}
+
+impl IntegrityCauseScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IntegrityCauseScope::ArtifactIdentity => "artifact-identity",
+            IntegrityCauseScope::SharedRegistry => "shared-registry",
+            IntegrityCauseScope::OwnershipTracking => "ownership-tracking",
+            IntegrityCauseScope::HostBug => "host-bug",
+            IntegrityCauseScope::Unknown => "unknown",
+        }
+    }
+
+    /// Scopes no in-process proof can clear (spec B5 table):
+    /// reopening requires process restart on a fixed/patched
+    /// build (ownership, host) or proof the scope is worker-local
+    /// / the cause eliminated (unknown).
+    pub fn requires_restart(self) -> bool {
+        matches!(
+            self,
+            IntegrityCauseScope::OwnershipTracking
+                | IntegrityCauseScope::HostBug
+                | IntegrityCauseScope::Unknown
+        )
+    }
+}
+
+/// Trusted revalidation proof, matched to one cause scope (spec
+/// R3). Artifact/registry verification proves only that scope: an
+/// artifact proof can never clear an ownership, host, or unknown
+/// latch. The boolean fields are the operator-attested proof
+/// components the spec table requires; incomplete proof is
+/// rejected with the latch unchanged. This layer cannot verify
+/// the underlying artifact/registry itself — producing that
+/// evidence is the caller's trusted-revalidation path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevalidationProof {
+    ArtifactIdentity {
+        artifact_reverified: bool,
+        generations_replaced_self_checked: bool,
+    },
+    SharedRegistry {
+        registry_rebuilt_checksum_verified: bool,
+        cross_worker_consistency_verified: bool,
+        generations_replaced_self_checked: bool,
+    },
+    OwnershipTracking {
+        root_cause_fixed: bool,
+        ownership_audit_passed: bool,
+    },
+    HostBug {
+        patched_build_attested: bool,
+        regression_self_check_passed: bool,
+    },
+    Unknown,
+}
+
+impl RevalidationProof {
+    pub fn scope(self) -> IntegrityCauseScope {
+        match self {
+            RevalidationProof::ArtifactIdentity { .. } => IntegrityCauseScope::ArtifactIdentity,
+            RevalidationProof::SharedRegistry { .. } => IntegrityCauseScope::SharedRegistry,
+            RevalidationProof::OwnershipTracking { .. } => IntegrityCauseScope::OwnershipTracking,
+            RevalidationProof::HostBug { .. } => IntegrityCauseScope::HostBug,
+            RevalidationProof::Unknown => IntegrityCauseScope::Unknown,
+        }
+    }
+
+    fn is_complete(self) -> bool {
+        match self {
+            RevalidationProof::ArtifactIdentity {
+                artifact_reverified,
+                generations_replaced_self_checked,
+            } => artifact_reverified && generations_replaced_self_checked,
+            RevalidationProof::SharedRegistry {
+                registry_rebuilt_checksum_verified,
+                cross_worker_consistency_verified,
+                generations_replaced_self_checked,
+            } => {
+                registry_rebuilt_checksum_verified
+                    && cross_worker_consistency_verified
+                    && generations_replaced_self_checked
+            }
+            // Restart-required scopes are rejected before this is
+            // consulted; completeness never opens them in-process.
+            RevalidationProof::OwnershipTracking { .. }
+            | RevalidationProof::HostBug { .. }
+            | RevalidationProof::Unknown => false,
+        }
+    }
+}
+
+/// Why a revalidation attempt was rejected. The latch is
+/// unchanged in every case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevalidationError {
+    NotLatched,
+    OperatorAuthorizationRequired,
+    ScopeMismatch,
+    RequiresRestart,
+    IncompleteProof,
+}
+
+impl std::fmt::Display for RevalidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RevalidationError::NotLatched => "shared-integrity latch is not set",
+            RevalidationError::OperatorAuthorizationRequired => {
+                "revalidation requires operator authorization"
+            }
+            RevalidationError::ScopeMismatch => {
+                "revalidation proof scope does not match the latched cause scope"
+            }
+            RevalidationError::RequiresRestart => {
+                "latched cause scope cannot be cleared in-process; restart required"
+            }
+            RevalidationError::IncompleteProof => "revalidation proof is incomplete",
+        })
+    }
+}
+
+impl std::error::Error for RevalidationError {}
+
+/// Successful scope-matched revalidation. With multiple latched
+/// causes, clearing one leaves the fleet latched
+/// (`PartiallyCleared`); admission reopens only when the last
+/// cause clears, in the same linearization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevalidationOutcome {
+    Reopened { latch_duration_ms: u64 },
+    PartiallyCleared { remaining: Vec<IntegrityCauseScope> },
+}
+
+/// Latched shared-integrity record (spec B5): cause scope(s) +
+/// evidence + timestamp, and the affected-invocation accounting
+/// for operator reconciliation. Results published before the
+/// latch cannot be retracted and are not counted affected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntegrityLatchSnapshot {
+    pub causes: Vec<IntegrityCauseScope>,
+    pub evidence: String,
+    pub latched_at_ms: u64,
+    /// Invocations whose unpublished delivery the latch
+    /// suppressed as untrusted.
+    pub affected_unpublished: u64,
+    /// Queued invocations settled typed `SharedIntegrityFailure`.
+    pub queued_settled: u64,
+}
+
+/// Delivery state, recorded independently of the committed
+/// terminal outcome (spec R1). Suppression never rewrites the
+/// terminal outcome and a suppressed result is never resurrected
+/// by later revalidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryState {
+    Unpublished,
+    Delivered,
+    SuppressedUntrusted,
+    /// Caller gone / typed rejection instead of a result: no
+    /// publication will happen.
+    Abandoned,
+}
+
+impl DeliveryState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeliveryState::Unpublished => "unpublished",
+            DeliveryState::Delivered => "delivered",
+            DeliveryState::SuppressedUntrusted => "suppressed_untrusted",
+            DeliveryState::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// Result-publication linearization outcome (spec R1): whichever
+/// of publication / latch linearizes first wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationDecision {
+    Delivered,
+    SuppressedUntrusted,
+    /// Force-settled at drain expiry: the result must not be
+    /// delivered as a normal completion.
+    DrainAborted,
+    Abandoned,
+    /// No terminal outcome yet: nothing to publish.
+    NotSettled,
+    /// Record already cleaned up (acked + delivery final) or
+    /// never existed. Never a delivery authorization.
+    UnknownAdmission,
+}
+
+impl PublicationDecision {
+    pub fn is_delivered(self) -> bool {
+        matches!(self, PublicationDecision::Delivered)
+    }
+}
+
+/// One invocation's coordinator record snapshot: terminal outcome
+/// and delivery are separate facts (spec R1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvocationSnapshot {
+    pub admission_id: u64,
+    pub owner: InvocationOwner,
+    pub terminal: Option<TerminalOutcome>,
+    pub delivery: DeliveryState,
+    pub started: bool,
+    pub physical_acked: bool,
+    pub drain_forced: bool,
+}
+
+struct InvocationRecord {
+    owner: InvocationOwner,
+    terminal: Option<TerminalOutcome>,
+    delivery: DeliveryState,
+    started: bool,
+    physical_acked: bool,
+    drain_forced: bool,
+    pending_at_drain: bool,
+}
+
+struct LatchRecord {
+    causes: Vec<IntegrityCauseScope>,
+    evidence: String,
+    latched_at_ms: u64,
+    affected_unpublished: u64,
+    queued_settled: u64,
+}
+
+struct DrainRecord {
+    started_at_ms: u64,
+    drain_deadline_ms: u64,
+    logical_deadline_ms: u64,
+    phase: DrainPhase,
+    interrupt_armed: bool,
+    completed: u64,
+    aborted: u64,
+}
+
+/// How a terminal settlement counts against drain accounting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettleKind {
+    Completed,
+    Aborted,
+}
+
 struct CoordinatorInner {
     slots: Vec<std::sync::Arc<WorkerSlot>>,
     cursor: usize,
-    draining: bool,
-    shared_integrity_latched: bool,
+    drain_config: DrainConfig,
+    drain: Option<DrainRecord>,
+    integrity_latch: Option<LatchRecord>,
+    /// Per-admission terminal + delivery records, keyed by the
+    /// coordinator-unique admission id. A record is removed once
+    /// acked with a terminal outcome and a final delivery state;
+    /// retention is therefore bounded by live/reserved ledger
+    /// units plus acked invocations whose caller has not yet
+    /// published or abandoned delivery.
+    records: std::collections::HashMap<u64, InvocationRecord>,
+    delivered_count: u64,
+    suppressed_count: u64,
+    /// Monotonic epoch for the no-argument drain/latch entry
+    /// points; `*_at` variants take an injectable monotonic
+    /// millisecond clock for deterministic temporal tests.
+    epoch: std::time::Instant,
     live: u64,
     reserved: u64,
     bound: u64,
@@ -464,6 +822,163 @@ impl CoordinatorInner {
     fn states(&self) -> Vec<WorkerState> {
         self.slots.iter().map(|s| s.state()).collect()
     }
+
+    fn draining(&self) -> bool {
+        self.drain.is_some()
+    }
+
+    fn latched(&self) -> bool {
+        self.integrity_latch.is_some()
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn logical_pending(&self) -> u64 {
+        self.records
+            .values()
+            .filter(|r| r.terminal.is_none())
+            .count() as u64
+    }
+
+    fn drain_snapshot(&self) -> DrainSnapshot {
+        let stuck_generations = match &self.drain {
+            Some(d) if d.interrupt_armed => {
+                let mut gens: Vec<WorkerIdentity> = self
+                    .records
+                    .values()
+                    .filter(|r| r.started && !r.physical_acked)
+                    .map(|r| r.owner.identity)
+                    .collect();
+                gens.sort();
+                gens.dedup();
+                gens.len() as u64
+            }
+            _ => 0,
+        };
+        DrainSnapshot {
+            phase: self.drain.as_ref().map_or(DrainPhase::Serving, |d| d.phase),
+            started_at_ms: self.drain.as_ref().map(|d| d.started_at_ms),
+            drain_deadline_ms: self.drain.as_ref().map(|d| d.drain_deadline_ms),
+            logical_deadline_ms: self.drain.as_ref().map(|d| d.logical_deadline_ms),
+            logical_pending: self.logical_pending(),
+            physical_live: self.live,
+            completed: self.drain.as_ref().map_or(0, |d| d.completed),
+            aborted: self.drain.as_ref().map_or(0, |d| d.aborted),
+            stuck_generations,
+        }
+    }
+
+    /// Begin drain exactly once. The deadline is fixed here and
+    /// never extended — by quarantine, latch, or a repeated
+    /// shutdown signal. Shutdown dominates every non-Stopped
+    /// worker (recovery abandoned). With nothing pending, logical
+    /// drain is already settled.
+    fn begin_drain_locked(&mut self, now_ms: u64) -> DrainSnapshot {
+        if self.drain.is_some() {
+            return self.drain_snapshot();
+        }
+        for record in self.records.values_mut() {
+            record.pending_at_drain = record.terminal.is_none();
+        }
+        self.drain = Some(DrainRecord {
+            started_at_ms: now_ms,
+            drain_deadline_ms: now_ms.saturating_add(self.drain_config.drain_window_ms),
+            logical_deadline_ms: now_ms.saturating_add(self.drain_config.total_ms()),
+            phase: DrainPhase::Draining,
+            interrupt_armed: false,
+            completed: 0,
+            aborted: 0,
+        });
+        for slot in &self.slots {
+            if slot.state() != WorkerState::Stopped {
+                let _ = slot.apply(WorkerEvent::ShutdownSignal);
+            }
+        }
+        self.maybe_settle_drain_locked();
+        self.drain_snapshot()
+    }
+
+    /// Logical drain settled: every invocation terminal. Workers
+    /// move Draining -> Stopped even if physical work is still
+    /// detached and charged (spec B3: physical termination is
+    /// not guaranteed by drain).
+    fn maybe_settle_drain_locked(&mut self) {
+        let settled = matches!(&self.drain, Some(d) if d.phase != DrainPhase::LogicalSettled)
+            && self.logical_pending() == 0;
+        if settled {
+            if let Some(d) = &mut self.drain {
+                d.phase = DrainPhase::LogicalSettled;
+            }
+            for slot in &self.slots {
+                if slot.state() == WorkerState::Draining {
+                    let _ = slot.apply(WorkerEvent::DrainSettled);
+                }
+            }
+        }
+    }
+
+    /// Settle one record's terminal outcome exactly once; the
+    /// linearized outcome is immutable (spec P1.7). Returns
+    /// `None` for an unknown/cleaned-up admission.
+    fn settle_record_locked(
+        &mut self,
+        admission_id: u64,
+        outcome: TerminalOutcome,
+        kind: SettleKind,
+    ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
+        let record = self.records.get_mut(&admission_id)?;
+        if let Some(existing) = record.terminal {
+            return Some(Err(existing));
+        }
+        record.terminal = Some(outcome);
+        let pending_at_drain = record.pending_at_drain;
+        if pending_at_drain {
+            if let Some(d) = &mut self.drain {
+                match kind {
+                    SettleKind::Completed => d.completed = d.completed.saturating_add(1),
+                    SettleKind::Aborted => d.aborted = d.aborted.saturating_add(1),
+                }
+            }
+        }
+        self.cleanup_record_locked(admission_id);
+        self.maybe_settle_drain_locked();
+        Some(Ok(outcome))
+    }
+
+    fn cleanup_record_locked(&mut self, admission_id: u64) {
+        let done = self.records.get(&admission_id).is_some_and(|r| {
+            r.physical_acked && r.terminal.is_some() && r.delivery != DeliveryState::Unpublished
+        });
+        if done {
+            self.records.remove(&admission_id);
+        }
+    }
+
+    /// Transition delivery Unpublished -> Abandoned (caller gone
+    /// or typed rejection replaces the result). Delivered and
+    /// suppressed states are final and never rewritten.
+    fn abandon_delivery_locked(&mut self, admission_id: u64) {
+        if let Some(record) = self.records.get_mut(&admission_id) {
+            if record.delivery == DeliveryState::Unpublished {
+                record.delivery = DeliveryState::Abandoned;
+            }
+        }
+        self.cleanup_record_locked(admission_id);
+    }
+
+    fn latch_snapshot(&self) -> Option<IntegrityLatchSnapshot> {
+        self.integrity_latch
+            .as_ref()
+            .map(|l| IntegrityLatchSnapshot {
+                causes: l.causes.clone(),
+                evidence: l.evidence.clone(),
+                latched_at_ms: l.latched_at_ms,
+                affected_unpublished: l.affected_unpublished,
+                queued_settled: l.queued_settled,
+            })
+    }
 }
 
 /// Atomic admission coordinator (Packet 2 Phase 2, spec B2).
@@ -484,6 +999,12 @@ impl AdmissionCoordinator {
     /// workers with aggregate physical bound `bound`. A zero bound
     /// admits nothing (fail-closed, physical-capacity).
     pub fn new(worker_count: usize, bound: u64) -> Self {
+        Self::with_drain_config(worker_count, bound, DrainConfig::default())
+    }
+
+    /// As `new`, with a configurable bounded-shutdown window
+    /// (spec B3: drain default 10s, interrupt default 2s).
+    pub fn with_drain_config(worker_count: usize, bound: u64, drain_config: DrainConfig) -> Self {
         let slots = (0..worker_count)
             .map(|i| {
                 let slot = WorkerSlot::new(i);
@@ -495,8 +1016,13 @@ impl AdmissionCoordinator {
             inner: std::sync::Arc::new(Mutex::new(CoordinatorInner {
                 slots,
                 cursor: 0,
-                draining: false,
-                shared_integrity_latched: false,
+                drain_config,
+                drain: None,
+                integrity_latch: None,
+                records: std::collections::HashMap::new(),
+                delivered_count: 0,
+                suppressed_count: 0,
+                epoch: std::time::Instant::now(),
                 live: 0,
                 reserved: 0,
                 bound,
@@ -505,6 +1031,10 @@ impl AdmissionCoordinator {
                 next_admission_id: 1,
             })),
         }
+    }
+
+    pub fn drain_config(&self) -> DrainConfig {
+        self.inner.lock().unwrap().drain_config
     }
 
     pub fn identity(&self, idx: usize) -> Option<WorkerIdentity> {
@@ -519,7 +1049,7 @@ impl AdmissionCoordinator {
 
     pub fn gates(&self) -> FleetGateSnapshot {
         let g = self.inner.lock().unwrap();
-        fleet_gates(g.states(), g.draining, g.shared_integrity_latched)
+        fleet_gates(g.states(), g.draining(), g.latched())
     }
 
     pub fn ledger(&self) -> LedgerSnapshot {
@@ -546,6 +1076,26 @@ impl AdmissionCoordinator {
         let mut g = self.inner.lock().unwrap();
         if g.pending_terminal_acks.remove(&admission_id).is_some() {
             g.live = g.live.saturating_sub(1);
+            if let Some(record) = g.records.get_mut(&admission_id) {
+                record.physical_acked = true;
+            }
+            // Caller already gone (delivery abandoned) and no
+            // terminal outcome recorded: the ack completes the
+            // logical settlement as Cancelled. An ack alone never
+            // invents an outcome for a caller still present.
+            let abandoned_unsettled = g
+                .records
+                .get(&admission_id)
+                .is_some_and(|r| r.delivery == DeliveryState::Abandoned && r.terminal.is_none());
+            if abandoned_unsettled {
+                let _ = g.settle_record_locked(
+                    admission_id,
+                    TerminalOutcome::Cancelled,
+                    SettleKind::Aborted,
+                );
+            }
+            g.cleanup_record_locked(admission_id);
+            g.maybe_settle_drain_locked();
             true
         } else {
             false
@@ -558,8 +1108,22 @@ impl AdmissionCoordinator {
         idx: usize,
         event: WorkerEvent,
     ) -> Result<(WorkerIdentity, WorkerState), IllegalTransition> {
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        if g.slots.get(idx).is_none() {
+            return Err(IllegalTransition {
+                from: WorkerState::Stopped,
+                event,
+            });
+        }
+        if event == WorkerEvent::ShutdownSignal {
+            // Shutdown is fleet-wide (spec precedence): it begins
+            // the bounded drain for every worker, never just one
+            // slot, and never extends an existing deadline.
+            let now = g.now_ms();
+            g.begin_drain_locked(now);
+        }
         match g.slots.get(idx) {
+            Some(slot) if event == WorkerEvent::ShutdownSignal => Ok(slot.snapshot()),
             Some(slot) => slot.apply(event),
             None => Err(IllegalTransition {
                 from: WorkerState::Stopped,
@@ -580,12 +1144,319 @@ impl AdmissionCoordinator {
         Some(slot.state())
     }
 
-    pub fn set_draining(&self, draining: bool) {
-        self.inner.lock().unwrap().draining = draining;
+    /// Begin bounded shutdown (spec B3). First call fixes the
+    /// drain + interrupt deadlines; later calls return the
+    /// existing snapshot and never extend them. Drain never
+    /// reopens admission. There is deliberately no
+    /// `set_draining(false)` / latch-clear setter: reopening
+    /// paths are scope-matched revalidation (latch) or process
+    /// restart (drain).
+    pub fn begin_drain(&self) -> DrainSnapshot {
+        let mut g = self.inner.lock().unwrap();
+        let now = g.now_ms();
+        g.begin_drain_locked(now)
     }
 
-    pub fn set_shared_integrity_latched(&self, latched: bool) {
-        self.inner.lock().unwrap().shared_integrity_latched = latched;
+    /// `begin_drain` on an injectable monotonic millisecond
+    /// clock (deterministic temporal tests, spec acceptance
+    /// matrix).
+    pub fn begin_drain_at(&self, now_ms: u64) -> DrainSnapshot {
+        self.inner.lock().unwrap().begin_drain_locked(now_ms)
+    }
+
+    /// Advance the drain state machine to `now_ms`: arm the
+    /// interrupt phase at drain expiry; at drain + interrupt
+    /// expiry force-settle every unsettled invocation logically
+    /// (`Cancelled`, counted aborted, delivery blocked as
+    /// `DrainAborted`). Physical units of stuck work stay
+    /// charged until their worker terminal ack.
+    pub fn poll_drain_at(&self, now_ms: u64) -> DrainSnapshot {
+        let mut g = self.inner.lock().unwrap();
+        let (drain_deadline, logical_deadline, settled) = match &g.drain {
+            None => return g.drain_snapshot(),
+            Some(d) => (
+                d.drain_deadline_ms,
+                d.logical_deadline_ms,
+                d.phase == DrainPhase::LogicalSettled,
+            ),
+        };
+        if settled {
+            return g.drain_snapshot();
+        }
+        if now_ms >= logical_deadline {
+            if let Some(d) = &mut g.drain {
+                d.interrupt_armed = true;
+            }
+            let stuck: Vec<u64> = g
+                .records
+                .iter()
+                .filter(|(_, r)| r.terminal.is_none())
+                .map(|(id, _)| *id)
+                .collect();
+            for id in stuck {
+                if let Some(record) = g.records.get_mut(&id) {
+                    record.drain_forced = true;
+                }
+                let _ = g.settle_record_locked(id, TerminalOutcome::Cancelled, SettleKind::Aborted);
+            }
+            g.maybe_settle_drain_locked();
+        } else if now_ms >= drain_deadline {
+            if let Some(d) = &mut g.drain {
+                d.phase = DrainPhase::InterruptArmed;
+                d.interrupt_armed = true;
+            }
+        }
+        g.drain_snapshot()
+    }
+
+    pub fn poll_drain(&self) -> DrainSnapshot {
+        let now = self.inner.lock().unwrap().now_ms();
+        self.poll_drain_at(now)
+    }
+
+    pub fn drain_snapshot(&self) -> DrainSnapshot {
+        self.inner.lock().unwrap().drain_snapshot()
+    }
+
+    /// Latch the fleet for a shared-integrity failure (spec
+    /// B5). Admission rejects `shared-integrity` (highest
+    /// precedence) from this linearization; queued invocations
+    /// settle typed `SharedIntegrityFailure`; every unpublished
+    /// delivery is suppressed as untrusted without rewriting
+    /// its committed terminal outcome (R1); already-published
+    /// results stand. Worker recovery does not clear the latch.
+    /// A second latch adds its cause scope: every latched cause
+    /// must clear before admission reopens.
+    pub fn latch_shared_integrity(
+        &self,
+        cause: IntegrityCauseScope,
+        evidence: impl Into<String>,
+    ) -> IntegrityLatchSnapshot {
+        let now = self.inner.lock().unwrap().now_ms();
+        self.latch_shared_integrity_at(cause, evidence, now)
+    }
+
+    pub fn latch_shared_integrity_at(
+        &self,
+        cause: IntegrityCauseScope,
+        evidence: impl Into<String>,
+        now_ms: u64,
+    ) -> IntegrityLatchSnapshot {
+        let mut g = self.inner.lock().unwrap();
+        let mut evidence = evidence.into();
+        while evidence.len() > 1024 {
+            evidence.pop();
+        }
+        match &mut g.integrity_latch {
+            None => {
+                g.integrity_latch = Some(LatchRecord {
+                    causes: vec![cause],
+                    evidence,
+                    latched_at_ms: now_ms,
+                    affected_unpublished: 0,
+                    queued_settled: 0,
+                });
+            }
+            Some(latch) => {
+                if !latch.causes.contains(&cause) {
+                    latch.causes.push(cause);
+                }
+                if !evidence.is_empty() && latch.evidence.len() < 1024 {
+                    if !latch.evidence.is_empty() {
+                        latch.evidence.push_str("; ");
+                    }
+                    latch.evidence.push_str(&evidence);
+                    while latch.evidence.len() > 1024 {
+                        latch.evidence.pop();
+                    }
+                }
+            }
+        }
+        // Queued (admitted, not started) settle typed; started
+        // work keeps its eventual terminal outcome but its
+        // unpublished delivery is suppressed either way.
+        let queued: Vec<u64> = g
+            .records
+            .iter()
+            .filter(|(_, r)| !r.started && r.terminal.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        let mut queued_settled = 0u64;
+        for id in queued {
+            if matches!(
+                g.settle_record_locked(
+                    id,
+                    TerminalOutcome::SharedIntegrityFailure,
+                    SettleKind::Aborted,
+                ),
+                Some(Ok(_))
+            ) {
+                queued_settled = queued_settled.saturating_add(1);
+            }
+        }
+        let mut affected = 0u64;
+        for record in g.records.values_mut() {
+            if record.delivery == DeliveryState::Unpublished {
+                record.delivery = DeliveryState::SuppressedUntrusted;
+                affected = affected.saturating_add(1);
+            }
+        }
+        g.suppressed_count = g.suppressed_count.saturating_add(affected);
+        if let Some(latch) = &mut g.integrity_latch {
+            latch.queued_settled = latch.queued_settled.saturating_add(queued_settled);
+            latch.affected_unpublished = latch.affected_unpublished.saturating_add(affected);
+        }
+        // Suppression may complete records already acked+settled.
+        let ids: Vec<u64> = g.records.keys().copied().collect();
+        for id in ids {
+            g.cleanup_record_locked(id);
+        }
+        g.latch_snapshot().expect("latch just set")
+    }
+
+    pub fn integrity_latch(&self) -> Option<IntegrityLatchSnapshot> {
+        self.inner.lock().unwrap().latch_snapshot()
+    }
+
+    pub fn is_shared_integrity_latched(&self) -> bool {
+        self.inner.lock().unwrap().latched()
+    }
+
+    /// Scope-matched trusted revalidation (spec R3/B5): the
+    /// ONLY in-process reopen path. Mismatched, incomplete, or
+    /// unauthorized proof is rejected with the latch unchanged;
+    /// ownership/host/unknown scopes cannot clear in-process at
+    /// all. Clearing the last cause reopens admission in this
+    /// same linearization — no admission binds against a
+    /// half-cleared latch, and suppressed results stay
+    /// suppressed.
+    pub fn revalidate_shared_integrity(
+        &self,
+        proof: RevalidationProof,
+        operator_authorized: bool,
+    ) -> Result<RevalidationOutcome, RevalidationError> {
+        let now = self.inner.lock().unwrap().now_ms();
+        self.revalidate_shared_integrity_at(proof, operator_authorized, now)
+    }
+
+    pub fn revalidate_shared_integrity_at(
+        &self,
+        proof: RevalidationProof,
+        operator_authorized: bool,
+        now_ms: u64,
+    ) -> Result<RevalidationOutcome, RevalidationError> {
+        let mut g = self.inner.lock().unwrap();
+        let latch = g
+            .integrity_latch
+            .as_ref()
+            .ok_or(RevalidationError::NotLatched)?;
+        if !operator_authorized {
+            return Err(RevalidationError::OperatorAuthorizationRequired);
+        }
+        if !latch.causes.contains(&proof.scope()) {
+            return Err(RevalidationError::ScopeMismatch);
+        }
+        if proof.scope().requires_restart() {
+            return Err(RevalidationError::RequiresRestart);
+        }
+        if !proof.is_complete() {
+            return Err(RevalidationError::IncompleteProof);
+        }
+        let latch = g.integrity_latch.as_mut().expect("checked above");
+        latch.causes.retain(|c| *c != proof.scope());
+        if latch.causes.is_empty() {
+            let duration = now_ms.saturating_sub(latch.latched_at_ms);
+            g.integrity_latch = None;
+            Ok(RevalidationOutcome::Reopened {
+                latch_duration_ms: duration,
+            })
+        } else {
+            Ok(RevalidationOutcome::PartiallyCleared {
+                remaining: latch.causes.clone(),
+            })
+        }
+    }
+
+    /// Record the terminal outcome for one admission (spec
+    /// P1.7/R1): exactly one linearizes, later attempts observe
+    /// it. `None` if the record is already cleaned up.
+    pub fn settle_terminal(
+        &self,
+        admission_id: u64,
+        outcome: TerminalOutcome,
+    ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
+        self.inner.lock().unwrap().settle_record_locked(
+            admission_id,
+            outcome,
+            SettleKind::Completed,
+        )
+    }
+
+    /// Publication linearization point (spec R1): deliver only
+    /// if no latch linearized first and the invocation was not
+    /// drain-forced. The committed terminal outcome is never
+    /// rewritten by suppression.
+    pub fn try_publish(&self, admission_id: u64) -> PublicationDecision {
+        let mut g = self.inner.lock().unwrap();
+        let latched = g.latched();
+        let mut count_delivered = false;
+        let mut count_suppressed = false;
+        let decision = match g.records.get_mut(&admission_id) {
+            None => return PublicationDecision::UnknownAdmission,
+            Some(record) => match record.delivery {
+                DeliveryState::Delivered => PublicationDecision::Delivered,
+                DeliveryState::SuppressedUntrusted => PublicationDecision::SuppressedUntrusted,
+                DeliveryState::Abandoned => PublicationDecision::Abandoned,
+                DeliveryState::Unpublished => {
+                    if record.terminal.is_none() {
+                        PublicationDecision::NotSettled
+                    } else if record.drain_forced {
+                        record.delivery = DeliveryState::Abandoned;
+                        PublicationDecision::DrainAborted
+                    } else if latched {
+                        // Defensive: latch normally suppresses
+                        // proactively; a record created before the
+                        // latch but somehow still unpublished is
+                        // suppressed here, never delivered.
+                        record.delivery = DeliveryState::SuppressedUntrusted;
+                        count_suppressed = true;
+                        PublicationDecision::SuppressedUntrusted
+                    } else {
+                        record.delivery = DeliveryState::Delivered;
+                        count_delivered = true;
+                        PublicationDecision::Delivered
+                    }
+                }
+            },
+        };
+        if count_delivered {
+            g.delivered_count = g.delivered_count.saturating_add(1);
+        }
+        if count_suppressed {
+            g.suppressed_count = g.suppressed_count.saturating_add(1);
+        }
+        g.cleanup_record_locked(admission_id);
+        decision
+    }
+
+    pub fn invocation_snapshot(&self, admission_id: u64) -> Option<InvocationSnapshot> {
+        let g = self.inner.lock().unwrap();
+        g.records.get(&admission_id).map(|r| InvocationSnapshot {
+            admission_id,
+            owner: r.owner,
+            terminal: r.terminal,
+            delivery: r.delivery,
+            started: r.started,
+            physical_acked: r.physical_acked,
+            drain_forced: r.drain_forced,
+        })
+    }
+
+    /// Delivery accounting (spec metrics): delivered vs
+    /// suppressed_untrusted, counted at the transition.
+    pub fn delivery_counts(&self) -> (u64, u64) {
+        let g = self.inner.lock().unwrap();
+        (g.delivered_count, g.suppressed_count)
     }
 
     /// Apply externally-observed gate signals (engine poison
@@ -600,7 +1471,7 @@ impl AdmissionCoordinator {
     /// A poison/drain flip that happens after sampling is
     /// therefore NOT guaranteed visible to this decision (it is
     /// observed by the next sync/admission/start, and drain
-    /// additionally latches via `set_draining` from the shutdown
+    /// additionally latches via `begin_drain` from the shutdown
     /// task). What IS guaranteed: a flip present in the sampled
     /// snapshot can never slip between sync and decision.
     fn apply_gates_locked(g: &mut CoordinatorInner, draining: bool, quarantined: &[bool]) {
@@ -612,7 +1483,8 @@ impl AdmissionCoordinator {
             }
         }
         if draining {
-            g.draining = true;
+            let now = g.now_ms();
+            g.begin_drain_locked(now);
         }
     }
 
@@ -655,9 +1527,9 @@ impl AdmissionCoordinator {
             .filter(|(_, s)| s.is_admission_eligible())
             .map(|(i, _)| i)
             .collect();
-        let rejection = if g.shared_integrity_latched {
+        let rejection = if g.latched() {
             Some(AdmissionRejection::SharedIntegrity)
-        } else if g.draining {
+        } else if g.draining() {
             Some(AdmissionRejection::Draining)
         } else if eligible.is_empty() {
             // Zero eligible: worker-state reason wins even when the
@@ -702,6 +1574,18 @@ impl AdmissionCoordinator {
             identity: g.slots[chosen].identity(),
             invocation_id,
         };
+        g.records.insert(
+            admission_id,
+            InvocationRecord {
+                owner,
+                terminal: None,
+                delivery: DeliveryState::Unpublished,
+                started: false,
+                physical_acked: false,
+                drain_forced: false,
+                pending_at_drain: false,
+            },
+        );
         Ok(Admission {
             admission_id,
             owner,
@@ -775,7 +1659,7 @@ impl Admission {
     /// applied and the Queued -> Running decision taken
     /// atomically, so no flip present in the snapshot can
     /// interleave between sync and start. Linearization contract vs shutdown:
-    /// either this lock acquisition precedes `set_draining`
+    /// either this lock acquisition precedes `begin_drain`
     /// (start succeeds; the invocation is in-flight work the
     /// drain then waits on) or it follows it (typed Draining,
     /// reservation unwound, never dispatched). No third
@@ -796,9 +1680,9 @@ impl Admission {
             .get(self.owner.identity.worker_index)
             .map(|slot| slot.snapshot())
             .unwrap_or((self.owner.identity, WorkerState::Stopped));
-        let rejection = if g.shared_integrity_latched {
+        let rejection = if g.latched() {
             Some(AdmissionRejection::SharedIntegrity)
-        } else if g.draining {
+        } else if g.draining() {
             Some(AdmissionRejection::Draining)
         } else if identity != self.owner.identity || !state.is_admission_eligible() {
             Some(AdmissionRejection::WorkerIneligible)
@@ -809,10 +1693,28 @@ impl Admission {
             g.reserved = g.reserved.saturating_sub(1);
             g.rejections[reason.index()] += 1;
             *phase = AdmissionPhase::Released;
+            // Queued work settles typed exactly once and never
+            // re-dispatches. A latch may already have settled it
+            // SharedIntegrityFailure; that outcome stands.
+            let outcome = match reason {
+                AdmissionRejection::SharedIntegrity => TerminalOutcome::SharedIntegrityFailure,
+                AdmissionRejection::WorkerIneligible => TerminalOutcome::WorkerUnavailable,
+                _ => TerminalOutcome::Cancelled,
+            };
+            if let Some(record) = g.records.get_mut(&self.admission_id) {
+                record.physical_acked = true;
+            }
+            let _ = g.settle_record_locked(self.admission_id, outcome, SettleKind::Aborted);
+            g.abandon_delivery_locked(self.admission_id);
+            g.cleanup_record_locked(self.admission_id);
+            g.maybe_settle_drain_locked();
             return Err(reason);
         }
         g.reserved = g.reserved.saturating_sub(1);
         g.live += 1;
+        if let Some(record) = g.records.get_mut(&self.admission_id) {
+            record.started = true;
+        }
         *phase = AdmissionPhase::Live;
         Ok(())
     }
@@ -828,6 +1730,19 @@ impl Admission {
             AdmissionPhase::Reserved => {
                 g.reserved = g.reserved.saturating_sub(1);
                 *phase = AdmissionPhase::Released;
+                // Never reached a worker: logical settlement is
+                // Cancelled, no result will be published.
+                if let Some(record) = g.records.get_mut(&self.admission_id) {
+                    record.physical_acked = true;
+                }
+                let _ = g.settle_record_locked(
+                    self.admission_id,
+                    TerminalOutcome::Cancelled,
+                    SettleKind::Aborted,
+                );
+                g.abandon_delivery_locked(self.admission_id);
+                g.cleanup_record_locked(self.admission_id);
+                g.maybe_settle_drain_locked();
             }
             AdmissionPhase::Live => {
                 g.pending_terminal_acks
@@ -838,6 +1753,51 @@ impl Admission {
         }
     }
 
+    /// Record the terminal outcome (spec P1.7): exactly one
+    /// linearizes; a later attempt observes it. Call before
+    /// `try_publish`.
+    pub fn settle_terminal(
+        &self,
+        outcome: TerminalOutcome,
+    ) -> Option<Result<TerminalOutcome, TerminalOutcome>> {
+        self.inner.lock().unwrap().settle_record_locked(
+            self.admission_id,
+            outcome,
+            SettleKind::Completed,
+        )
+    }
+
+    /// Publication linearization point (spec R1): `Delivered`
+    /// only if no shared-integrity latch linearized first and
+    /// the invocation was not drain-forced. Suppression never
+    /// rewrites the committed terminal outcome.
+    pub fn try_publish(&self) -> PublicationDecision {
+        // Delegate through a coordinator view over the same
+        // inner state so admission- and coordinator-level
+        // publication share one linearization.
+        AdmissionCoordinator {
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+        .try_publish(self.admission_id)
+    }
+
+    /// No result will be published (caller gone): finalizes
+    /// delivery as Abandoned unless already delivered or
+    /// suppressed. Does not settle the terminal outcome.
+    pub fn abandon_delivery(&self) {
+        self.inner
+            .lock()
+            .unwrap()
+            .abandon_delivery_locked(self.admission_id);
+    }
+
+    pub fn snapshot(&self) -> Option<InvocationSnapshot> {
+        AdmissionCoordinator {
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+        .invocation_snapshot(self.admission_id)
+    }
+
     /// Worker terminal ack: the worker has finished cleanup for
     /// this invocation, so its physical unit is released exactly
     /// once, from whichever phase the ack finds it. Safe to call
@@ -845,6 +1805,7 @@ impl Admission {
     pub fn acknowledge_terminal(&self) {
         let mut phase = self.phase.lock().unwrap();
         let mut g = self.inner.lock().unwrap();
+        let never_started = *phase == AdmissionPhase::Reserved;
         match *phase {
             AdmissionPhase::Reserved => {
                 g.reserved = g.reserved.saturating_sub(1);
@@ -860,6 +1821,36 @@ impl Admission {
             AdmissionPhase::Released => return,
         }
         *phase = AdmissionPhase::Released;
+        if let Some(record) = g.records.get_mut(&self.admission_id) {
+            record.physical_acked = true;
+        }
+        if never_started {
+            // Acked before dispatch (e.g. ownership tracking
+            // failed closed): settle Cancelled, publish nothing.
+            let _ = g.settle_record_locked(
+                self.admission_id,
+                TerminalOutcome::Cancelled,
+                SettleKind::Aborted,
+            );
+            g.abandon_delivery_locked(self.admission_id);
+        } else {
+            // Caller gone + worker ack: complete the logical
+            // settlement. Caller present: ack invents no outcome;
+            // settle + publish/abandon remains its contract.
+            let abandoned_unsettled = g
+                .records
+                .get(&self.admission_id)
+                .is_some_and(|r| r.delivery == DeliveryState::Abandoned && r.terminal.is_none());
+            if abandoned_unsettled {
+                let _ = g.settle_record_locked(
+                    self.admission_id,
+                    TerminalOutcome::Cancelled,
+                    SettleKind::Aborted,
+                );
+            }
+        }
+        g.cleanup_record_locked(self.admission_id);
+        g.maybe_settle_drain_locked();
     }
 
     /// Alias kept for call sites that already hold the worker
@@ -871,10 +1862,46 @@ impl Admission {
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        // Never-started: release the reservation. Live: the
-        // worker may still be cleaning up, so hold the unit in
-        // the pending-ack registry until its terminal ack.
-        self.detach_awaiting_terminal_ack();
+        // Caller gone. Never-started: release the reservation.
+        // Live: hold the physical unit in the pending-ack
+        // registry until the worker terminal ack, but settle
+        // logically now (Cancelled, delivery Abandoned) so a
+        // stuck worker cannot block logical drain settlement.
+        // A committed terminal outcome / delivered / suppressed
+        // delivery is never rewritten.
+        let mut phase = self.phase.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        match *phase {
+            AdmissionPhase::Reserved => {
+                g.reserved = g.reserved.saturating_sub(1);
+                *phase = AdmissionPhase::Released;
+                if let Some(record) = g.records.get_mut(&self.admission_id) {
+                    record.physical_acked = true;
+                }
+                let _ = g.settle_record_locked(
+                    self.admission_id,
+                    TerminalOutcome::Cancelled,
+                    SettleKind::Aborted,
+                );
+                g.abandon_delivery_locked(self.admission_id);
+            }
+            AdmissionPhase::Live | AdmissionPhase::AwaitingAck => {
+                if *phase == AdmissionPhase::Live {
+                    g.pending_terminal_acks
+                        .insert(self.admission_id, self.owner);
+                    *phase = AdmissionPhase::AwaitingAck;
+                }
+                let _ = g.settle_record_locked(
+                    self.admission_id,
+                    TerminalOutcome::Cancelled,
+                    SettleKind::Aborted,
+                );
+                g.abandon_delivery_locked(self.admission_id);
+            }
+            AdmissionPhase::Released => {}
+        }
+        g.cleanup_record_locked(self.admission_id);
+        g.maybe_settle_drain_locked();
     }
 }
 
@@ -1149,9 +2176,9 @@ mod tests {
         let c = AdmissionCoordinator::new(1, 0);
         assert_eq!(c.admit(1).err(), Some(R::PhysicalCapacity));
         // Draining beats physical-capacity; latch beats draining.
-        c.set_draining(true);
+        c.begin_drain();
         assert_eq!(c.admit(2).err(), Some(R::Draining));
-        c.set_shared_integrity_latched(true);
+        c.latch_shared_integrity(IntegrityCauseScope::Unknown, "test latch");
         assert_eq!(c.admit(3).err(), Some(R::SharedIntegrity));
         assert_eq!(c.rejection_count(R::PhysicalCapacity), 1);
         assert_eq!(c.rejection_count(R::SharedIntegrity), 1);
@@ -1429,7 +2456,7 @@ mod tests {
         // new work into a draining fleet.
         let c = AdmissionCoordinator::new(2, 1);
         let a = c.admit(1).unwrap();
-        c.set_draining(true);
+        c.begin_drain();
         assert_eq!(a.start(), Err(AdmissionRejection::Draining));
         assert_eq!(c.ledger().committed(), 0, "reservation unwound");
         assert_eq!(c.rejection_count(AdmissionRejection::Draining), 1);
@@ -1480,7 +2507,7 @@ mod tests {
             let (c2, b2) = (c.clone(), barrier.clone());
             let drain = std::thread::spawn(move || {
                 b2.wait();
-                c2.set_draining(true);
+                c2.begin_drain();
             });
             barrier.wait();
             let outcome = a.start();
@@ -1500,5 +2527,439 @@ mod tests {
             }
             assert!(!c.gates().fleet_ready, "drain latched either way");
         }
+    }
+    #[test]
+    fn stuck_handler_bounded_drain() {
+        // Spec B3: drain 10s (default) -> interrupt 2s -> forced
+        // logical settlement. Physical unit stays charged until
+        // the worker ack; resources are never reclaimed early.
+        assert_eq!(DrainConfig::default().drain_window_ms, 10_000);
+        assert_eq!(DrainConfig::default().interrupt_budget_ms, 2_000);
+        let c = AdmissionCoordinator::new(2, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        let snap = c.begin_drain_at(1_000);
+        assert_eq!(snap.phase, DrainPhase::Draining);
+        assert_eq!(snap.drain_deadline_ms, Some(11_000));
+        assert_eq!(snap.logical_deadline_ms, Some(13_000));
+        assert_eq!(snap.logical_pending, 1);
+        assert_eq!(c.admit(2).err(), Some(AdmissionRejection::Draining));
+        // Inside the window and inside the interrupt budget the
+        // stuck handler is still logically pending.
+        assert_eq!(c.poll_drain_at(10_999).phase, DrainPhase::Draining);
+        let snap = c.poll_drain_at(11_000);
+        assert_eq!(snap.phase, DrainPhase::InterruptArmed);
+        assert_eq!(snap.stuck_generations, 1);
+        assert_eq!(snap.logical_pending, 1);
+        assert_eq!(c.poll_drain_at(12_999).logical_pending, 1);
+        // Expiry forces exactly one logical terminal outcome.
+        let snap = c.poll_drain_at(13_000);
+        assert_eq!(snap.phase, DrainPhase::LogicalSettled);
+        assert_eq!(snap.logical_pending, 0);
+        assert_eq!((snap.completed, snap.aborted), (0, 1));
+        assert_eq!(snap.physical_live, 1, "detached work still charged");
+        assert_eq!(c.ledger().live, 1);
+        let record = a.snapshot().unwrap();
+        assert_eq!(record.terminal, Some(TerminalOutcome::Cancelled));
+        assert!(record.drain_forced);
+        // Late handler completion cannot overturn the forced
+        // outcome, and its result is not delivered.
+        assert_eq!(
+            a.settle_terminal(TerminalOutcome::Success),
+            Some(Err(TerminalOutcome::Cancelled))
+        );
+        assert_eq!(a.try_publish(), PublicationDecision::DrainAborted);
+        assert_eq!(c.worker_state(0), Some(WorkerState::Stopped));
+        // Only the worker terminal ack releases the physical unit.
+        a.acknowledge_terminal();
+        assert_eq!(c.ledger().live, 0);
+        assert_eq!(a.snapshot(), None, "acked + final delivery cleans up");
+    }
+
+    #[test]
+    fn drain_completed_work_not_counted_aborted() {
+        // Configurable window; work completing inside it is
+        // completed, never aborted, even when polled late.
+        let c = AdmissionCoordinator::with_drain_config(1, 10, DrainConfig::new(100, 50));
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        let snap = c.begin_drain_at(0);
+        assert_eq!(snap.drain_deadline_ms, Some(100));
+        assert_eq!(snap.logical_deadline_ms, Some(150));
+        assert_eq!(
+            a.settle_terminal(TerminalOutcome::Success),
+            Some(Ok(TerminalOutcome::Success))
+        );
+        assert_eq!(a.try_publish(), PublicationDecision::Delivered);
+        a.acknowledge_terminal();
+        let snap = c.poll_drain_at(10_000);
+        assert_eq!(snap.phase, DrainPhase::LogicalSettled);
+        assert_eq!((snap.completed, snap.aborted), (1, 0));
+        assert_eq!(snap.logical_pending, 0);
+    }
+
+    #[test]
+    fn drain_quarantine_precedence() {
+        // Shutdown > quarantine: quarantine during drain neither
+        // extends the deadline nor reopens admission; recovery
+        // during drain is abandoned.
+        let c = AdmissionCoordinator::new(2, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        let snap = c.begin_drain_at(0);
+        assert_eq!(snap.drain_deadline_ms, Some(10_000));
+        assert_eq!(c.quarantine(0), Some(WorkerState::Draining));
+        assert_eq!(c.quarantine(1), Some(WorkerState::Draining));
+        assert!(c.apply_event(1, WorkerEvent::RecoveryOk).is_err());
+        // Repeated shutdown signal does not extend the deadline.
+        let snap = c.begin_drain_at(5_000);
+        assert_eq!(snap.drain_deadline_ms, Some(10_000));
+        assert_eq!(snap.logical_deadline_ms, Some(12_000));
+        assert_eq!(c.admit(2).err(), Some(AdmissionRejection::Draining));
+        // Latch during drain: admission reason follows P1.6
+        // (shared-integrity > draining), deadline still fixed.
+        c.latch_shared_integrity_at(IntegrityCauseScope::Unknown, "test", 6_000);
+        assert_eq!(c.admit(3).err(), Some(AdmissionRejection::SharedIntegrity));
+        assert_eq!(c.drain_snapshot().logical_deadline_ms, Some(12_000));
+        let snap = c.poll_drain_at(12_000);
+        assert_eq!(snap.phase, DrainPhase::LogicalSettled);
+        assert_eq!(snap.aborted, 1);
+        a.acknowledge_terminal();
+    }
+
+    #[test]
+    fn shared_integrity_result_suppression() {
+        // Spec B5: queued settles typed, in-flight unpublished
+        // result suppressed, latch holds through worker recovery.
+        let c = AdmissionCoordinator::new(2, 10);
+        let queued = c.admit(1).unwrap();
+        let inflight = c.admit(2).unwrap();
+        assert_eq!(inflight.worker_index(), 1);
+        assert_eq!(inflight.start(), Ok(()));
+        let latch = c.latch_shared_integrity_at(
+            IntegrityCauseScope::ArtifactIdentity,
+            "pack identity mismatch",
+            100,
+        );
+        assert_eq!(latch.causes, vec![IntegrityCauseScope::ArtifactIdentity]);
+        assert_eq!(latch.latched_at_ms, 100);
+        assert_eq!(latch.queued_settled, 1);
+        assert_eq!(latch.affected_unpublished, 2);
+        let record = queued.snapshot().unwrap();
+        assert_eq!(
+            record.terminal,
+            Some(TerminalOutcome::SharedIntegrityFailure)
+        );
+        assert_eq!(record.delivery, DeliveryState::SuppressedUntrusted);
+        // Queued job must not start after the latch; reservation
+        // unwinds exactly once.
+        assert_eq!(queued.start(), Err(AdmissionRejection::SharedIntegrity));
+        assert_eq!(c.ledger().reserved, 0);
+        assert_eq!(c.admit(3).err(), Some(AdmissionRejection::SharedIntegrity));
+        assert!(!c.gates().fleet_ready);
+        // Worker recovery does not clear the latch or reopen.
+        c.quarantine(0);
+        c.apply_event(0, WorkerEvent::ReplacementBuildBegins)
+            .unwrap();
+        c.apply_event(0, WorkerEvent::RecoveryOk).unwrap();
+        assert_eq!(c.worker_state(0), Some(WorkerState::Ready));
+        assert!(c.is_shared_integrity_latched());
+        assert_eq!(c.admit(4).err(), Some(AdmissionRejection::SharedIntegrity));
+        // In-flight completes: terminal stands, delivery suppressed.
+        assert_eq!(
+            inflight.settle_terminal(TerminalOutcome::Success),
+            Some(Ok(TerminalOutcome::Success))
+        );
+        assert_eq!(
+            inflight.try_publish(),
+            PublicationDecision::SuppressedUntrusted
+        );
+        assert_eq!(c.delivery_counts(), (0, 2));
+        inflight.acknowledge_terminal();
+    }
+
+    #[test]
+    fn terminal_success_before_integrity_latch() {
+        // Spec R1: terminal settlement linearized before the
+        // latch stays committed; only delivery is suppressed.
+        // A result published before the latch stands delivered.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        assert_eq!(
+            a.settle_terminal(TerminalOutcome::Success),
+            Some(Ok(TerminalOutcome::Success))
+        );
+        let latch = c.latch_shared_integrity_at(IntegrityCauseScope::Unknown, "test", 50);
+        assert_eq!(latch.affected_unpublished, 1);
+        let record = a.snapshot().unwrap();
+        assert_eq!(record.terminal, Some(TerminalOutcome::Success));
+        assert_eq!(record.delivery, DeliveryState::SuppressedUntrusted);
+        assert_eq!(a.try_publish(), PublicationDecision::SuppressedUntrusted);
+        a.acknowledge_terminal();
+
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        a.settle_terminal(TerminalOutcome::Success);
+        assert_eq!(a.try_publish(), PublicationDecision::Delivered);
+        let latch = c.latch_shared_integrity_at(IntegrityCauseScope::Unknown, "test", 50);
+        assert_eq!(
+            latch.affected_unpublished, 0,
+            "published cannot be retracted"
+        );
+        assert_eq!(a.try_publish(), PublicationDecision::Delivered);
+        assert_eq!(c.delivery_counts(), (1, 0));
+        a.acknowledge_terminal();
+    }
+
+    #[test]
+    fn integrity_latch_before_result_publication() {
+        // Latch linearizes before publication: execution may
+        // still complete and settle Success, delivery is
+        // suppressed, and revalidation never resurrects it.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        c.latch_shared_integrity_at(IntegrityCauseScope::SharedRegistry, "registry", 10);
+        assert_eq!(
+            a.settle_terminal(TerminalOutcome::Success),
+            Some(Ok(TerminalOutcome::Success))
+        );
+        assert_eq!(a.try_publish(), PublicationDecision::SuppressedUntrusted);
+        let outcome = c
+            .revalidate_shared_integrity_at(
+                RevalidationProof::SharedRegistry {
+                    registry_rebuilt_checksum_verified: true,
+                    cross_worker_consistency_verified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+                60,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            RevalidationOutcome::Reopened {
+                latch_duration_ms: 50
+            }
+        );
+        assert_eq!(
+            a.try_publish(),
+            PublicationDecision::SuppressedUntrusted,
+            "suppressed result is never resurrected"
+        );
+        assert_eq!(
+            a.snapshot().unwrap().terminal,
+            Some(TerminalOutcome::Success)
+        );
+        a.acknowledge_terminal();
+        // Reopen is real: new admission binds after revalidation.
+        let b = c.admit(2).unwrap();
+        assert_eq!(b.start(), Ok(()));
+        b.settle_terminal(TerminalOutcome::Success);
+        assert_eq!(b.try_publish(), PublicationDecision::Delivered);
+        b.acknowledge_terminal();
+    }
+
+    #[test]
+    fn suppressed_result_after_revalidation() {
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        c.latch_shared_integrity_at(IntegrityCauseScope::ArtifactIdentity, "pack", 0);
+        a.settle_terminal(TerminalOutcome::Success);
+        assert_eq!(a.try_publish(), PublicationDecision::SuppressedUntrusted);
+        c.revalidate_shared_integrity_at(
+            RevalidationProof::ArtifactIdentity {
+                artifact_reverified: true,
+                generations_replaced_self_checked: true,
+            },
+            true,
+            10,
+        )
+        .unwrap();
+        assert!(!c.is_shared_integrity_latched());
+        assert_eq!(a.try_publish(), PublicationDecision::SuppressedUntrusted);
+        a.acknowledge_terminal();
+    }
+
+    #[test]
+    fn ownership_latch_not_cleared_by_artifact_check() {
+        // Spec R3: artifact proof proves only artifact scope.
+        let c = AdmissionCoordinator::new(1, 10);
+        c.latch_shared_integrity_at(
+            IntegrityCauseScope::OwnershipTracking,
+            "ownership contract violation",
+            0,
+        );
+        let artifact_proof = RevalidationProof::ArtifactIdentity {
+            artifact_reverified: true,
+            generations_replaced_self_checked: true,
+        };
+        assert_eq!(
+            c.revalidate_shared_integrity_at(artifact_proof, true, 10),
+            Err(RevalidationError::ScopeMismatch)
+        );
+        // Even a complete ownership proof cannot clear in-process.
+        assert_eq!(
+            c.revalidate_shared_integrity_at(
+                RevalidationProof::OwnershipTracking {
+                    root_cause_fixed: true,
+                    ownership_audit_passed: true,
+                },
+                true,
+                10,
+            ),
+            Err(RevalidationError::RequiresRestart)
+        );
+        assert_eq!(
+            c.revalidate_shared_integrity_at(artifact_proof, false, 10),
+            Err(RevalidationError::OperatorAuthorizationRequired)
+        );
+        let latch = c.integrity_latch().unwrap();
+        assert_eq!(latch.causes, vec![IntegrityCauseScope::OwnershipTracking]);
+        assert_eq!(c.admit(1).err(), Some(AdmissionRejection::SharedIntegrity));
+    }
+
+    #[test]
+    fn revalidation_scope_mismatch_rejected() {
+        // Mismatched / incomplete / unauthorized proof: latch
+        // unchanged, no automatic reopen. Scope-matched complete
+        // proof reopens atomically.
+        let c = AdmissionCoordinator::new(1, 10);
+        c.latch_shared_integrity_at(IntegrityCauseScope::ArtifactIdentity, "pack", 100);
+        assert_eq!(
+            c.revalidate_shared_integrity_at(
+                RevalidationProof::SharedRegistry {
+                    registry_rebuilt_checksum_verified: true,
+                    cross_worker_consistency_verified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+                110,
+            ),
+            Err(RevalidationError::ScopeMismatch)
+        );
+        assert_eq!(
+            c.revalidate_shared_integrity_at(
+                RevalidationProof::ArtifactIdentity {
+                    artifact_reverified: true,
+                    generations_replaced_self_checked: false,
+                },
+                true,
+                110,
+            ),
+            Err(RevalidationError::IncompleteProof)
+        );
+        assert_eq!(
+            c.revalidate_shared_integrity_at(
+                RevalidationProof::ArtifactIdentity {
+                    artifact_reverified: true,
+                    generations_replaced_self_checked: true,
+                },
+                false,
+                110,
+            ),
+            Err(RevalidationError::OperatorAuthorizationRequired)
+        );
+        assert!(c.is_shared_integrity_latched());
+        assert_eq!(c.admit(1).err(), Some(AdmissionRejection::SharedIntegrity));
+        assert_eq!(
+            c.revalidate_shared_integrity_at(
+                RevalidationProof::ArtifactIdentity {
+                    artifact_reverified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+                250,
+            ),
+            Ok(RevalidationOutcome::Reopened {
+                latch_duration_ms: 150
+            })
+        );
+        assert!(c.admit(2).is_ok());
+        // Revalidating an unlatched fleet is a typed error.
+        assert_eq!(
+            c.revalidate_shared_integrity_at(
+                RevalidationProof::ArtifactIdentity {
+                    artifact_reverified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+                260,
+            ),
+            Err(RevalidationError::NotLatched)
+        );
+    }
+
+    #[test]
+    fn unknown_and_host_bug_latches_fail_closed() {
+        for (cause, proof) in [
+            (IntegrityCauseScope::Unknown, RevalidationProof::Unknown),
+            (
+                IntegrityCauseScope::HostBug,
+                RevalidationProof::HostBug {
+                    patched_build_attested: true,
+                    regression_self_check_passed: true,
+                },
+            ),
+        ] {
+            let c = AdmissionCoordinator::new(1, 10);
+            c.latch_shared_integrity_at(cause, "test", 0);
+            assert_eq!(
+                c.revalidate_shared_integrity_at(proof, true, 10),
+                Err(RevalidationError::RequiresRestart),
+                "{cause:?} cannot clear in-process"
+            );
+            assert!(c.is_shared_integrity_latched());
+            assert_eq!(c.admit(1).err(), Some(AdmissionRejection::SharedIntegrity));
+        }
+    }
+
+    #[test]
+    fn multiple_latched_causes_each_must_clear() {
+        let c = AdmissionCoordinator::new(1, 10);
+        c.latch_shared_integrity_at(IntegrityCauseScope::ArtifactIdentity, "pack", 0);
+        let latch = c.latch_shared_integrity_at(IntegrityCauseScope::SharedRegistry, "registry", 5);
+        assert_eq!(
+            latch.causes,
+            vec![
+                IntegrityCauseScope::ArtifactIdentity,
+                IntegrityCauseScope::SharedRegistry
+            ]
+        );
+        assert_eq!(latch.latched_at_ms, 0, "first latch time stands");
+        assert_eq!(
+            c.revalidate_shared_integrity_at(
+                RevalidationProof::ArtifactIdentity {
+                    artifact_reverified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+                10,
+            ),
+            Ok(RevalidationOutcome::PartiallyCleared {
+                remaining: vec![IntegrityCauseScope::SharedRegistry]
+            })
+        );
+        assert_eq!(
+            c.admit(1).err(),
+            Some(AdmissionRejection::SharedIntegrity),
+            "half-cleared latch still rejects"
+        );
+        assert!(matches!(
+            c.revalidate_shared_integrity_at(
+                RevalidationProof::SharedRegistry {
+                    registry_rebuilt_checksum_verified: true,
+                    cross_worker_consistency_verified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+                20,
+            ),
+            Ok(RevalidationOutcome::Reopened { .. })
+        ));
+        assert!(c.admit(2).is_ok());
     }
 }
