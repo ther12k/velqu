@@ -229,8 +229,13 @@ const parseCtype = (header) => {
     const seg = p.trim();
     const eq = seg.indexOf("=");
     if (seg === "" || eq <= 0) { ambiguous = true; continue; }
-    const name = seg.slice(0, eq).trim().toLowerCase();
-    const rawVal = seg.slice(eq + 1).trim();
+    // RFC 9110 5.6.6: parameters allow no whitespace around "="
+    // (unlike auth-param BWS); "charset = utf-8" is malformed.
+    if (/\s/.test(seg[eq - 1]) || /\s/.test(seg[eq + 1] || "")) {
+      ambiguous = true; continue;
+    }
+    const name = seg.slice(0, eq).toLowerCase();
+    const rawVal = seg.slice(eq + 1);
     if (!token.test(name) || rawVal === "") { ambiguous = true; continue; }
     let value;
     if (rawVal.startsWith("\"")) {

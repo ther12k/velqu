@@ -475,6 +475,10 @@ describe("canary-shadow Content-Type quoted-string + charset ambiguity (Astra #1
       "application/problem+json; note=(x); charset=utf-8",
       "application/problem+json; note=a[b]; charset=utf-8",
       "application/problem+json; charset=utf-8/x",
+      // RFC 9110 5.6.6: no whitespace around "=" in parameters.
+      "application/problem+json; charset = utf-8",
+      "application/problem+json; charset= utf-8",
+      "application/problem+json; charset =utf-8",
     ]) {
       const [base, cand] = pair(ctype);
       const res = await run(base, cand, [{ method: "GET", path: "/x" }]);
