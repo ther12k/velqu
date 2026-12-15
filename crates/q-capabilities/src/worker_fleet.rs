@@ -3329,9 +3329,10 @@ mod tests {
         assert!(matches!(
             c.revalidate_shared_integrity_at(
                 RevalidationProof::SharedRegistry {
-                    // Partial clear changed the set: proof must bind
-                    // the CURRENT set, not the pre-clear one.
-                    latch_epoch: latch.epoch,
+                    // Partial clear changed the set AND bumped the
+                    // monotonic epoch: proof must bind the CURRENT
+                    // epoch + set, not the pre-clear ones.
+                    latch_epoch: c.integrity_latch().unwrap().epoch,
                     generation_set: c.integrity_latch().unwrap().generation_set(),
                     registry_rebuilt_checksum_verified: true,
                     cross_worker_consistency_verified: true,
