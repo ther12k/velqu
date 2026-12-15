@@ -247,9 +247,19 @@ connections at the force boundary runs their cleanup drops on
 Tokio worker tasks, and the host reap wait is capped by an
 absolute reap deadline (force deadline + `FORCE_REAP_BUDGET`,
 fixed before the abort). Only joins proven at or before that
-deadline are accounted: cleanup finishing late, or the
-serve/reap futures only resuming after the deadline, can never
-retroactively complete the reap. Cleanup still unfinished at
+deadline are accounted, on EVERY join path — the drain select
+arm, the deadline `try_join_next` sweep, and the post-abort
+reaper share one classification: cleanup finishing late, or the
+serve/reap futures only resuming after the deadline (result and
+timer both already ready), can never retroactively complete the
+reap, and an empty connection set after such a late observation
+proves nothing. An abnormal cleanup failure actually observed
+is preserved as failed on either side of the cutoff. The cutoff
+classifies PROOF, not the task's true finish time and not the
+serve future's wake/return time: under runtime starvation a
+task that finished before the deadline but was first observed
+after it is reported unfinished, and a return delayed past the
+deadline never upgrades the outcome. Cleanup still unfinished at
 the deadline is reported explicitly
 (`connectionCleanup.complete=false` + `unfinished` count in
 `shutdown.complete`, propagated from

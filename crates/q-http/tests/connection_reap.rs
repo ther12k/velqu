@@ -681,3 +681,81 @@ async fn cleanup_finishing_after_reap_deadline_never_completes() {
     assert_eq!(drain.reap_unfinished, 1, "late join unaccounted: {drain:?}");
     drop(sock);
 }
+
+/// Dot P2 (#1453): the deadline/proof rule must cover the
+/// PRE-reaper join paths too. With one runtime worker, a
+/// synchronous handler block starves the serve future past the
+/// absolute reap deadline (force + 1s); the connection then
+/// finishes CLEANLY and both its join result and the deadline
+/// timer are already ready when serve resumes. Whichever arm
+/// wins — drain select join or the timeout sweep's
+/// `try_join_next` — that clean completion was first OBSERVED
+/// after the cutoff, so it is unproven: reap_complete=false,
+/// unfinished=1, completed=0. Before the fix the empty set fell
+/// through to reap_complete=true (false exit 0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn clean_join_first_observed_after_reap_deadline_never_completes() {
+    let host = HttpHost::new(Limits::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(None::<std::time::Instant>);
+    let started = Arc::new(AtomicUsize::new(0));
+    let handler = {
+        let started = Arc::clone(&started);
+        move |_req: q_http::NativeRequest| {
+            let started = Arc::clone(&started);
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                // Occupy the only worker past force (+300ms) and
+                // the reap deadline (+1.3s), then return cleanly.
+                std::thread::sleep(Duration::from_millis(1600));
+                (Ok(plain_ok()), "late-clean".to_string(), "late-clean")
+            }
+        }
+    };
+    // Publish the force deadline from a plain OS thread: the
+    // runtime's only worker is blocked inside the handler, so no
+    // async task (serve, connection, or this test) can run until
+    // after the reap deadline.
+    let signal_started = Arc::clone(&started);
+    let signaller = std::thread::spawn(move || {
+        while signal_started.load(Ordering::SeqCst) < 1 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let force_at = std::time::Instant::now() + Duration::from_millis(300);
+        shutdown_tx
+            .send(Some(force_at))
+            .expect("publish force deadline");
+    });
+    let serve_host = host.clone();
+    let serve = tokio::spawn(async move {
+        serve_host
+            .serve(listener, handler, shutdown_rx, Duration::from_secs(10))
+            .await
+    });
+    let mut sock = TcpStream::connect(addr).await.expect("connect");
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write request");
+    let drain = tokio::time::timeout(Duration::from_secs(10), serve)
+        .await
+        .expect("serve returns")
+        .expect("join serve")
+        .expect("serve ok");
+    signaller.join().expect("signaller thread");
+    assert_eq!(
+        (drain.completed, drain.aborted),
+        (0, 0),
+        "late-observed clean join is neither completed nor aborted: {drain:?}"
+    );
+    assert!(
+        !drain.reap_complete,
+        "clean join first observed after the reap deadline must not complete: {drain:?}"
+    );
+    assert_eq!(
+        drain.reap_unfinished, 1,
+        "late-observed clean join is unfinished/unproven: {drain:?}"
+    );
+    assert_eq!(drain.reap_failed, 0, "no failure occurred: {drain:?}");
+    drop(sock);
+}
