@@ -355,19 +355,14 @@ impl MultiEngineHealth {
         }
     }
 
-    /// Reconcile live engine poison + the runtime drain gate
-    /// into the coordinator. Must run immediately before every
-    /// admission decision (admit AND start/dispatch): poison or
-    /// drain that lands after admission — e.g. during body read —
-    /// is invisible to the coordinator until synced, and an
-    /// unsynced start would dispatch into a quarantined worker
-    /// or a draining fleet. Drain is one-way (DrainGate never
-    /// un-flips), so syncing only ever latches it on.
-    fn sync_gates(&self, draining: bool) {
-        self.sync_quarantine();
-        if draining {
-            self.coordinator.set_draining(true);
-        }
+    /// Snapshot of live engine poison flags, by worker index.
+    /// Fed into the coordinator's atomic admit/start calls so
+    /// gate sync and the decision share one linearization
+    /// point — poison or drain observed in the snapshot cannot
+    /// interleave between sync and decision. Drain is one-way
+    /// (DrainGate never un-flips), so syncing only latches it.
+    fn quarantine_flags(&self) -> Vec<bool> {
+        self.workers.iter().map(|w| w.is_quarantined()).collect()
     }
 
     /// Drain flip, called by the shutdown task the instant the
@@ -387,22 +382,24 @@ impl MultiEngineHealth {
         invocation_id: u64,
         draining: bool,
     ) -> Result<q_capabilities::Admission, q_capabilities::AdmissionRejection> {
-        self.sync_gates(draining);
-        self.coordinator.admit(invocation_id)
+        self.coordinator
+            .admit_with_gates(invocation_id, draining, &self.quarantine_flags())
     }
 
-    /// Queued -> Running dispatch boundary: sync quarantine +
-    /// drain first, then revalidate. A worker poisoned (or a
-    /// drain begun) between admission and dispatch rejects here
-    /// with the reservation unwound; the caller must not invoke
-    /// the engine.
+    /// Queued -> Running dispatch boundary: quarantine + drain
+    /// snapshot applied and revalidation taken in ONE
+    /// coordinator lock acquisition (linearized vs the
+    /// shutdown drain flip: start either precedes it as
+    /// in-flight work or rejects typed Draining unwound; a
+    /// worker poisoned between admission and dispatch rejects
+    /// WorkerIneligible). The caller must not invoke the
+    /// engine on Err.
     pub fn start_admission(
         &self,
         admission: &q_capabilities::Admission,
         draining: bool,
     ) -> Result<(), q_capabilities::AdmissionRejection> {
-        self.sync_gates(draining);
-        admission.start()
+        admission.start_with_gates(draining, &self.quarantine_flags())
     }
 
     pub fn ledger(&self) -> q_capabilities::LedgerSnapshot {
