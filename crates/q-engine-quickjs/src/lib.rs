@@ -54,6 +54,12 @@ use worker::{WorkerMsg, WorkerShared};
 pub struct EngineHealth {
     shared: Arc<WorkerShared>,
     bridge: Arc<BridgeCounters>,
+    /// Lock-free cancel channel (clone of the engine's worker
+    /// sender): cancellation from a Drop guard must never wait on
+    /// the engine mutex, which a contended holder could delay past
+    /// the bounded-shutdown force deadline. std mpsc send is
+    /// non-blocking (unbounded).
+    tx: std::sync::mpsc::Sender<WorkerMsg>,
 }
 
 impl EngineHealth {
@@ -79,6 +85,15 @@ impl EngineHealth {
     /// Async-pending work is interrupted via `Engine::cancel`.
     pub fn request_interrupt(&self, at: std::time::Instant) {
         self.shared.request_interrupt(at);
+    }
+
+    /// Deliver cancellation for one invocation without taking the
+    /// engine mutex (see `tx`): safe on connection-drop / force-
+    /// abort cleanup paths where synchronous lock waits would break
+    /// the hard shutdown bound. Exactly-once is the caller's
+    /// ownership-settlement gate, as with `Engine::cancel`.
+    pub fn cancel(&self, invocation_id: u64) {
+        let _ = self.tx.send(WorkerMsg::Cancel { id: invocation_id });
     }
 
     /// M8-002: cumulative worker quarantine/poison events. Lock-free atomic
@@ -409,6 +424,7 @@ impl QuickJsEngine {
         EngineHealth {
             shared: Arc::clone(&self.shared),
             bridge: Arc::clone(&self.bridge_counters),
+            tx: self.tx.clone(),
         }
     }
 

@@ -1818,8 +1818,11 @@ async fn prearmed_future_interrupt_fires_at_deadline_not_before() {
         matches!(out, Outcome::Timeout),
         "pre-armed interrupted loop must reply Timeout, got {out:?}"
     );
+    // Bound to the actual armed deadline (400ms), with only
+    // timer-granularity slack: an interrupt firing materially
+    // early must fail this test, not pass under a loose bound.
     assert!(
-        armed_at.elapsed() >= Duration::from_millis(300),
+        armed_at.elapsed() >= Duration::from_millis(390),
         "future interrupt deadline must not fire early: {:?}",
         armed_at.elapsed()
     );

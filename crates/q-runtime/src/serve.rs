@@ -394,6 +394,15 @@ impl MultiEngineHealth {
         self.coordinator.begin_drain_plan(plan);
     }
 
+    /// Lock-free cancel delivery to one worker (no engine mutex):
+    /// connection-drop and force-abort cleanup must never block on
+    /// a contended engine lock past the shutdown force deadline.
+    pub fn cancel_worker(&self, worker_index: usize, invocation_id: u64) {
+        if let Some(w) = self.workers.get(worker_index) {
+            w.cancel(invocation_id);
+        }
+    }
+
     /// Bounded-shutdown timing (spec B3): drain window +
     /// interrupt budget. The shutdown plan and the host force
     /// deadline derive from this same config.
@@ -1581,12 +1590,9 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 "a live invocation always settles at its terminal transition"
             );
             if needs_cancel_notify && settled.is_ok() {
-                let owner_idx = invocation_owner.identity.worker_index;
-                if let Some(engine) = state.engines.get(owner_idx) {
-                    if let Ok(mut eng) = engine.lock() {
-                        eng.cancel(invocation_id);
-                    }
-                }
+                state
+                    .health
+                    .cancel_worker(invocation_owner.identity.worker_index, invocation_id);
             }
             // Packet 2 Phase 3 (spec R1/B5): record the committed
             // terminal outcome in the coordinator, then take the
@@ -2180,12 +2186,12 @@ impl Drop for CancelOnDrop<'_> {
                         .settle_terminal_aborted(q_capabilities::TerminalOutcome::Cancelled);
                     admission.abandon_delivery();
                 }
-                let owner_idx = self.owner.identity.worker_index;
-                if let Some(engine) = self.state.engines.get(owner_idx) {
-                    if let Ok(mut eng) = engine.lock() {
-                        eng.cancel(self.owner.invocation_id);
-                    }
-                }
+                // Lock-free: this Drop runs on the force-abort
+                // cleanup path; waiting on the engine mutex here
+                // could push the host join past the force deadline.
+                self.state
+                    .health
+                    .cancel_worker(self.owner.identity.worker_index, self.owner.invocation_id);
             }
             // Hold the physical unit until the worker terminal
             // ack even though this caller is gone (Dot P1).

@@ -790,12 +790,20 @@ impl std::error::Error for RevalidationError {}
 
 /// Successful scope-matched revalidation. With multiple latched
 /// causes, clearing one leaves the fleet latched
-/// (`PartiallyCleared`); admission reopens only when the last
-/// cause clears, in the same linearization.
+/// (`PartiallyCleared`); the latch clears only when the last
+/// cause clears, in the same linearization. `Reopened` names the
+/// LATCH clearing, not admission: if a drain is separately in
+/// progress admission stays closed, reported honestly via
+/// `admission_still_draining` instead of implying reopen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevalidationOutcome {
-    Reopened { latch_duration_ms: u64 },
-    PartiallyCleared { remaining: Vec<IntegrityCauseScope> },
+    Reopened {
+        latch_duration_ms: u64,
+        admission_still_draining: bool,
+    },
+    PartiallyCleared {
+        remaining: Vec<IntegrityCauseScope>,
+    },
 }
 
 /// One currently latched cause incident. `generation` is minted
@@ -1711,6 +1719,7 @@ impl AdmissionCoordinator {
             g.integrity_latch = None;
             Ok(RevalidationOutcome::Reopened {
                 latch_duration_ms: duration,
+                admission_still_draining: g.draining(),
             })
         } else {
             Ok(RevalidationOutcome::PartiallyCleared {
@@ -3178,7 +3187,8 @@ mod tests {
         assert_eq!(
             outcome,
             RevalidationOutcome::Reopened {
-                latch_duration_ms: 50
+                latch_duration_ms: 50,
+                admission_still_draining: false
             }
         );
         assert_eq!(
@@ -3340,7 +3350,8 @@ mod tests {
                 250,
             ),
             Ok(RevalidationOutcome::Reopened {
-                latch_duration_ms: 150
+                latch_duration_ms: 150,
+                admission_still_draining: false
             })
         );
         assert!(c.admit(2).is_ok());
@@ -3441,6 +3452,39 @@ mod tests {
             Ok(RevalidationOutcome::Reopened { .. })
         ));
         assert!(c.admit(2).is_ok());
+    }
+
+    #[test]
+    fn revalidate_during_drain_reports_admission_still_draining() {
+        // Clearing the last integrity cause during a drain clears
+        // the latch, but admission stays closed by the drain: the
+        // outcome must say so, not imply admission reopened.
+        let c = AdmissionCoordinator::new(1, 10);
+        let latch = c.latch_shared_integrity_at(IntegrityCauseScope::ArtifactIdentity, "pack", 0);
+        c.begin_drain();
+        assert_eq!(
+            c.revalidate_shared_integrity_at(
+                RevalidationProof::ArtifactIdentity {
+                    latch_epoch: latch.epoch,
+                    coordinator_id: latch.coordinator_id,
+                    generation_set: latch.generation_set(),
+                    artifact_reverified: true,
+                    generations_replaced_self_checked: true,
+                },
+                true,
+                10,
+            ),
+            Ok(RevalidationOutcome::Reopened {
+                latch_duration_ms: 10,
+                admission_still_draining: true
+            })
+        );
+        assert!(!c.is_shared_integrity_latched(), "latch cleared");
+        assert_eq!(
+            c.admit(1).err(),
+            Some(AdmissionRejection::Draining),
+            "drain still rejects admission after latch clears"
+        );
     }
 
     #[test]

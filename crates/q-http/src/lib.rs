@@ -26,6 +26,17 @@ use tokio::net::TcpListener;
 /// serving, BEFORE the shutdown signal — finished connections no longer
 /// linger in the task set until drain. Every admitted connection is
 /// accounted exactly once across the three counters.
+/// Second bound after the force deadline: aborting stragglers runs
+/// their handler-future drops (cancel guards) on the connection
+/// tasks, and a contended/blocked cleanup could otherwise make the
+/// reap join wait without bound past the force instant. The reap
+/// is capped at this budget; cleanup still unfinished then is
+/// detached to a background reaper (logical settlement already
+/// forced by the coordinator; physical units stay charged until
+/// worker ack), so `serve` returns by force deadline + this
+/// budget on a multi-thread runtime.
+pub const FORCE_REAP_BUDGET: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ServeDrain {
     pub completed: usize,
@@ -479,13 +490,28 @@ impl HttpHost {
                 // handler future and runs its `CancelOnDrop` guard — the
                 // ownership binding settles and `Engine::cancel` is
                 // delivered exactly once; pending native ops are aborted
-                // by the worker's settlement owner. Reaping is bounded
-                // host-side work (guard drops only; no JS executes).
+                // by the worker's settlement owner. Guard drops are
+                // lock-free by construction, and the reap below is
+                // additionally capped (FORCE_REAP_BUDGET) so even a
+                // blocked cleanup cannot extend the force bound.
                 let aborted = connections.len();
                 connections.abort_all();
                 // Reap without counting: aborted stragglers are reported
-                // as aborted, never as completed.
-                while connections.join_next().await.is_some() {}
+                // as aborted, never as completed. Bounded second
+                // wait (FORCE_REAP_BUDGET): a blocked cleanup drop
+                // must not extend serve() past force + budget;
+                // unfinished cleanup is detached, not awaited.
+                let reap = async {
+                    while connections.join_next().await.is_some() {}
+                    connections
+                };
+                if let Err(elapsed) = tokio::time::timeout(FORCE_REAP_BUDGET, reap).await {
+                    let _ = elapsed;
+                    // The timed-out future owned the JoinSet; its
+                    // drop aborts (already-aborted) tasks without
+                    // waiting, so blocked cleanup finishes on its
+                    // own thread, detached from serve()'s bound.
+                }
                 return Ok(ServeDrain {
                     completed,
                     aborted,
