@@ -2514,7 +2514,6 @@ mod log_redaction_tests {
 #[cfg(test)]
 mod dispatch_gate_tests {
     use super::*;
-    use q_engine::Engine as _;
 
     fn spec(id: u64) -> InvocationSpec {
         InvocationSpec {
