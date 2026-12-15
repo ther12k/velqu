@@ -484,6 +484,94 @@ fn startup_ready_line_detached_with_blocked_stdout() {
     );
 }
 
+const SIGNAL_SPAWN_FAILURE_CHILD_ENV: &str = "VELQU_SIGNAL_SPAWN_FAILURE_CHILD";
+
+/// Regression (Astra P2, #1453): signal-thread spawn failure
+/// rejects startup with exit 2, but SIGTERM/SIGINT are already
+/// blocked and no consumer/watchdog exists — a synchronous
+/// `eprintln!` diagnostic to a full, undrained stderr pipe
+/// would block the process before exit 2 forever. Child: fill
+/// its stderr pipe completely (nonblocking writes until
+/// EAGAIN, flags then restored to blocking), then run the
+/// exact rejection path `run()` uses. Parent never drains
+/// stderr and asserts bounded exit 2.
+#[cfg(unix)]
+#[test]
+fn signal_thread_spawn_failure_rejects_bounded_with_full_stderr_pipe() {
+    if std::env::var_os(SIGNAL_SPAWN_FAILURE_CHILD_ENV).is_some() {
+        // SAFETY: fcntl/write on fd 2 in the child only.
+        unsafe {
+            let flags = libc::fcntl(libc::STDERR_FILENO, libc::F_GETFL);
+            assert!(flags >= 0, "F_GETFL stderr");
+            assert_eq!(
+                libc::fcntl(libc::STDERR_FILENO, libc::F_SETFL, flags | libc::O_NONBLOCK),
+                0,
+                "F_SETFL O_NONBLOCK stderr"
+            );
+            let chunk = [b'x'; 65536];
+            loop {
+                let n = libc::write(
+                    libc::STDERR_FILENO,
+                    chunk.as_ptr().cast::<libc::c_void>(),
+                    chunk.len(),
+                );
+                if n <= 0 {
+                    break; // EAGAIN: pipe is full.
+                }
+            }
+            assert_eq!(
+                libc::fcntl(libc::STDERR_FILENO, libc::F_SETFL, flags),
+                0,
+                "restore blocking stderr"
+            );
+        }
+        std::process::exit(velqu_runtime::reject_startup_without_signal_thread());
+    }
+    let exe = std::env::current_exe().expect("current exe");
+    let started = Instant::now();
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "signal_thread_spawn_failure_rejects_bounded_with_full_stderr_pipe",
+            "--nocapture",
+        ])
+        .env(SIGNAL_SPAWN_FAILURE_CHILD_ENV, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+    // Deliberately do NOT read child.stderr: the pipe stays full.
+    let bound = Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => break status,
+            None => {
+                if started.elapsed() > bound {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "spawn-failure rejection with full stderr pipe exceeded {bound:?} — \
+                         the diagnostic blocked before exit 2"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "spawn failure rejects startup with exit 2"
+    );
+    assert!(
+        started.elapsed() < bound,
+        "rejection bounded despite full stderr pipe: {:?}",
+        started.elapsed()
+    );
+}
+
 const STARVED_RUNTIME_CHILD_ENV: &str = "VELQU_SHUTDOWN_STARVED_RUNTIME_CHILD";
 
 /// Regression (Astra P2, #1453): every Tokio worker stuck before

@@ -387,7 +387,10 @@ boundary can starve the host abort timer and the reap cap
 stall the signal thread after arming, but neither can starve
 the watchdog. The guarantee is scoped to a watchdog that
 successfully armed; failure to spawn the signal thread rejects
-startup, and a shutdown completing normally exits first so the
+startup with exit `2` and a best-effort nonblocking stderr
+diagnostic (signals are already blocked with no consumer or
+watchdog, so a blocking write to a full pipe must never stall
+the rejection), and a shutdown completing normally exits first so the
 watchdog never fires. A watchdog exit may carry no
 `shutdown.complete` report (a report may already have been
 emitted before a later teardown stall) — exit `4` is the
@@ -584,7 +587,18 @@ independent of the latch interrupt throughout. A
 latch-sweep cancel claim consumed before dispatch refuses at
 the dispatch gate typed `shared-integrity` /
 `SharedIntegrityFailure` — the consumed claim never degrades
-the refusal to draining/Cancelled;
+the refusal to draining/Cancelled. Both refusal branches
+(dispatch observing non-live/tainted state, and prior-claim)
+classify through one authoritative classifier that mirrors a
+committed terminal outcome: force-`Cancelled` plus latch, in
+either order, refuses draining/not-live on both branches, and
+committed `SharedIntegrityFailure` refuses shared-integrity on
+both — classification never depends on who claimed cancel
+first. A latch interrupting in-flight work inside the drain
+window counts that work aborted in drain accounting, never
+completed, even when it settles through the normal outcome
+path before the drain interrupt boundary; work settled before
+the latch keeps its completed count;
 results whose publication has not linearized before the latch are
 suppressed as untrusted (R1: committed terminal outcome unchanged,
 delivery recorded `suppressed_untrusted`, never resurrected by

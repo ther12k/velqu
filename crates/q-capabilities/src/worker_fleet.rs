@@ -1329,12 +1329,22 @@ impl CoordinatorInner {
         // Work still unsettled at drain-window expiry had worker
         // interruption requested: even if the worker then settles it
         // through the normal outcome path, it did not complete
-        // inside the drain window and counts aborted.
+        // inside the drain window and counts aborted. The same
+        // holds for a shared-integrity latch that linearized
+        // while the work was unsettled (Astra P2): the latch
+        // interrupts/cancels in-flight work and suppresses its
+        // result, so a latch-interrupted handler settling through
+        // the normal outcome path inside the drain window — before
+        // the drain interrupt boundary — is aborted work, never a
+        // drain completion. `integrity_tainted` is stamped only
+        // on then-unsettled records, so work that settled before
+        // the latch keeps its completed count.
         let interrupt_requested = record.interrupt_requested;
+        let integrity_tainted = record.integrity_tainted;
         if pending_at_drain {
             if let Some(d) = &mut self.drain {
                 match kind {
-                    SettleKind::Completed if !interrupt_requested => {
+                    SettleKind::Completed if !interrupt_requested && !integrity_tainted => {
                         d.completed = d.completed.saturating_add(1)
                     }
                     _ => d.aborted = d.aborted.saturating_add(1),
@@ -1365,6 +1375,47 @@ impl CoordinatorInner {
             }
         }
         self.cleanup_record_locked(admission_id);
+    }
+
+    /// The one authoritative dispatch-refusal classifier
+    /// (Astra P2): both refusal branches — `dispatch_if_live`
+    /// observing non-live/tainted state, and
+    /// `refuse_dispatch_after_claim` after a prior claimant
+    /// consumed the cancel claim — classify through here, so
+    /// the same coordinator state can never yield
+    /// `RefusedSharedIntegrity` on one branch and
+    /// `RefusedNotLive` on the other merely because of who
+    /// claimed cancel first. A committed terminal outcome is
+    /// mirrored, never relabelled: force-`Cancelled` at the
+    /// drain boundary stays a draining/not-live refusal even
+    /// when a latch also linearized (before or after the
+    /// force), and committed `SharedIntegrityFailure` stays
+    /// shared-integrity. Only still-unsettled tainted/latched/
+    /// suppressed work settles typed here.
+    fn classify_dispatch_refusal_locked(&mut self, admission_id: u64) -> DispatchOutcome {
+        let latched = self.latched();
+        let Some(record) = self.records.get(&admission_id) else {
+            return DispatchOutcome::RefusedNotLive;
+        };
+        if let Some(terminal) = record.terminal {
+            return if terminal == TerminalOutcome::SharedIntegrityFailure {
+                DispatchOutcome::RefusedSharedIntegrity
+            } else {
+                DispatchOutcome::RefusedNotLive
+            };
+        }
+        if latched
+            || record.integrity_tainted
+            || record.delivery == DeliveryState::SuppressedUntrusted
+        {
+            let _ = self.settle_record_locked(
+                admission_id,
+                TerminalOutcome::SharedIntegrityFailure,
+                SettleKind::Aborted,
+            );
+            return DispatchOutcome::RefusedSharedIntegrity;
+        }
+        DispatchOutcome::RefusedNotLive
     }
 
     fn latch_snapshot(&self) -> Option<IntegrityLatchSnapshot> {
@@ -2517,26 +2568,22 @@ impl Admission {
         let Some(record) = g.records.get(&self.admission_id) else {
             return DispatchOutcome::RefusedNotLive;
         };
+        // Every refusal classifies through the one authoritative
+        // classifier (Astra P2), shared with the prior-claim
+        // branch below: a committed outcome is mirrored (forced
+        // `Cancelled` + latch is draining on BOTH branches,
+        // committed `SharedIntegrityFailure` is shared-integrity
+        // on both), and only unsettled tainted work settles
+        // typed here.
         if !record.started
             || record.physical_acked
             || record.terminal.is_some()
             || record.drain_forced
-        {
-            return DispatchOutcome::RefusedNotLive;
-        }
-        if g.latched()
+            || g.latched()
             || record.integrity_tainted
-            || record.delivery == DeliveryState::SuppressedUntrusted
+            || record.delivery != DeliveryState::Unpublished
         {
-            let _ = g.settle_record_locked(
-                self.admission_id,
-                TerminalOutcome::SharedIntegrityFailure,
-                SettleKind::Aborted,
-            );
-            return DispatchOutcome::RefusedSharedIntegrity;
-        }
-        if record.delivery != DeliveryState::Unpublished {
-            return DispatchOutcome::RefusedNotLive;
+            return g.classify_dispatch_refusal_locked(self.admission_id);
         }
         // The closure receives the latch epoch observed under
         // this same lock (Dot P2): the host fences its worker
@@ -2550,30 +2597,24 @@ impl Admission {
 
     /// Typed refusal reason when the ownership cancel claim was
     /// already consumed before dispatch (Dot P2): the claim
-    /// alone does not say WHY it was claimed. If this record
-    /// was integrity-tainted (the latch sweep claimed it), the
-    /// refusal is shared-integrity and settles typed
-    /// `SharedIntegrityFailure` here — never mislabelled
-    /// draining/Cancelled by the caller's generic cleanup.
-    /// Otherwise the claim was drain/drop/timeout and the
-    /// refusal stays not-live for the caller to settle.
+    /// alone does not say WHY it was claimed. Classification is
+    /// the same authoritative classifier `dispatch_if_live`
+    /// uses (Astra P2): unsettled integrity-tainted work (the
+    /// latch sweep claimed it) refuses shared-integrity and
+    /// settles typed `SharedIntegrityFailure` here — never
+    /// mislabelled draining/Cancelled by the caller's generic
+    /// cleanup — while a committed outcome is mirrored as-is,
+    /// so force-`Cancelled` + latch refuses not-live/draining
+    /// on this branch exactly as on the dispatch branch, and
+    /// the caller's gate-refusal settlement observes the same
+    /// committed outcome either way. Otherwise the claim was
+    /// drain/drop/timeout and the refusal stays not-live for
+    /// the caller to settle.
     pub fn refuse_dispatch_after_claim(&self) -> DispatchOutcome {
         let mut g = self.inner.lock().unwrap();
         let now = g.now_ns();
         g.advance_drain_locked(now);
-        let tainted = g.latched()
-            || g.records.get(&self.admission_id).is_some_and(|r| {
-                r.integrity_tainted || r.delivery == DeliveryState::SuppressedUntrusted
-            });
-        if !tainted {
-            return DispatchOutcome::RefusedNotLive;
-        }
-        let _ = g.settle_record_locked(
-            self.admission_id,
-            TerminalOutcome::SharedIntegrityFailure,
-            SettleKind::Aborted,
-        );
-        DispatchOutcome::RefusedSharedIntegrity
+        g.classify_dispatch_refusal_locked(self.admission_id)
     }
 
     /// Caller is abandoning before the worker terminal ack
@@ -3816,6 +3857,147 @@ mod tests {
             DispatchOutcome::RefusedNotLive
         );
         assert!(!enqueued_b);
+    }
+
+    #[test]
+    fn latch_interrupted_during_drain_counts_aborted_not_completed() {
+        // Astra P2: drain begins, then a shared-integrity latch
+        // interrupts/cancels the in-flight handler INSIDE the
+        // drain window, before the drain interrupt boundary.
+        // Its settlement through the normal outcome path is
+        // suppressed work, not a drain completion: completed=0,
+        // aborted=1. Work that settled BEFORE the latch keeps
+        // its completed count (taint stamps only unsettled).
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        c.begin_drain_at(0);
+        c.latch_shared_integrity_at(IntegrityCauseScope::SharedRegistry, "registry", 10);
+        assert_eq!(
+            a.settle_terminal(TerminalOutcome::Success),
+            Some(Ok(TerminalOutcome::Success)),
+            "committed outcome unchanged by suppression"
+        );
+        assert_eq!(a.try_publish(), PublicationDecision::SuppressedUntrusted);
+        a.acknowledge_terminal();
+        let snap = c.poll_drain_at(10_000);
+        assert_eq!(
+            (snap.completed, snap.aborted),
+            (0, 1),
+            "latch-interrupted work is aborted, never completed"
+        );
+
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        c.begin_drain_at(0);
+        assert_eq!(
+            a.settle_terminal(TerminalOutcome::Success),
+            Some(Ok(TerminalOutcome::Success))
+        );
+        c.latch_shared_integrity_at(IntegrityCauseScope::SharedRegistry, "registry", 10);
+        assert_eq!(a.try_publish(), PublicationDecision::SuppressedUntrusted);
+        a.acknowledge_terminal();
+        let snap = c.poll_drain_at(10_000);
+        assert_eq!(
+            (snap.completed, snap.aborted),
+            (1, 0),
+            "settled before the latch stays completed"
+        );
+    }
+
+    #[test]
+    fn refusal_classifier_mirrors_committed_outcome_both_branches() {
+        // Astra P2: force-`Cancelled` + latch is the same state
+        // on both refusal branches, in either linearization
+        // order — classification must not depend on who claimed
+        // cancel first. Committed outcome is mirrored:
+        // `Cancelled` refuses not-live/draining on both
+        // branches; committed `SharedIntegrityFailure` refuses
+        // shared-integrity on both.
+        // Latch first, then drain force-settlement.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        c.latch_shared_integrity_at(IntegrityCauseScope::SharedRegistry, "registry", 10);
+        c.begin_drain_at(0);
+        let snap = c.poll_drain_at(12_000);
+        assert_eq!((snap.completed, snap.aborted), (0, 1));
+        assert_eq!(
+            a.snapshot().unwrap().terminal,
+            Some(TerminalOutcome::Cancelled)
+        );
+        let mut enqueued = false;
+        assert_eq!(
+            a.dispatch_if_live(|_| enqueued = true),
+            DispatchOutcome::RefusedNotLive,
+            "force-Cancelled mirrors draining on the dispatch branch"
+        );
+        assert!(!enqueued);
+        assert_eq!(
+            a.refuse_dispatch_after_claim(),
+            DispatchOutcome::RefusedNotLive,
+            "force-Cancelled mirrors draining on the prior-claim branch"
+        );
+        a.acknowledge_terminal();
+
+        // Drain force-settlement first, then latch.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        c.begin_drain_at(0);
+        let snap = c.poll_drain_at(12_000);
+        assert_eq!((snap.completed, snap.aborted), (0, 1));
+        c.latch_shared_integrity_at(IntegrityCauseScope::SharedRegistry, "registry", 12_001);
+        assert_eq!(
+            a.snapshot().unwrap().terminal,
+            Some(TerminalOutcome::Cancelled),
+            "latch does not rewrite the committed outcome"
+        );
+        let mut enqueued = false;
+        assert_eq!(
+            a.dispatch_if_live(|_| enqueued = true),
+            DispatchOutcome::RefusedNotLive
+        );
+        assert!(!enqueued);
+        assert_eq!(
+            a.refuse_dispatch_after_claim(),
+            DispatchOutcome::RefusedNotLive,
+            "same state, same classification, either order"
+        );
+        a.acknowledge_terminal();
+
+        // Committed SharedIntegrityFailure mirrors on both
+        // branches, whichever branch settles it first.
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        c.latch_shared_integrity(IntegrityCauseScope::Unknown, "test latch");
+        assert_eq!(
+            a.dispatch_if_live(|_| {}),
+            DispatchOutcome::RefusedSharedIntegrity
+        );
+        assert_eq!(
+            a.refuse_dispatch_after_claim(),
+            DispatchOutcome::RefusedSharedIntegrity,
+            "committed SharedIntegrityFailure mirrors on prior-claim branch"
+        );
+        a.acknowledge_terminal();
+
+        let c = AdmissionCoordinator::new(1, 10);
+        let a = c.admit(1).unwrap();
+        assert_eq!(a.start(), Ok(()));
+        c.latch_shared_integrity(IntegrityCauseScope::Unknown, "test latch");
+        assert_eq!(
+            a.refuse_dispatch_after_claim(),
+            DispatchOutcome::RefusedSharedIntegrity
+        );
+        assert_eq!(
+            a.dispatch_if_live(|_| {}),
+            DispatchOutcome::RefusedSharedIntegrity,
+            "committed SharedIntegrityFailure mirrors on dispatch branch"
+        );
+        a.acknowledge_terminal();
     }
 
     #[test]
