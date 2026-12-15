@@ -56,6 +56,37 @@ jobs:
       - name: Verify release-packet signing behavior
         run: bun test scripts/verify-release-packet.test.ts
 
+  # Live-Postgres suite (q-capability-postgres/tests/live.rs) is operator-run
+  # and skipped by `cargo test` unless VELQU_PG_LIVE_TEST=1, so the verify
+  # matrix above never exercises it. Run it here against the exact pinned
+  # benchmark stack (postgres:17.5-alpine3.22, seeded) on x86 only; the arm
+  # lane already covers compilation/portability in the matrix above.
+  live-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (pinned)
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+
+      - name: Start benchmark Postgres and seed
+        run: |
+          cd benchmarks/real-world
+          docker compose up -d --wait
+          ./reset.sh
+
+      - name: Live Postgres tests
+        env:
+          VELQU_PG_LIVE_TEST: "1"
+        run: cargo test -p q-capability-postgres --test live -- --nocapture
+
+      - name: Stop benchmark Postgres
+        if: always()
+        run: cd benchmarks/real-world && docker compose down -v
+
   okf-only:
     runs-on: ubuntu-latest
     timeout-minutes: 5
