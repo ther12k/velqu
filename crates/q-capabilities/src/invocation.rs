@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::shared_handles::SharedAcrossWorkers;
+use crate::worker_fleet::{InvocationOwner, TerminalOutcome, TerminalSettlement, WorkerIdentity};
 
 /// Default live-invocation tracking capacity.
 pub const DEFAULT_INVOCATION_TRACKING_CAPACITY: usize = 4_096;
@@ -62,9 +63,22 @@ impl std::fmt::Display for TrackError {
 
 impl std::error::Error for TrackError {}
 
+/// Fenced-settlement rejection. Closed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleError {
+    NotTracked,
+    OwnerMismatch { recorded: InvocationOwner },
+}
+
+struct OwnershipRecord {
+    owner: InvocationOwner,
+    settlement: TerminalSettlement,
+}
+
 struct OwnershipInner {
-    /// invocation id -> owning worker. Bounded by `capacity`.
-    owners: HashMap<u64, usize>,
+    /// invocation id -> generation-fenced owner + terminal CAS cell.
+    /// Bounded by `capacity`.
+    owners: HashMap<u64, OwnershipRecord>,
     registered: u64,
     settled: u64,
     rejected_at_capacity: u64,
@@ -124,6 +138,20 @@ impl InvocationOwnership {
     /// admission, before the job reaches the worker. Typed rejection —
     /// never a block, never silent growth.
     pub fn track(&self, id: u64, worker: usize) -> Result<(), TrackError> {
+        self.track_owned(InvocationOwner {
+            identity: WorkerIdentity {
+                worker_index: worker,
+                generation: 0,
+            },
+            invocation_id: id,
+        })
+    }
+
+    /// Record a generation-fenced ownership binding (Packet 2
+    /// Phase 1, spec B4). Same bounds as `track`.
+    pub fn track_owned(&self, owner: InvocationOwner) -> Result<(), TrackError> {
+        let worker = owner.identity.worker_index;
+        let id = owner.invocation_id;
         if worker >= self.workers {
             let err = TrackError::UnknownWorker {
                 worker,
@@ -134,9 +162,12 @@ impl InvocationOwnership {
             return Err(err);
         }
         let mut g = self.inner.lock().unwrap();
-        if let Some(&existing) = g.owners.get(&id) {
+        if let Some(existing) = g.owners.get(&id) {
+            let existing_worker = existing.owner.identity.worker_index;
             g.rejected_duplicate = g.rejected_duplicate.saturating_add(1);
-            return Err(TrackError::AlreadyTracked { worker: existing });
+            return Err(TrackError::AlreadyTracked {
+                worker: existing_worker,
+            });
         }
         if g.owners.len() >= self.capacity {
             g.rejected_at_capacity = g.rejected_at_capacity.saturating_add(1);
@@ -144,7 +175,13 @@ impl InvocationOwnership {
                 capacity: self.capacity,
             });
         }
-        g.owners.insert(id, worker);
+        g.owners.insert(
+            id,
+            OwnershipRecord {
+                owner,
+                settlement: TerminalSettlement::new(),
+            },
+        );
         g.registered = g.registered.saturating_add(1);
         Ok(())
     }
@@ -152,7 +189,63 @@ impl InvocationOwnership {
     /// Owning worker of `id`, if live. The cancel-route lookup: a
     /// cancellation for `id` is delivered to exactly this worker.
     pub fn owner_of(&self, id: u64) -> Option<usize> {
-        self.inner.lock().unwrap().owners.get(&id).copied()
+        self.inner
+            .lock()
+            .unwrap()
+            .owners
+            .get(&id)
+            .map(|r| r.owner.identity.worker_index)
+    }
+
+    /// Full generation-fenced owner of `id`, if live.
+    pub fn owner_record_of(&self, id: u64) -> Option<InvocationOwner> {
+        self.inner.lock().unwrap().owners.get(&id).map(|r| r.owner)
+    }
+
+    /// Terminal CAS settlement (spec P1.7): removes the binding and
+    /// commits `outcome` exactly once. `Some((owner, outcome))` for
+    /// the single winner; a racing second settlement observes `None`
+    /// and cannot overturn the linearized outcome.
+    pub fn settle_terminal(
+        &self,
+        id: u64,
+        outcome: TerminalOutcome,
+    ) -> Option<(InvocationOwner, TerminalOutcome)> {
+        let mut g = self.inner.lock().unwrap();
+        let record = g.owners.remove(&id)?;
+        let committed = record
+            .settlement
+            .try_settle(outcome)
+            .expect("record removed under lock settles exactly once");
+        g.settled = g.settled.saturating_add(1);
+        Some((record.owner, committed))
+    }
+
+    /// Fenced settlement: only the recorded generation may settle
+    /// its invocation. A stale generation attempting to settle a
+    /// replacement's invocation is rejected and the binding survives
+    /// (spec B4).
+    pub fn settle_terminal_as(
+        &self,
+        owner: InvocationOwner,
+        outcome: TerminalOutcome,
+    ) -> Result<(InvocationOwner, TerminalOutcome), SettleError> {
+        let mut g = self.inner.lock().unwrap();
+        match g.owners.get(&owner.invocation_id) {
+            None => Err(SettleError::NotTracked),
+            Some(record) if record.owner != owner => Err(SettleError::OwnerMismatch {
+                recorded: record.owner,
+            }),
+            Some(_) => {
+                let record = g.owners.remove(&owner.invocation_id).unwrap();
+                let committed = record
+                    .settlement
+                    .try_settle(outcome)
+                    .expect("record removed under lock settles exactly once");
+                g.settled = g.settled.saturating_add(1);
+                Ok((record.owner, committed))
+            }
+        }
     }
 
     /// Perform the terminal transition for `id`: remove the binding and
@@ -162,9 +255,10 @@ impl InvocationOwnership {
     /// for cancellation and shutdown reporting.
     pub fn settle(&self, id: u64) -> Option<usize> {
         let mut g = self.inner.lock().unwrap();
-        let owner = g.owners.remove(&id)?;
+        let record = g.owners.remove(&id)?;
+        let _ = record.settlement.try_settle(TerminalOutcome::Failure);
         g.settled = g.settled.saturating_add(1);
-        Some(owner)
+        Some(record.owner.identity.worker_index)
     }
 
     /// Live (tracked, unsettled) invocations.
@@ -180,7 +274,7 @@ impl InvocationOwnership {
             .unwrap()
             .owners
             .values()
-            .filter(|&&w| w == worker)
+            .filter(|r| r.owner.identity.worker_index == worker)
             .count()
     }
 
@@ -191,7 +285,7 @@ impl InvocationOwnership {
         let mut ids: Vec<u64> = g
             .owners
             .iter()
-            .filter(|(_, &w)| w == worker)
+            .filter(|(_, r)| r.owner.identity.worker_index == worker)
             .map(|(&id, _)| id)
             .collect();
         ids.sort_unstable();
@@ -202,7 +296,11 @@ impl InvocationOwnership {
     /// audit enumerates the exact orphan set if any).
     pub fn snapshot(&self) -> Vec<(u64, usize)> {
         let g = self.inner.lock().unwrap();
-        let mut all: Vec<(u64, usize)> = g.owners.iter().map(|(&id, &w)| (id, w)).collect();
+        let mut all: Vec<(u64, usize)> = g
+            .owners
+            .iter()
+            .map(|(&id, r)| (id, r.owner.identity.worker_index))
+            .collect();
         all.sort_unstable();
         all
     }
@@ -446,5 +544,58 @@ mod tests {
         let s = reg.stats();
         assert_eq!((s.registered, s.settled, s.pending), (200, 200, 0));
         assert!(reg.snapshot().is_empty());
+    }
+    #[test]
+    fn generation_fenced_ownership_and_terminal_settlement() {
+        let reg = InvocationOwnership::new(2);
+        let owner = InvocationOwner {
+            identity: WorkerIdentity {
+                worker_index: 1,
+                generation: 3,
+            },
+            invocation_id: 9,
+        };
+        reg.track_owned(owner).unwrap();
+        assert_eq!(reg.owner_record_of(9), Some(owner));
+        assert_eq!(reg.owner_of(9), Some(1));
+        let (settled_owner, outcome) = reg.settle_terminal(9, TerminalOutcome::Success).unwrap();
+        assert_eq!((settled_owner, outcome), (owner, TerminalOutcome::Success));
+        // Second settlement cannot overturn the linearized outcome.
+        assert_eq!(reg.settle_terminal(9, TerminalOutcome::Cancelled), None);
+        assert_eq!(reg.stats().settled, 1);
+    }
+
+    #[test]
+    fn stale_generation_cannot_settle_replacement_invocation() {
+        let reg = InvocationOwnership::new(1);
+        let replacement = InvocationOwner {
+            identity: WorkerIdentity {
+                worker_index: 0,
+                generation: 1,
+            },
+            invocation_id: 5,
+        };
+        reg.track_owned(replacement).unwrap();
+        let stale = InvocationOwner {
+            identity: WorkerIdentity {
+                worker_index: 0,
+                generation: 0,
+            },
+            invocation_id: 5,
+        };
+        assert_eq!(
+            reg.settle_terminal_as(stale, TerminalOutcome::Cancelled),
+            Err(SettleError::OwnerMismatch {
+                recorded: replacement
+            })
+        );
+        assert_eq!(reg.pending(), 1, "binding survives stale settle attempt");
+        assert!(reg
+            .settle_terminal_as(replacement, TerminalOutcome::Success)
+            .is_ok());
+        assert_eq!(
+            reg.settle_terminal_as(replacement, TerminalOutcome::Success),
+            Err(SettleError::NotTracked)
+        );
     }
 }
