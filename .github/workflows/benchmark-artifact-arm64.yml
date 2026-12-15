@@ -13,8 +13,11 @@ name: benchmark-artifact-arm64
 # The two are recorded separately in artifact-metadata.json and in the
 # artifact name; a checkout that does not land exactly on subjectSha
 # fails the run instead of silently building something else.
-# Artifact layout preserves repo-relative paths, so extracting it gives
-# a tree the harness (benchmarks/harness/warm.ts) can run from directly.
+# The staged tree is packaged as a single tar (upload-artifact alone
+# would strip exec modes, hidden files, and symlinks); tar preserves
+# modes, hidden files, and relative in-tree symlinks. Extracting the
+# tar gives a tree the harness (benchmarks/harness/warm.ts) can run
+# from directly. SHA256SUMS inside the tar covers every staged file.
 
 on:
   workflow_dispatch:
@@ -143,10 +146,69 @@ jobs:
           du -sh "$stage"
           ls -la "$stage/target/release" "$stage/baselines/raw-rust/target/release" "$stage/examples/proof/dist"
 
-      - name: Upload benchmark artifact
+      - name: Package staged tree as single tar and verify extraction
+        run: |
+          set -euo pipefail
+          stage="$STAGE"
+          test -x "$stage/target/release/velqu-runtime"
+          test -x "$stage/baselines/raw-rust/target/release/velqu-baseline-raw-rust"
+          # Reject absolute or out-of-tree symlinks: the extracted tree
+          # must be self-contained on the benchmark host.
+          while IFS= read -r -d '' link; do
+            target="$(readlink "$link")"
+            case "$target" in
+              /*) echo "::error::absolute symlink in staged tree: $link -> $target"; exit 1 ;;
+            esac
+            resolved="$(realpath -m "$(dirname "$link")/$target")"
+            case "$resolved" in
+              "$stage"|"$stage"/*) ;;
+              *) echo "::error::symlink escapes staged tree: $link -> $target"; exit 1 ;;
+            esac
+          done < <(find "$stage" -type l -print0)
+          # No secrets in the artifact.
+          while IFS= read -r -d '' f; do
+            case "$(basename "$f")" in
+              .env.example|.env.sample) ;;
+              .env|.env.*|*.pem|*.key|id_rsa*|id_ed25519*)
+                echo "::error::secret-like file in staged tree: $f"; exit 1 ;;
+            esac
+          done < <(find "$stage" -type f -print0)
+          # Manifest inside the staged tree, verified before packaging.
+          (cd "$stage" && sha256sum --check --strict SHA256SUMS > /dev/null)
+          tar_file="$RUNNER_TEMP/benchmark-artifact-arm64.tar"
+          tar --sort=name --numeric-owner --owner=0 --group=0 \
+            -cf "$tar_file" -C "$stage" .
+          tar_sha256="$(sha256sum "$tar_file" | cut -d' ' -f1)"
+          echo "tar: $tar_file"
+          echo "tarSha256=$tar_sha256"
+          {
+            echo "### benchmark-artifact-arm64"
+            echo "- subjectSha: $SUBJECT_SHA"
+            echo "- workflowSha: $GITHUB_SHA"
+            echo "- tarSha256: $tar_sha256"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "TAR_FILE=$tar_file" >> "$GITHUB_ENV"
+          echo "TAR_SHA256=$tar_sha256" >> "$GITHUB_ENV"
+          # Verify the packaged tar round-trips: no absolute or
+          # parent-escaping entries, manifest checks out after
+          # extraction, and binaries keep their exec mode.
+          if tar -tf "$tar_file" | grep -Eq '^/|(^|/)\.\.(/|$)'; then
+            echo "::error::tar contains absolute or parent-escaping entries"
+            exit 1
+          fi
+          extract="$RUNNER_TEMP/benchmark-artifact-extract"
+          mkdir -p "$extract"
+          tar -xf "$tar_file" -C "$extract"
+          (cd "$extract" && sha256sum --check --strict SHA256SUMS > /dev/null)
+          test -x "$extract/target/release/velqu-runtime"
+          test -x "$extract/baselines/raw-rust/target/release/velqu-baseline-raw-rust"
+          echo "extracted manifest verified; binaries executable"
+
+      - name: Upload benchmark artifact (tar only)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: benchmark-artifact-arm64-subject-${{ env.SUBJECT_SHA }}-workflow-${{ github.sha }}
-          path: ${{ env.STAGE }}
+          path: ${{ env.TAR_FILE }}
+          compression-level: 0
           retention-days: 7
           if-no-files-found: error
