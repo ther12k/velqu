@@ -331,6 +331,20 @@ pub(crate) struct WorkerShared {
     /// disarms a later latch episode.
     pub latch_interrupt_at_ns: AtomicU64,
     pub latch_interrupt_epoch: AtomicU64,
+    /// Durable cleared-through watermark (Dot P2): the highest
+    /// latch epoch a fresh dispatch has cleared. The latch
+    /// caller arms workers AFTER releasing the coordinator
+    /// lock, so a valid reopen + fresh clear can linearize
+    /// before a delayed arm of the same episode reaches a
+    /// worker; without this watermark that late arm would set
+    /// an already-expired deadline and interrupt fresh work.
+    /// An arm at or below the watermark is refused forever.
+    /// Arm/clear transitions are serialized by
+    /// `latch_interrupt_lock` so epoch, deadline, and
+    /// watermark are one coherent state; the interrupt check
+    /// itself stays a lock-free atomic read.
+    pub latch_cleared_through_epoch: AtomicU64,
+    pub latch_interrupt_lock: Mutex<()>,
 }
 
 impl WorkerShared {
@@ -377,6 +391,8 @@ impl WorkerShared {
             interrupt_at_ns: AtomicU64::new(u64::MAX),
             latch_interrupt_at_ns: AtomicU64::new(u64::MAX),
             latch_interrupt_epoch: AtomicU64::new(0),
+            latch_cleared_through_epoch: AtomicU64::new(0),
+            latch_interrupt_lock: Mutex::new(()),
         }
     }
 
@@ -400,10 +416,21 @@ impl WorkerShared {
     }
 
     /// Arm the recoverable latch interrupt for coordinator latch
-    /// `epoch` (spec B5). Epoch is published before the deadline
-    /// so a concurrent fenced clear either observes the new
-    /// epoch (and refuses/restores) or linearizes before it.
+    /// `epoch` (spec B5). Serialized with clears under
+    /// `latch_interrupt_lock`: an arm whose episode a fresh
+    /// dispatch already cleared (epoch at or below the durable
+    /// cleared-through watermark) is refused — the latch caller
+    /// arms after releasing the coordinator lock, so a valid
+    /// reopen + fresh clear can linearize first and this
+    /// delayed arm must not interrupt fresh work (Dot P2).
     pub(crate) fn request_latch_interrupt(&self, at: Instant, epoch: u64) {
+        let _guard = self
+            .latch_interrupt_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if epoch <= self.latch_cleared_through_epoch.load(Ordering::SeqCst) {
+            return;
+        }
         let ns = u64::try_from(at.saturating_duration_since(self.epoch).as_nanos())
             .unwrap_or(u64::MAX - 1)
             .min(u64::MAX - 1);
@@ -412,35 +439,27 @@ impl WorkerShared {
         self.latch_interrupt_at_ns.fetch_min(ns, Ordering::SeqCst);
     }
 
-    /// Clear the latch interrupt iff it was armed by an episode
-    /// at or before `through_epoch` — the epoch the host
-    /// observed under the coordinator lock when it linearized a
-    /// fresh dispatch. A later episode (epoch > through) is
-    /// never disarmed: if one arms concurrently with the clear,
-    /// the deadline is restored so its in-flight work (which
-    /// includes the invocation this clear preceded) is still
-    /// interrupted. Runs on the worker thread via FIFO message,
-    /// after older queued cancels/invokes.
+    /// Clear the latch interrupt for episodes at or before
+    /// `through_epoch` — the epoch the host observed under the
+    /// coordinator lock when it linearized a fresh dispatch —
+    /// and durably advance the cleared-through watermark, even
+    /// when no deadline is armed yet: a delayed arm of a
+    /// cleared episode arriving afterwards is refused by the
+    /// watermark instead of interrupting fresh work (Dot P2).
+    /// A later episode (epoch > through) already armed is
+    /// never disarmed. Runs on the worker thread via FIFO
+    /// message, after older queued cancels/invokes.
     pub(crate) fn clear_latch_interrupt(&self, through_epoch: u64) {
+        let _guard = self
+            .latch_interrupt_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.latch_cleared_through_epoch
+            .fetch_max(through_epoch, Ordering::SeqCst);
         if self.latch_interrupt_epoch.load(Ordering::SeqCst) > through_epoch {
             return;
         }
-        let armed = self.latch_interrupt_at_ns.load(Ordering::SeqCst);
-        if armed == u64::MAX {
-            return;
-        }
-        if self
-            .latch_interrupt_at_ns
-            .compare_exchange(armed, u64::MAX, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-            && self.latch_interrupt_epoch.load(Ordering::SeqCst) > through_epoch
-        {
-            // A later episode armed while clearing: restore an
-            // expired deadline (the armed value was already due)
-            // so that episode's interrupt is not lost.
-            self.latch_interrupt_at_ns
-                .fetch_min(armed, Ordering::SeqCst);
-        }
+        self.latch_interrupt_at_ns.store(u64::MAX, Ordering::SeqCst);
     }
 
     pub(crate) fn stats(&self) -> EngineStats {
@@ -4818,6 +4837,61 @@ mod tests {
             shared.interrupt_at_ns.load(Ordering::SeqCst),
             u64::MAX,
             "shutdown deadline never armed by latch path"
+        );
+    }
+
+    #[test]
+    fn delayed_latch_arm_after_fresh_clear_is_refused_by_watermark() {
+        // Dot P2 barrier ordering: the latch caller pauses after
+        // the coordinator mutation, before arming the worker.
+        // A valid reopen + fresh dispatch clears through that
+        // epoch first (no deadline armed yet); the delayed arm
+        // then resumes and must be refused by the durable
+        // cleared-through watermark, never interrupting fresh
+        // work. A later episode still arms normally.
+        let shared = Arc::new(WorkerShared::new());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let delayed_arm = {
+            let shared = Arc::clone(&shared);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                shared.request_latch_interrupt(Instant::now(), 3);
+            })
+        };
+        // Fresh clear linearizes while the old arm is parked.
+        shared.clear_latch_interrupt(3);
+        assert_eq!(
+            shared.latch_cleared_through_epoch.load(Ordering::SeqCst),
+            3,
+            "clear advances the watermark even with nothing armed"
+        );
+        barrier.wait();
+        delayed_arm.join().expect("delayed arm thread");
+        assert!(
+            !shared.interrupt_requested(),
+            "delayed arm of a cleared episode must not interrupt fresh work"
+        );
+        assert_eq!(
+            shared.latch_interrupt_at_ns.load(Ordering::SeqCst),
+            u64::MAX,
+            "refused arm leaves no deadline behind"
+        );
+        // Later episode is above the watermark and arms.
+        shared.request_latch_interrupt(Instant::now(), 4);
+        assert!(
+            shared.interrupt_requested(),
+            "later latch episode still interrupts"
+        );
+        shared.clear_latch_interrupt(4);
+        assert!(!shared.interrupt_requested());
+        // Re-arming a cleared episode stays refused forever.
+        shared.request_latch_interrupt(Instant::now(), 4);
+        assert!(!shared.interrupt_requested());
+        assert_eq!(
+            shared.interrupt_at_ns.load(Ordering::SeqCst),
+            u64::MAX,
+            "shutdown interrupt stays independent throughout"
         );
     }
 }

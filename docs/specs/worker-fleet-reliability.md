@@ -550,7 +550,16 @@ to the latch epoch, and a fresh (post-reopen, untainted)
 dispatch clears exactly the episodes linearized before it
 through the worker FIFO immediately ahead of its invoke, so
 retained workers run fresh work after a valid reopen while a
-later episode is never disarmed by an earlier clear. A
+later episode is never disarmed by an earlier clear. The
+clear durably advances a per-worker cleared-through watermark
+even when no deadline is armed yet, and arm/clear transitions
+are serialized: the latch caller arms workers after releasing
+the coordinator lock, so a valid reopen + fresh clear can
+linearize before a delayed arm of the same episode reaches a
+worker — that late arm is refused by the watermark and never
+interrupts fresh work, while a later episode above the
+watermark still arms. The shutdown interrupt stays
+independent of the latch interrupt throughout. A
 latch-sweep cancel claim consumed before dispatch refuses at
 the dispatch gate typed `shared-integrity` /
 `SharedIntegrityFailure` — the consumed claim never degrades
