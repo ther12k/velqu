@@ -437,10 +437,15 @@ is set — no unauthenticated surface, actions audit-logged
 without the token. Artifact-identity revalidation verifies
 current runtime evidence before honoring attestation: every
 current generation must report the frozen fingerprint loaded
-AND every slot's generation must have advanced past the
-incident-bound baseline captured at latch time (replaced +
-self-checked after that incident; a later same-scope incident
-resets the baseline), else the attempt is rejected
+AND every slot's coordinator-committed generation must have
+advanced past the incident-bound baseline of committed
+generations captured at latch time (replaced + self-checked
+after that incident; a tentative health-handle install before
+the coordinator commits RecoveryOk, or its rollback, never
+counts; a later same-scope incident resets the baseline, and
+baseline publish/clear are bound to their incident generation
+so an older incident can neither overwrite nor erase a newer
+incident's evidence), else the attempt is rejected
 `RepairNotVerified` with the latch standing. Fingerprint
 equality of the retained set alone is not repair — the latch
 may come from a replacement self-check mismatch that was

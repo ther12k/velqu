@@ -957,13 +957,19 @@ impl MultiEngineHealth {
         // frozen fingerprint before install, so counting its
         // transition is sound; a retained generation that
         // merely reports the right fingerprint is not repair.
+        // Baseline = coordinator-COMMITTED generations (Dot
+        // P2), never health-handle generations: a tentative
+        // replacement install publishes its handle before the
+        // coordinator commits RecoveryOk, and a rollback can
+        // restore the predecessor — neither may count as
+        // repair, in the baseline or at revalidation.
         let baseline_generations = (cause == q_capabilities::IntegrityCauseScope::ArtifactIdentity)
             .then(|| {
-                self.workers_snapshot_generation()
-                    .iter()
-                    .map(|(generation, _)| *generation)
-                    .collect::<Vec<_>>()
-            });
+                (0..self.worker_count())
+                    .map(|idx| self.coordinator.identity(idx).map(|id| id.generation))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
         let snapshot = self.coordinator.latch_shared_integrity_with_sweep(
             cause,
             evidence,
@@ -996,7 +1002,7 @@ impl MultiEngineHealth {
                 .find(|c| c.scope == q_capabilities::IntegrityCauseScope::ArtifactIdentity)
                 .map(|c| c.generation);
             if let Some(cause_generation) = cause_generation {
-                *self.artifact_incident_baseline.lock().unwrap() = Some(ArtifactIncidentBaseline {
+                self.publish_artifact_baseline(ArtifactIncidentBaseline {
                     cause_generation,
                     generations,
                 });
@@ -1057,6 +1063,11 @@ impl MultiEngineHealth {
         proof: q_capabilities::RevalidationProof,
         operator_authorized: bool,
     ) -> Result<q_capabilities::RevalidationOutcome, q_capabilities::RevalidationError> {
+        // The incident generation this call consumes, so
+        // cleanup clears only ITS baseline (Dot P2): a newer
+        // incident may publish its baseline before this call
+        // reaches cleanup, and that evidence must survive.
+        let mut consumed_artifact_generation = None;
         if proof.scope() == q_capabilities::IntegrityCauseScope::ArtifactIdentity
             && operator_authorized
         {
@@ -1070,6 +1081,7 @@ impl MultiEngineHealth {
                     .iter()
                     .find(|c| c.scope == q_capabilities::IntegrityCauseScope::ArtifactIdentity)
                     .map(|c| c.generation);
+                consumed_artifact_generation = incident_generation;
                 let verified = self
                     .expected_artifact_fingerprint
                     .get()
@@ -1084,14 +1096,31 @@ impl MultiEngineHealth {
                             // fail closed, restart-only.
                             return false;
                         };
-                        let current = self.workers_snapshot_generation();
-                        !current.is_empty()
-                            && current.len() == baseline.generations.len()
-                            && current.iter().zip(&baseline.generations).all(
-                                |((generation, w), baseline_generation)| {
-                                    generation > baseline_generation
-                                        && w.loaded_fingerprint().as_deref()
-                                            == Some(expected.as_str())
+                        // Coordinator-COMMITTED generations only
+                        // (Dot P2): the driver publishes the fresh
+                        // health handle before `complete_replacement`
+                        // commits RecoveryOk and rolls it back if
+                        // completion refuses (e.g. drain won). A
+                        // tentative install — or its rollback —
+                        // must never qualify as repair. The frozen
+                        // fingerprint is read from the handle of
+                        // that same committed identity (current or
+                        // retained-retired), binding both facts to
+                        // one generation. Once committed, no
+                        // rollback path exists for that generation,
+                        // so the check cannot be undone behind the
+                        // coordinator revalidation below.
+                        !baseline.generations.is_empty()
+                            && baseline.generations.iter().enumerate().all(
+                                |(idx, baseline_generation)| {
+                                    self.coordinator.identity(idx).is_some_and(|identity| {
+                                        identity.generation > *baseline_generation
+                                            && self
+                                                .handle_for(identity)
+                                                .and_then(|h| h.loaded_fingerprint())
+                                                .as_deref()
+                                                == Some(expected.as_str())
+                                    })
                                 },
                             )
                     });
@@ -1103,13 +1132,43 @@ impl MultiEngineHealth {
         let outcome = self
             .coordinator
             .revalidate_shared_integrity(proof, operator_authorized);
-        if outcome.is_ok() && proof.scope() == q_capabilities::IntegrityCauseScope::ArtifactIdentity
-        {
-            // The artifact cause cleared; its baseline is
-            // spent. A future incident captures a fresh one.
-            *self.artifact_incident_baseline.lock().unwrap() = None;
+        if outcome.is_ok() {
+            if let Some(cause_generation) = consumed_artifact_generation {
+                // Clear only the consumed incident's baseline
+                // (Dot P2): a newer incident's baseline,
+                // published while this call was in flight, is
+                // its repair evidence and must survive.
+                self.clear_artifact_baseline(cause_generation);
+            }
         }
         outcome
+    }
+
+    /// Publish one incident's repair baseline (Dot P2). Cause
+    /// generations mint monotonically, so a late publication
+    /// for an older incident never overwrites a newer
+    /// incident's baseline; a newer incident replaces it.
+    fn publish_artifact_baseline(&self, baseline: ArtifactIncidentBaseline) {
+        let mut slot = self.artifact_incident_baseline.lock().unwrap();
+        let stale = slot
+            .as_ref()
+            .is_some_and(|existing| existing.cause_generation > baseline.cause_generation);
+        if !stale {
+            *slot = Some(baseline);
+        }
+    }
+
+    /// Clear the baseline only if it still belongs to
+    /// `cause_generation` (Dot P2): cleanup for an older
+    /// incident must not erase a newer incident's evidence.
+    fn clear_artifact_baseline(&self, cause_generation: u64) {
+        let mut slot = self.artifact_incident_baseline.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|existing| existing.cause_generation == cause_generation)
+        {
+            *slot = None;
+        }
     }
 
     /// Operator reset of one slot's restart budget (spec
@@ -5595,9 +5654,12 @@ mod operator_detector_tests {
         );
         assert!(health.integrity_latch().is_some(), "latch stands");
 
-        // Replace the generation (fresh engine, same frozen
-        // artifact, self-checked identity via fingerprint):
-        // now the transition past the baseline verifies.
+        // Tentative replacement (Dot P2): the driver publishes
+        // the fresh health handle BEFORE the coordinator
+        // commits RecoveryOk. That install alone — and its
+        // rollback — must never qualify as repair.
+        health.coordinator.quarantine(0);
+        let ticket = health.begin_replacement(0).expect("begin replacement");
         let mut fresh = QuickJsEngine::spawn(
             q_engine_quickjs::QuickJsConfig::default(),
             tokio::runtime::Handle::current(),
@@ -5605,9 +5667,43 @@ mod operator_detector_tests {
         );
         load(&mut fresh);
         health.install_replacement_health(0, 1, fresh.health());
+        assert_eq!(
+            health.revalidate_shared_integrity(proof, true),
+            Err(q_capabilities::RevalidationError::RepairNotVerified),
+            "tentative (uncommitted) replacement is not repair"
+        );
+        assert!(health.integrity_latch().is_some(), "latch stands");
+        health.rollback_replacement_health(0, 1);
+        assert_eq!(
+            health.revalidate_shared_integrity(proof, true),
+            Err(q_capabilities::RevalidationError::RepairNotVerified),
+            "rolled-back replacement is not repair"
+        );
+        assert!(health.integrity_latch().is_some(), "latch stands");
+
+        // Commit the replacement through the coordinator
+        // (self-checked identity via fingerprint): only the
+        // committed generation transition past the baseline
+        // verifies.
+        health.install_replacement_health(0, 1, fresh.health());
+        let report = fresh.self_check(&expected);
+        assert!(report.is_complete(), "self-check report: {report:?}");
+        let identity = health
+            .complete_replacement(
+                ticket,
+                q_capabilities::SelfCheckProof {
+                    pack_loaded: true,
+                    artifact_identity_verified: report.artifact_identity_verified,
+                    trivial_handler_ok: report.trivial_handler_ok,
+                    accounting_zero: report.accounting_zero
+                        && fresh.bridge_snapshot().live_slots == 0,
+                },
+            )
+            .expect("complete replacement");
+        assert_eq!(identity.generation, 1);
         let outcome = health
             .revalidate_shared_integrity(proof, true)
-            .expect("post-incident replacement reopens");
+            .expect("committed post-incident replacement reopens");
         assert!(matches!(
             outcome,
             q_capabilities::RevalidationOutcome::Reopened { .. }
@@ -5615,6 +5711,37 @@ mod operator_detector_tests {
         assert!(health.integrity_latch().is_none());
         fresh.shutdown();
         engine.shutdown();
+    }
+
+    /// Dot P2: baseline publish/clear are incident-bound. A
+    /// newer incident's baseline survives both a late
+    /// publication for the older incident and the older
+    /// incident's cleanup; only its own cleanup clears it.
+    #[test]
+    fn artifact_baseline_publish_clear_are_incident_bound() {
+        let health = MultiEngineHealth::new(Vec::new(), 4);
+        let baseline = |cause_generation: u64| ArtifactIncidentBaseline {
+            cause_generation,
+            generations: vec![cause_generation],
+        };
+        let current = |health: &MultiEngineHealth| {
+            health
+                .artifact_incident_baseline
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|b| b.cause_generation)
+        };
+        // Incident A publishes, incident B supersedes it, then
+        // A's late publication and A's cleanup both land.
+        health.publish_artifact_baseline(baseline(1));
+        health.publish_artifact_baseline(baseline(2));
+        health.publish_artifact_baseline(baseline(1));
+        assert_eq!(current(&health), Some(2), "late older publish dropped");
+        health.clear_artifact_baseline(1);
+        assert_eq!(current(&health), Some(2), "older cleanup keeps newer");
+        health.clear_artifact_baseline(2);
+        assert_eq!(current(&health), None, "own cleanup clears");
     }
 
     /// Dot P3: duplicate JSON fields reject at decode —
