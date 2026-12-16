@@ -13,7 +13,7 @@ test("retains all-error cells without inventing latency statistics", async () =>
     const baseline = join(root, "baselines/raw-bun");
     mkdirSync(harness, { recursive: true });
     mkdirSync(baseline, { recursive: true });
-    for (const name of ["warm.ts", "warm-stats.ts", "warm-measure.ts", "warm-routes.ts", "warm-process.ts"]) {
+    for (const name of ["warm.ts", "warm-stats.ts", "warm-measure.ts", "warm-routes.ts", "warm-process.ts", "evidence.ts"]) {
       copyFileSync(join(import.meta.dir, name), join(harness, name));
     }
     writeFileSync(join(baseline, "server.ts"), `
@@ -160,7 +160,7 @@ test("wrong payload + SIGTERM-ignoring candidate: measured failure rows, bounded
     const baseline = join(root, "baselines/raw-bun");
     mkdirSync(harness, { recursive: true });
     mkdirSync(baseline, { recursive: true });
-    for (const name of ["warm.ts", "warm-stats.ts", "warm-measure.ts", "warm-routes.ts", "warm-process.ts"]) {
+    for (const name of ["warm.ts", "warm-stats.ts", "warm-measure.ts", "warm-routes.ts", "warm-process.ts", "evidence.ts"]) {
       copyFileSync(join(import.meta.dir, name), join(harness, name));
     }
     writeFileSync(join(baseline, "server.ts"), `

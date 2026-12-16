@@ -7,8 +7,9 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, } from "node:fs";
 import { availableParallelism, cpus, hostname, release, type as osType, version as osVersion } from "node:os";
+import { writeFileAtomic } from "./evidence";
 import { measureWarmLoad, WARM_METHODOLOGY_VERSION, type WarmMeasureResult } from "./warm-measure";
 import { runCellsUntilTeardownFailure, terminateProcess, type TeardownResult } from "./warm-process";
 import { WARM_ROUTES, type WarmRoute } from "./warm-routes";
@@ -305,7 +306,7 @@ async function main() {
   // Persist after every cell so partial evidence (including a failed
   // teardown row) is on disk before the run stops or crashes.
   const persist = () => {
-    writeFileSync(rawPath, results.map((row) => JSON.stringify(row)).join("\n") + (results.length ? "\n" : ""));
+    writeFileAtomic(rawPath, results.map((row) => JSON.stringify(row)).join("\n") + (results.length ? "\n" : ""));
     const summary = {
       format: "velqu-warm-load-v6-goodput-accounting",
       methodologyVersion: WARM_METHODOLOGY_VERSION,
@@ -342,7 +343,7 @@ async function main() {
       raw: rawRelative,
       results,
     };
-    writeFileSync(`${outDir}/summary.json`, JSON.stringify(summary, null, 2));
+    writeFileAtomic(`${outDir}/summary.json`, JSON.stringify(summary, null, 2));
   };
 
   for (let repetition = 1; repetition <= repetitions && !stoppedEarly; repetition++) {
