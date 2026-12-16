@@ -66,6 +66,20 @@ export type SubjectProvenance = "declared-ref-only" | "build-attested";
  */
 export type RunRole = "primary" | "attempt";
 
+/**
+ * Canonical comparison record: the flat measurement-identity map a rerun
+ * must match exactly to supersede an incumbent — effective protocol inputs
+ * (duration, repetitions, concurrency, request timeout, warmup count,
+ * teardown grace), fixture/methodology/candidate identity, and the actual
+ * measured environment (host, platform/arch, CPU, OS type/release/version,
+ * toolchain). The harness builds ONE record from the config and environment
+ * it actually captured and stores that same record in both the summary and
+ * the manifest entry, so the supersede key can never drift from what was
+ * measured. Seed/randomization and subject/harness SHAs are excluded by
+ * construction (a correction may legitimately change those).
+ */
+export type ComparisonRecord = Record<string, string>;
+
 export interface EvidenceEntryInput {
   /** Declared subject revision ref (see subjectProvenance for its strength). */
   subjectSha: string;
@@ -100,6 +114,13 @@ export interface EvidenceEntryInput {
    */
   runId?: string | null;
   runRole?: RunRole | null;
+  /**
+   * Canonical comparison record (see ComparisonRecord). Null/absent only
+   * for legacy entries written before it existed; such entries are never
+   * comparable with record-carrying reruns (the missing protocol inputs
+   * cannot be proven identical), so they are preserved, not superseded.
+   */
+  comparisonRecord?: ComparisonRecord | null;
 }
 
 export interface EvidenceEntry extends Required<Omit<EvidenceEntryInput, "label">> {
@@ -171,6 +192,11 @@ export function validateEntryInput(input: EvidenceEntryInput): void {
   if (hasRunId && (typeof input.runId !== "string" || !input.runId)) fail("runId must be a non-empty string");
   if (hasRunRole && input.runRole !== "primary" && input.runRole !== "attempt")
     fail("runRole must be primary or attempt");
+  if (input.comparisonRecord != null) {
+    checkRecord("comparisonRecord", input.comparisonRecord);
+    if (Object.keys(input.comparisonRecord).length === 0)
+      fail("comparisonRecord must not be empty (omit it for legacy entries)");
+  }
 }
 
 function entryDigestOf(entry: Omit<EvidenceEntry, "entryDigest">): string {
@@ -202,6 +228,7 @@ export function appendEntry(chain: readonly EvidenceEntry[], input: EvidenceEntr
     label: input.label ?? null,
     runId: input.runId ?? null,
     runRole: input.runRole ?? null,
+    comparisonRecord: input.comparisonRecord ? { ...input.comparisonRecord } : null,
     prevEntryDigest: prev ? prev.entryDigest : null,
   };
   return { ...base, entryDigest: entryDigestOf(base) };
@@ -273,17 +300,21 @@ export function entryIsComplete(entry: EvidenceEntry): boolean {
 }
 
 /**
- * Measurement-identity key for supersede comparability: methodology,
- * fixture, candidate set/build modes, protocol flags, AND the execution
- * environment — measured host identity and toolchain. A rerun on a
- * different CPU/OS or Bun version is different evidence, not a correction
- * of the incumbent: it is preserved alongside (as an attempt) instead of
- * hiding the incumbent from the current view. Changing environment
- * therefore never supersedes; to retire evidence from an old environment,
- * that is an explicit operator decision outside this contract, not a
- * side effect of rerunning elsewhere. The seed is randomization, not
- * protocol, so it is excluded; subject/harness SHAs are what a
- * correction may legitimately change, so they are excluded too.
+ * Measurement-identity key for supersede comparability. When the entry
+ * carries a canonical comparisonRecord, that record IS the identity: it
+ * binds every effective protocol input (timeout, warmup, teardown grace,
+ * duration, repetitions, concurrency) and the actual measured environment
+ * (host, CPU, OS type/release/version, toolchain), so changing any one of
+ * them under the same run ID produces different evidence that is preserved
+ * alongside the incumbent (as an attempt), never a silent supersede.
+ * Changing environment therefore never supersedes; retiring evidence from
+ * an old environment is an explicit operator decision outside this
+ * contract. Legacy entries without a record fall back to the older
+ * field-derived key under a distinct marker, so a legacy incumbent and a
+ * record-carrying rerun are never comparable — the legacy protocol inputs
+ * were not recorded and cannot be proven identical. The seed is
+ * randomization, not protocol, so it is excluded; subject/harness SHAs
+ * are what a correction may legitimately change, so they are excluded too.
  */
 export function comparableKeyOf(parts: {
   methodologyVersion: string;
@@ -292,8 +323,12 @@ export function comparableKeyOf(parts: {
   runtimeFlags: string[];
   hostIdentity: string;
   toolchain: Record<string, string>;
+  comparisonRecord?: ComparisonRecord | null;
 }): string {
+  if (parts.comparisonRecord != null)
+    return canonicalJson({ comparisonRecord: parts.comparisonRecord });
   return canonicalJson({
+    legacyComparison: true,
     methodologyVersion: parts.methodologyVersion,
     fixtureDigest: parts.fixtureDigest,
     candidates: parts.buildConfig.candidates ?? null,

@@ -184,6 +184,24 @@ test("completed fixture run appends evidence manifest binding actual raw+summary
     expect(summaryArtifact.path).toMatch(/^benchmarks\/raw\/warm\/manifest-fixture\.summary\.[0-9a-f]{16}\.json$/);
     expect(summaryArtifact.sha256).toBe(sha256Hex(readFileSync(join(root, summaryArtifact.path))));
     expect(entry.artifacts.some((a) => a.path === "benchmarks/raw/warm/summary.json")).toBe(false);
+    // One canonical comparison record, identical in summary and manifest,
+    // binding the effective protocol inputs and OS identity actually used.
+    expect(entry.comparisonRecord).toEqual(summary.comparisonRecord);
+    expect(entry.comparisonRecord).toMatchObject({
+      requestTimeoutMs: "5000",
+      warmupRequests: "2",
+      teardownGraceMs: "5000",
+      candidates: "raw-bun",
+      durationSec: "1",
+      repetitions: "1",
+      concurrencyLevels: "1",
+    });
+    expect(entry.comparisonRecord!.osRelease.length).toBeGreaterThan(0);
+    expect(entry.comparisonRecord!.osVersion.length).toBeGreaterThan(0);
+    expect(entry.hostIdentity).toContain(entry.comparisonRecord!.osRelease);
+    expect(entry.runtimeFlags).toContain("requestTimeoutMs=5000");
+    expect(entry.runtimeFlags).toContain("warmupRequests=2");
+    expect(entry.runtimeFlags).toContain("teardownGraceMs=5000");
     validateChain(chain, entry.entryDigest);
     // Retention bound: 4 cells persisted 4 prefixes, only the final
     // (summary-pointed + manifest-bound) generation is retained.
@@ -207,6 +225,17 @@ test("completed fixture run appends evidence manifest binding actual raw+summary
     });
     verifyEntryArtifacts(chainB[0], root);
     verifyEntryArtifacts(chainB[1], root);
+    // Attestation bytes are retained immutably as a bound artifact: after
+    // the operator input file is removed, the archived evidence alone
+    // still verifies and rechecks the attestation digest.
+    const attestationArtifact = chainB[1].artifacts.find((a) => a.path.includes(".attestation."))!;
+    expect(attestationArtifact.path).toMatch(
+      /^benchmarks\/raw\/warm\/manifest-fixture-b\.attestation\.[0-9a-f]{16}\.json$/,
+    );
+    expect(attestationArtifact.sha256).toBe(chainB[1].buildAttestationDigest);
+    rmSync(join(root, "attestation.json"));
+    verifyEntryArtifacts(chainB[1], root);
+    expect(readFileSync(join(root, attestationArtifact.path), "utf8")).toBe(attestation);
 
     // Interrupted checkpoint of a later run: raw written, summary commit
     // never happens; both finalized entries still verify.

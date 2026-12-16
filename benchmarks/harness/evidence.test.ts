@@ -154,6 +154,65 @@ describe("evidence manifest chain", () => {
       input({ buildConfig: { ...cfg, failedCells: "1" }, runtimeFlags: flags }),
     );
     expect(entryIsComplete(failedCell)).toBe(false);
+
+    // Canonical comparison record: the supersede identity. One-at-a-time
+    // mutations of the effective protocol inputs and OS identity must each
+    // keep the old primary (recorded as attempt, never superseding).
+    const record = {
+      methodologyVersion: "warm-v6-goodput-accounting",
+      fixtureDigest: sha256Hex("fixture"),
+      candidates: "velqu",
+      buildModes: "velqu:release",
+      durationSec: "1",
+      repetitions: "1",
+      concurrencyLevels: "1",
+      requestTimeoutMs: "5000",
+      warmupRequests: "100",
+      teardownGraceMs: "5000",
+      hostname: "epyc-host-1",
+      platform: "linux",
+      arch: "x64",
+      cpuModel: "AMD EPYC",
+      logicalCores: "8",
+      osType: "Linux",
+      osRelease: "6.8.0-1",
+      osVersion: "#1 SMP",
+      toolchainBun: "1.4.0",
+    };
+    const recorded = appendEntry([], input({ ...attested, comparisonRecord: record }));
+    // Identical record (seed may still differ): supersedes.
+    expect(
+      shouldSupersede(
+        recorded,
+        input({ ...attested, comparisonRecord: { ...record }, runtimeFlags: [...flags.slice(0, 3), "seed=7"] }),
+        true,
+      ),
+    ).toBe(true);
+    for (const [field, value] of [
+      ["requestTimeoutMs", "1000"],
+      ["warmupRequests", "2"],
+      ["teardownGraceMs", "1000"],
+      ["osRelease", "6.9.0-1"],
+      ["osVersion", "#2 SMP"],
+      ["durationSec", "10"],
+      ["hostname", "other-host"],
+      ["toolchainBun", "1.4.4"],
+    ] as const) {
+      expect(
+        shouldSupersede(
+          recorded,
+          input({ ...attested, comparisonRecord: { ...record, [field]: value } }),
+          true,
+        ),
+      ).toBe(false);
+    }
+    // Legacy incumbent (no record) vs record-carrying rerun: the legacy
+    // protocol inputs were never recorded, so identity cannot be proven
+    // identical — preserved, never superseded. And vice versa.
+    expect(shouldSupersede(incumbent, input({ ...attested, comparisonRecord: record }), true)).toBe(false);
+    expect(shouldSupersede(recorded, input({ ...attested }), true)).toBe(false);
+    // Empty record is rejected, not treated as identity.
+    expect(() => appendEntry([], input({ comparisonRecord: {} }))).toThrow(/comparisonRecord/);
   });
 
   test("incumbent selection by runId+role survives suffix-shaped IDs and interleaved attempts", () => {

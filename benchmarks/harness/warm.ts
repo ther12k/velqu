@@ -298,9 +298,15 @@ function verifyBuildAttestation(
   declaredSubjectSha: string | null,
   candidates: Candidate[],
   candidateMeta: Map<string, ReturnType<typeof candidateMetadata>>,
-): { subjectProvenance: SubjectProvenance; buildAttestationDigest: string | null } {
+): {
+  subjectProvenance: SubjectProvenance;
+  buildAttestationDigest: string | null;
+  /** Verified attestation bytes, retained immutably with the evidence. */
+  buildAttestationBytes: string | null;
+} {
   const attestationPath = process.env.WARM_BUILD_ATTESTATION?.trim() || null;
-  if (!attestationPath) return { subjectProvenance: "declared-ref-only", buildAttestationDigest: null };
+  if (!attestationPath)
+    return { subjectProvenance: "declared-ref-only", buildAttestationDigest: null, buildAttestationBytes: null };
   const resolvedPath = attestationPath.startsWith("/") ? attestationPath : `${ROOT}/${attestationPath}`;
   let bytes: Buffer;
   try {
@@ -356,7 +362,11 @@ function verifyBuildAttestation(
       );
     }
   }
-  return { subjectProvenance: "build-attested", buildAttestationDigest: sha256Hex(bytes) };
+  return {
+    subjectProvenance: "build-attested",
+    buildAttestationDigest: sha256Hex(bytes),
+    buildAttestationBytes: bytes.toString("utf8"),
+  };
 }
 
 async function main() {
@@ -394,6 +404,59 @@ async function main() {
   const candidateMeta = new Map(candidates.map((cand) => [cand.id, candidateMetadata(cand)]));
   const provenance = verifyBuildAttestation(revision.candidateRevision, candidates, candidateMeta);
 
+  // Capture the measured environment ONCE and build the single canonical
+  // comparison record from the effective protocol inputs actually used
+  // below (timeout, warmup count, teardown grace included) plus that
+  // environment (OS release/version included, not just the platform name).
+  // The SAME record object is stored in the summary and in the manifest
+  // entry, and it is the supersede identity: changing any one input under
+  // the same run ID is different evidence, preserved as an attempt.
+  const measuredEnvironment = {
+    hostname: hostname(),
+    platform: process.platform,
+    arch: process.arch,
+    cpuModel: cpus()[0]?.model ?? "unknown-cpu",
+    logicalCores: availableParallelism(),
+    osType: osType(),
+    osRelease: release(),
+    osVersion: osVersion(),
+  };
+  const fixtureDigest = sha256Hex(
+    canonicalJson(
+      ROUTES.map((route) => ({
+        id: route.id,
+        path: route.path,
+        expectedStatus: route.expectedStatus,
+        expectedBody: route.expectedBody,
+      })),
+    ),
+  );
+  const comparisonRecord: Record<string, string> = {
+    methodologyVersion: WARM_METHODOLOGY_VERSION,
+    fixtureDigest,
+    candidates: candidates.map((cand) => cand.id).join(","),
+    buildModes: candidates.map((cand) => `${cand.id}:${cand.buildMode}`).join(","),
+    durationSec: String(durationSec),
+    repetitions: String(repetitions),
+    concurrencyLevels: concurrencyLevels.join(","),
+    requestTimeoutMs: String(requestTimeoutMs),
+    warmupRequests: String(warmupRequests),
+    teardownGraceMs: String(teardownGraceMs),
+    hostname: measuredEnvironment.hostname,
+    platform: measuredEnvironment.platform,
+    arch: measuredEnvironment.arch,
+    cpuModel: measuredEnvironment.cpuModel,
+    logicalCores: String(measuredEnvironment.logicalCores),
+    osType: measuredEnvironment.osType,
+    osRelease: measuredEnvironment.osRelease,
+    osVersion: measuredEnvironment.osVersion,
+    toolchainBun: Bun.version,
+  };
+  const hostIdentity =
+    `${measuredEnvironment.hostname} ${measuredEnvironment.platform}/${measuredEnvironment.arch} ` +
+    `${measuredEnvironment.cpuModel} ${measuredEnvironment.osType} ` +
+    `${measuredEnvironment.osRelease} ${measuredEnvironment.osVersion}`;
+
   console.log(`Warm-load benchmark (repetitions=${repetitions}, duration=${durationSec}s, concurrency=[${concurrencyLevels.join(", ")}], seed=${seed})`);
   const results: Array<Record<string, unknown>> = [];
   let executionOrder = 0;
@@ -426,12 +489,16 @@ async function main() {
       format: "velqu-warm-load-v6-goodput-accounting",
       methodologyVersion: WARM_METHODOLOGY_VERSION,
       config: { durationSec, repetitions, concurrencyLevels, requestTimeoutMs, warmupRequests, teardownGraceMs },
+      // The canonical comparison record: identical object to the one the
+      // manifest entry carries, so summary and manifest identity agree.
+      comparisonRecord,
       environment: {
-        bunVersion: Bun.version, platform: process.platform, arch: process.arch,
-        hostname: hostname(),
-        cpuModel: cpus()[0]?.model ?? null,
-        logicalCores: availableParallelism(),
-        osType: osType(), osRelease: release(), osVersion: osVersion(),
+        bunVersion: Bun.version, platform: measuredEnvironment.platform, arch: measuredEnvironment.arch,
+        hostname: measuredEnvironment.hostname,
+        cpuModel: measuredEnvironment.cpuModel,
+        logicalCores: measuredEnvironment.logicalCores,
+        osType: measuredEnvironment.osType, osRelease: measuredEnvironment.osRelease,
+        osVersion: measuredEnvironment.osVersion,
         subjectSha: process.env.WARM_SUBJECT_SHA?.trim() || null,
         // revisionRefExists: the ref resolves in this repo only; it does
         // not prove the artifact was built from that revision.
@@ -535,21 +602,25 @@ async function main() {
     const immutableSummaryFile = `${runId}.summary.${sha256Hex(summaryBytes).slice(0, 16)}.json`;
     const immutableSummaryRelative = `benchmarks/raw/warm/${immutableSummaryFile}`;
     writeImmutableFile(`${outDir}/${immutableSummaryFile}`, summaryBytes);
+    // Retain the verified build-attestation bytes immutably alongside the
+    // evidence and bind them as an entry artifact: an offline reader must
+    // be able to recheck the attestation from the archived evidence alone,
+    // even after the operator's input file is removed.
+    let attestationArtifact: ReturnType<typeof artifactDigestOf> | null = null;
+    if (provenance.buildAttestationBytes !== null) {
+      const attestationFile = `${runId}.attestation.${sha256Hex(provenance.buildAttestationBytes).slice(0, 16)}.json`;
+      writeImmutableFile(`${outDir}/${attestationFile}`, provenance.buildAttestationBytes);
+      attestationArtifact = artifactDigestOf(
+        `benchmarks/raw/warm/${attestationFile}`,
+        readFileSync(`${outDir}/${attestationFile}`),
+      );
+    }
     const input: EvidenceEntryInput = {
       subjectSha: revision.candidateRevision!,
       subjectProvenance: provenance.subjectProvenance,
       buildAttestationDigest: provenance.buildAttestationDigest,
       harnessSha: revision.harnessRevision!,
-      fixtureDigest: sha256Hex(
-        canonicalJson(
-          ROUTES.map((route) => ({
-            id: route.id,
-            path: route.path,
-            expectedStatus: route.expectedStatus,
-            expectedBody: route.expectedBody,
-          })),
-        ),
-      ),
+      fixtureDigest,
       toolchain: { bun: Bun.version },
       buildConfig: {
         candidates: candidates.map((cand) => cand.id).join(","),
@@ -573,13 +644,18 @@ async function main() {
         `durationSec=${durationSec}`,
         `repetitions=${repetitions}`,
         `concurrency=${concurrencyLevels.join(",")}`,
+        `requestTimeoutMs=${requestTimeoutMs}`,
+        `warmupRequests=${warmupRequests}`,
+        `teardownGraceMs=${teardownGraceMs}`,
         `seed=${seed}`,
       ],
       methodologyVersion: WARM_METHODOLOGY_VERSION,
-      hostIdentity: `${hostname()} ${process.platform}/${process.arch} ${cpus()[0]?.model ?? "unknown-cpu"}`,
+      hostIdentity,
+      comparisonRecord,
       artifacts: [
         artifactDigestOf(lastRawRelative, readFileSync(lastRawPath)),
         artifactDigestOf(immutableSummaryRelative, readFileSync(`${outDir}/${immutableSummaryFile}`)),
+        ...(attestationArtifact ? [attestationArtifact] : []),
       ],
       capturedAt: new Date().toISOString(),
       supersedes: null,
