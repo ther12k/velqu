@@ -29,12 +29,17 @@ function fakeRuntime(name: string, body: string): string {
 const argValue = (flag: string) =>
   `process.argv[process.argv.indexOf("${flag}") + 1]`;
 
+const BUNDLE_SHA = "a".repeat(64);
+const ROUTES_SHA = "b".repeat(64);
+
 // Genuine ready identity for the test pack, as the real runtime emits
 // it on stdout (addr port = the --port it was spawned with).
 const genuineReady = (profileExpr: string) =>
   `JSON.stringify({ level: "info", event: "ready", appId: "fake-app", routes: 1, ` +
   `addr: "127.0.0.1:" + ${argValue("--port")}, ` +
-  `contractHash: "0123456789abcdef0123456789abcdef", serviceProfile: ${profileExpr} })`;
+  `contractHash: "0123456789abcdef0123456789abcdef", ` +
+  `bundleSha256: "${BUNDLE_SHA}", routesSha256: "${ROUTES_SHA}", ` +
+  `serviceProfile: ${profileExpr} })`;
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "velqu-runtime-treaty-"));
@@ -44,11 +49,13 @@ beforeAll(() => {
   );
   packPath = join(root, "app.qpack");
   // Real pack identity: runtimeTreaty verifies the ready line against
-  // the spawned pack (appId + contractHash + route count).
+  // the spawned pack (appId + contractHash + integrity digests +
+  // route count).
   writeFileSync(packPath, JSON.stringify({
     appId: "fake-app",
     contractHash: "0123456789abcdef0123456789abcdef",
     routes: [{ id: "health.live" }],
+    integrity: { algorithm: "sha256", bundleSha256: BUNDLE_SHA, routesSha256: ROUTES_SHA },
   }));
 });
 
@@ -240,9 +247,12 @@ describe("runtimeTreaty readiness (fake runtime)", () => {
       process.on("SIGTERM", () => { server.stop(true); process.exit(0); });
       const base = { level: "info", event: "ready", appId: "fake-app", routes: 1,
         addr: "127.0.0.1:" + port, contractHash: "0123456789abcdef0123456789abcdef",
+        bundleSha256: "${BUNDLE_SHA}", routesSha256: "${ROUTES_SHA}",
         serviceProfile: "service:2" };
       console.log(JSON.stringify({ ...base, appId: "other-app" }));
       console.log(JSON.stringify({ ...base, contractHash: "ffffffffffffffffffffffffffffffff" }));
+      console.log(JSON.stringify({ ...base, bundleSha256: "c".repeat(64) }));
+      console.log(JSON.stringify({ ...base, routesSha256: "d".repeat(64) }));
       console.log(JSON.stringify({ ...base, routes: 7 }));
       console.log(JSON.stringify({ ...base, addr: "127.0.0.1:" + (port + 1) }));
       console.error(JSON.stringify(base));
@@ -324,5 +334,65 @@ describe("runtimeTreaty readiness (fake runtime)", () => {
     } finally {
       await rt.close();
     }
+  });
+
+  it("starts a legacy pack with no contractHash, bound by integrity digests", async () => {
+    // Legacy/nonnumeric QPack: contractHash absent (reader defaults
+    // it, verifier checks it only when non-empty; only numeric packs
+    // must declare it). The runtime boots such a pack and emits
+    // contractHash: "" — runtimeTreaty must not narrow that family.
+    // Identity is still fail-closed via the verified integrity
+    // digests: a ready line for a different artifact is ignored.
+    const legacyPackPath = join(root, "legacy.qpack");
+    writeFileSync(legacyPackPath, JSON.stringify({
+      formatVersion: 1,
+      kind: "velqu.qpack",
+      appId: "legacy-app",
+      routes: [{ id: "health.live" }],
+      integrity: { algorithm: "sha256", bundleSha256: BUNDLE_SHA, routesSha256: ROUTES_SHA },
+    }));
+    const bin = fakeRuntime("fake-legacy-ready", `
+      const port = Number(${argValue("--port")});
+      const server = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {}, open(s) { s.end(); } } });
+      process.on("SIGTERM", () => { server.stop(true); process.exit(0); });
+      const base = { level: "info", event: "ready", appId: "legacy-app", routes: 1,
+        addr: "127.0.0.1:" + port, contractHash: "",
+        bundleSha256: "${BUNDLE_SHA}", routesSha256: "${ROUTES_SHA}",
+        serviceProfile: "serverless" };
+      // Different artifact, and a numeric-style hash this pack never
+      // declared: neither may resolve readiness.
+      console.log(JSON.stringify({ ...base, bundleSha256: "c".repeat(64) }));
+      console.log(JSON.stringify({ ...base, contractHash: "0123456789abcdef0123456789abcdef" }));
+      await Bun.sleep(250);
+      console.log(JSON.stringify(base));
+      await Bun.sleep(60_000);
+    `);
+    const started = Date.now();
+    const rt = await runtimeTreaty({ packPath: legacyPackPath, qRuntimeBin: bin, drainTimeoutMs: 1_000 });
+    try {
+      expect(rt.ready?.appId).toBe("legacy-app");
+      expect(rt.ready?.contractHash).toBe("");
+      expect(rt.ready?.bundleSha256).toBe(BUNDLE_SHA);
+      expect(rt.ready?.routesSha256).toBe(ROUTES_SHA);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(200);
+    } finally {
+      await rt.close();
+    }
+  });
+
+  it("rejects a non-object pack with a pack-identity diagnostic, before spawning", async () => {
+    const pidFile = join(root, "non-object.pid");
+    const bin = fakeRuntime("fake-non-object", `
+      require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      await Bun.sleep(60_000);
+    `);
+    for (const [name, content] of [["null", "null"], ["array", "[]"], ["number", "42"]] as const) {
+      const badPackPath = join(root, `bad-${name}.qpack`);
+      writeFileSync(badPackPath, content);
+      await expect(
+        runtimeTreaty({ packPath: badPackPath, qRuntimeBin: bin }),
+      ).rejects.toThrow("is not a JSON object; cannot establish pack identity");
+    }
+    expect(() => readFileSync(pidFile, "utf8")).toThrow();
   });
 });

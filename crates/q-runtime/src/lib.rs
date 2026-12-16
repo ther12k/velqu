@@ -904,6 +904,14 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // configuration with per-field provenance.
             "config": config::startup_config_json(&resolved),
             "contractHash": pack.contract_hash,
+            // Stable verified artifact identity: integrity digests are
+            // required pack fields and verify() has already checked
+            // them against the bundle/routes bytes. Legacy/nonnumeric
+            // packs may carry an empty contractHash, so consumers
+            // proving ready-line ownership compare these instead of
+            // requiring a contract hash the pack family never had.
+            "bundleSha256": pack.integrity.bundle_sha256,
+            "routesSha256": pack.integrity.routes_sha256,
             "startupMs": t0.elapsed().as_secs_f64() * 1000.0,
             "stages": stages.iter()
                 .map(|(k, v)| serde_json::json!({"stage": k, "ms": v}))

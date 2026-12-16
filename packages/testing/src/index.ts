@@ -274,8 +274,12 @@ export interface RuntimeReadyInfo {
   startupMs?: number;
   /** Advertised listener `host:port`; port verified against the spawn. */
   addr?: string;
-  /** Pack contract hash; verified against the pack that was spawned. */
+  /** Pack contract hash; verified against the pack that was spawned.
+   * Empty for legacy/nonnumeric packs, which never declare one. */
   contractHash?: string;
+  /** Verified integrity digests of the spawned pack artifact. */
+  bundleSha256?: string;
+  routesSha256?: string;
 }
 
 export interface RuntimeTreatyHandle<Api extends Record<string, AnyRouteContract>> {
@@ -310,27 +314,57 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
   const drainTimeoutMs = validateDuration("drainTimeoutMs", opts.drainTimeoutMs, 5_000);
   const packRoot = resolve(opts.packPath);
   // Expected ready identity, derived from the pack being spawned: the
-  // ready line must prove it is THIS pack (appId + contractHash + route
-  // count), not merely a correctly shaped record for some other app
-  // that happens to share the requested profile. Fail closed before
+  // ready line must prove it is THIS pack (appId + route count + the
+  // verified integrity digests), not merely a correctly shaped record
+  // for some other app that happens to share the requested profile.
+  // contractHash is part of the identity only when the pack declares
+  // one: QPack defaults it and the runtime verifier checks it only
+  // when non-empty (only numeric packs must declare it), so requiring
+  // it here would narrow the supported pack family and make legacy
+  // packs unstartable. The integrity digests are required pack fields
+  // the runtime verifies against the artifact bytes, so they are the
+  // stable identity for every pack family. Fail closed before
   // spawning when the pack identity cannot be established.
-  const expectedIdentity = ((): { appId: string; contractHash: string; routes: number } => {
-    let pack: Record<string, unknown>;
+  const expectedIdentity = ((): {
+    appId: string; contractHash: string; routes: number;
+    bundleSha256: string; routesSha256: string;
+  } => {
+    let parsed: unknown;
     try {
-      pack = JSON.parse(readFileSync(packRoot, "utf8")) as Record<string, unknown>;
+      parsed = JSON.parse(readFileSync(packRoot, "utf8"));
     } catch {
       throw new Error(`runtimeTreaty: cannot read pack identity from ${opts.packPath} (not a JSON pack)`);
     }
-    if (
-      typeof pack.appId !== "string" || pack.appId.length === 0 ||
-      typeof pack.contractHash !== "string" || pack.contractHash.length === 0 ||
-      !Array.isArray(pack.routes)
-    ) {
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       throw new Error(
-        `runtimeTreaty: pack at ${opts.packPath} lacks appId/contractHash/routes identity fields`,
+        `runtimeTreaty: pack at ${opts.packPath} is not a JSON object; cannot establish pack identity`,
       );
     }
-    return { appId: pack.appId, contractHash: pack.contractHash, routes: pack.routes.length };
+    const pack = parsed as Record<string, unknown>;
+    const integrity = pack.integrity;
+    const integrityRec =
+      typeof integrity === "object" && integrity !== null && !Array.isArray(integrity)
+        ? (integrity as Record<string, unknown>)
+        : null;
+    if (
+      typeof pack.appId !== "string" || pack.appId.length === 0 ||
+      (pack.contractHash !== undefined && typeof pack.contractHash !== "string") ||
+      !Array.isArray(pack.routes) ||
+      integrityRec === null ||
+      typeof integrityRec.bundleSha256 !== "string" || integrityRec.bundleSha256.length === 0 ||
+      typeof integrityRec.routesSha256 !== "string" || integrityRec.routesSha256.length === 0
+    ) {
+      throw new Error(
+        `runtimeTreaty: pack at ${opts.packPath} lacks appId/routes/integrity identity fields`,
+      );
+    }
+    return {
+      appId: pack.appId,
+      contractHash: pack.contractHash ?? "",
+      routes: pack.routes.length,
+      bundleSha256: integrityRec.bundleSha256,
+      routesSha256: integrityRec.routesSha256,
+    };
   })();
   const projectRoot = resolve(dirname(packRoot), "..", "..", "..");
   // The helper is commonly called from a package/conformance cwd rather than
@@ -402,7 +436,8 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
   // on STDOUT (the runtime's authoritative success channel; stderr
   // carries diagnostics and ok:false rejections) that proves ownership
   // of the advertised listener: addr port exactly the spawned port,
-  // appId/contractHash/routes exactly the pack that was spawned, and —
+  // appId/contractHash/integrity-digests/routes exactly the pack
+  // that was spawned, and —
   // when the caller requested one — the exact service profile. A
   // nested ready-shaped object, a wrong-profile record, a mistyped
   // field, or a correctly typed record for a DIFFERENT app/pack (or a
@@ -433,7 +468,11 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
     if (stream !== "stdout") return;
     if (rec.ok !== undefined && rec.ok !== true) return;
     if (rec.appId !== expectedIdentity.appId) return;
+    // Exact match, including the empty hash a legacy pack emits; the
+    // integrity digests below are what bind the line to this artifact.
     if (rec.contractHash !== expectedIdentity.contractHash) return;
+    if (rec.bundleSha256 !== expectedIdentity.bundleSha256) return;
+    if (rec.routesSha256 !== expectedIdentity.routesSha256) return;
     if (rec.routes !== expectedIdentity.routes) return;
     if (typeof rec.addr !== "string") return;
     const addrMatch = /^([^\s]+):(\d{1,5})$/.exec(rec.addr);
@@ -451,6 +490,8 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
       serviceProfile: rec.serviceProfile,
       addr: rec.addr,
       contractHash: expectedIdentity.contractHash,
+      bundleSha256: expectedIdentity.bundleSha256,
+      routesSha256: expectedIdentity.routesSha256,
       ...(typeof rec.engine === "string" ? { engine: rec.engine } : {}),
       ...(typeof rec.startupMs === "number" ? { startupMs: rec.startupMs } : {}),
     };
