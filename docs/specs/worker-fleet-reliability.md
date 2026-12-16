@@ -490,8 +490,11 @@ invariant (round-4 R2, at every linearization point):
   occupies its resources (no double count); slot units for its
   future invocations are reserved per admission like any worker's,
   not pre-charged. Build failure/abandonment releases the
-  reservation exactly once; a stopped generation releases its live
-  footprint only when its physical accounting reaches zero. If
+  reservation exactly once; a stopped/retired generation releases
+  its live base footprint only when its request accounting reaches
+  zero AND its thread/runtime is proven joined — ack-zero alone
+  never frees base capacity while the retired generation is still
+  resident (deferred cleanup/TLS teardown included). If
   the reservation would exceed the bound — typically because a stuck
   predecessor still holds detached work — replacement is **rejected /
   deferred**: the slot stays `Quarantined`, no partial build, no
@@ -697,6 +700,87 @@ minutes. Exhaustion latches: once exhausted, slot stays `Quarantined`
 with operator signal and no rebuild loop even after the rolling window
 passes; only manual/operator reset clears latched exhaustion.
 Rolling-window expiry alone never unlatches.
+
+Implementation status (Phase 4): the coordinator owns the
+replacement contract — `begin_replacement` linearizes budget
+(per-slot 5/rolling 10min latched exhaustion, fleet 20/rolling
+10min), failure backoff (1s/2s/4s/8s/16s cap 30s + bounded
+deterministic jitter), stability reset (10min continuously
+healthy, evaluated at quarantine), and the footprint reservation
+(one worker's slot capacity, bound = nominal + one worker's
+capacity detached allowance) in one lock acquisition against
+admission/drain/ledger. Deferred-by-bound attempts consume no
+budget and increment `replacement_deferred_physical_capacity`.
+Completion requires the full self-check proof (pack loaded,
+artifact identity, trivial handler, accounting zero) and flips
+`Recovering -> Ready` with the generation increment atomically;
+the footprint charge stays live against the predecessor generation
+until BOTH its started-unacked work acks to zero AND join proof
+for that generation is reported (`report_generation_joined` —
+driver-reported on bounded predecessor reap, reconciled on
+admission/replacement decisions for late joins); ack-zero alone
+never reclaims an idle-but-resident predecessor's base capacity.
+Charges are keyed per predecessor generation, so a second
+replacement never orphans the first predecessor's charge.
+Cumulative poison/native-task counters roll pruned retired
+handles into a fleet baseline, so replacement never makes them
+decrease. Pruned join proofs stay in a pending set, visible to
+every caller, until recorded by the coordinator — a caller
+pausing between prune and report cannot hide the proof from
+the next admission decision (re-reports are idempotent). A
+fresh handle discarded by rollback is retained until its
+worker joins, so teardown counter increments roll into the
+baseline at join instead of being absorbed early or lost; it
+is never reported as a generation join proof (its generation
+number may be reused by the next attempt).
+Stale-generation dispatch refuses typed `WorkerUnavailable` and
+never runs on the replacement; started predecessor work reaching
+the dispatch gate during `Recovering` (identity still
+predecessor) likewise refuses — the gate requires a healthy
+(`Ready`/`Saturated`) slot under exactly the bound generation.
+The runtime driver thread builds the fresh generation from the
+identical frozen bundle/bytecode/load plan under a bounded load
+(10s; timeout interrupts synchronous JS), self-checks it with
+worker-reported evidence (fingerprint of the artifact the worker
+actually loaded vs the frozen artifact, a trivial handler
+exercised through the real registration table, accounting zero),
+and publishes health install + engine swap + coordinator Ready
+flip under the slot engine mutex, rolling engine + health back
+under the same mutex if resolution fails (e.g. drain linearized
+first). A failed build whose worker cannot be reaped keeps its
+footprint charged live permanently (detached), never reclaimed
+on hope. Predecessor health handles stay retired and
+generation-keyed — cancel/interrupt (drop, timeout, latch sweep,
+drain) route by recorded owner generation, not slot index —
+until the predecessor worker is provably reaped (loop
+termination sets `exited` via an unwind-safe guard, including
+panic; only setting `joined` after `join` returns — by the
+bounded joiner or by the blocking shutdown path that joins
+inline — is reaping proof, and retired handles prune / stop counting
+as `replacementBuilds.retiredWorkersUnreaped` only then). Poison observations are generation-fenced:
+a sample read from a predecessor, applied after `RecoveryOk`
+publishes the successor, is dropped under the coordinator lock
+and never quarantines the healthy generation. Drain revokes a
+build's publish eligibility only — physical ownership (ticket +
+footprint charge) stays until the driver resolves teardown
+joined (charge released) or detached (charge stays live and is
+reported as `replacementBuilds.detachedFootprintUnits`).
+Active builds, detached builds, and retired-unreaped
+generations are sampled in one final snapshot feeding both
+the exit predicate and the report: any of
+`replacementBuilds.unresolved`, `detachedBuilds`, or
+`retiredWorkersUnreaped` nonzero keeps shutdown incomplete
+(exit contract) — detaching before the report never reads as
+graceful exit 0. Worker-thread
+spawn is fallible in the driver: a spawn error resolves that
+ticket with backoff and recovery proceeds to the next slot.
+Self-check uses no scratch globals (probe state in a
+Rust-held box) and restores any previous handler-table entry
+on every outcome. Honest gaps: no operator surface yet for
+`reset_restart_budget` (coordinator API only), no env knob for
+restart policy, detector/operator wiring for the integrity latch
+still absent, and saturation is still not driven from live
+gauges (Phase 5).
 
 ## Metrics (eligible-capacity truth)
 

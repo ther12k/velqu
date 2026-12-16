@@ -31,6 +31,49 @@ pub(crate) struct InvokeJob {
     pub reply: Option<tokio::sync::oneshot::Sender<Outcome>>,
 }
 
+/// Phase 4 self-check evidence reported by the worker itself
+/// (Dot P2): each bit is observed on the worker thread, never
+/// asserted by the host from its own inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelfCheckReport {
+    /// The fingerprint of the bundle/bytecode this worker
+    /// actually loaded equals the expected artifact.
+    pub artifact_identity_verified: bool,
+    /// A trivial handler registered, retrieved, and invoked
+    /// through the real handler table returned its value.
+    pub trivial_handler_ok: bool,
+    /// No pending invocations, no poison, at check time.
+    pub accounting_zero: bool,
+}
+
+impl SelfCheckReport {
+    pub fn is_complete(self) -> bool {
+        self.artifact_identity_verified && self.trivial_handler_ok && self.accounting_zero
+    }
+}
+
+/// Artifact fingerprint (FNV-1a 64 over bundle + bytecode +
+/// lengths): identity check that the worker loaded the exact
+/// frozen artifact the host intended. Pack integrity itself
+/// is sha256-verified upstream before load; this binds the
+/// loaded bytes to the replacement proof.
+pub fn artifact_fingerprint(bundle: &str, bytecode: Option<&[u8]>) -> String {
+    fn mix(mut hash: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = mix(hash, &(bundle.len() as u64).to_le_bytes());
+    hash = mix(hash, bundle.as_bytes());
+    let bc = bytecode.unwrap_or(&[]);
+    hash = mix(hash, &(bc.len() as u64).to_le_bytes());
+    hash = mix(hash, bc);
+    format!("{hash:016x}")
+}
+
 pub(crate) enum WorkerMsg {
     Load {
         bundle: String,
@@ -71,6 +114,16 @@ pub(crate) enum WorkerMsg {
     },
     QuerySettlementTableSize {
         reply: std::sync::mpsc::Sender<usize>,
+    },
+    /// Phase 4 replacement self-check: artifact identity of
+    /// what this worker actually loaded, a trivial handler
+    /// exercised through the real registration table, plus
+    /// pending/poison accounting. Runs in FIFO order, so it
+    /// proves the fresh generation's loop is live after load,
+    /// not merely spawned.
+    SelfCheck {
+        expected_fingerprint: String,
+        reply: std::sync::mpsc::Sender<SelfCheckReport>,
     },
     Shutdown,
 }
@@ -345,6 +398,15 @@ pub(crate) struct WorkerShared {
     /// itself stays a lock-free atomic read.
     pub latch_cleared_through_epoch: AtomicU64,
     pub latch_interrupt_lock: Mutex<()>,
+    /// Set when the worker loop has terminated (Phase 4),
+    /// including panic unwind (unwind-safe guard, Dot P3).
+    /// Loop termination is NOT join proof: TLS destructors may
+    /// still run after this flips.
+    pub exited: AtomicBool,
+    /// Set by the joiner thread only after `JoinHandle::join`
+    /// returns (Dot P2): the sole proof the OS thread is fully
+    /// reaped. Retired generations stay tracked until this.
+    pub joined: AtomicBool,
 }
 
 impl WorkerShared {
@@ -393,6 +455,8 @@ impl WorkerShared {
             latch_interrupt_epoch: AtomicU64::new(0),
             latch_cleared_through_epoch: AtomicU64::new(0),
             latch_interrupt_lock: Mutex::new(()),
+            exited: AtomicBool::new(false),
+            joined: AtomicBool::new(false),
         }
     }
 
@@ -651,6 +715,10 @@ pub(crate) struct WorkerInner {
     /// ADR-0045: hoisted frozen routePlan objects for the specialized
     /// ValidatedParamsOnly context path, keyed by params SchemaId.
     ctx_plan_route_plans: std::collections::BTreeMap<Option<u32>, Persistent<Object<'static>>>,
+    /// Fingerprint of the artifact this worker actually
+    /// loaded (set only on successful load); self-check
+    /// compares it against the host's expected artifact.
+    loaded_fingerprint: Option<String>,
 }
 
 thread_local! {
@@ -738,6 +806,7 @@ impl WorkerInner {
             defer_deadline: Duration::from_millis(config.defer_deadline_ms),
             defer_queue_capacity: config.defer_queue_capacity,
             ctx_plan_route_plans: std::collections::BTreeMap::new(),
+            loaded_fingerprint: None,
         })
     }
 
@@ -906,6 +975,91 @@ impl WorkerInner {
                 }
                 WorkerMsg::QuerySettlementTableSize { reply } => {
                     let _ = reply.send(self.settlement_table_len());
+                }
+                WorkerMsg::SelfCheck {
+                    expected_fingerprint,
+                    reply,
+                } => {
+                    // Trivial handler through the REAL
+                    // registration table: register, retrieve,
+                    // invoke, await its promise via the job
+                    // queue, then unregister. A broken handler
+                    // binding fails here, not on first traffic.
+                    // No scratch globals (Dot P3): all probe
+                    // state lives in a box object held only by
+                    // Rust (`Persistent`), so no global is
+                    // created, overwritten, or deleted; the one
+                    // handler-table entry touched is restored
+                    // from the box on EVERY outcome.
+                    let probe: Option<Persistent<Object<'static>>> = self.ctx.with(|ctx| {
+                        let obj: Object = ctx
+                            .eval(
+                                "(() => { \
+                                   const box = { \
+                                     hadHandler: '__velqu.selfcheck' in __velquHandlers, \
+                                     handler: __velquHandlers['__velqu.selfcheck'], \
+                                     value: 0, \
+                                     failed: false, \
+                                   }; \
+                                   try { \
+                                     __velquRegister('__velqu.selfcheck', async () => 42); \
+                                     __velquHandlers['__velqu.selfcheck']({}).then( \
+                                       (v) => { box.value = v; }, \
+                                       () => { box.failed = true; }); \
+                                   } catch (e) { box.failed = true; } \
+                                   return box; \
+                                 })()",
+                            )
+                            .ok()?;
+                        Some(Persistent::save(&ctx, obj))
+                    });
+                    let drained = probe.is_some() && {
+                        // Drain the promise job(s) bounded.
+                        let mut drained = false;
+                        for _ in 0..100 {
+                            match self.rt.execute_pending_job() {
+                                Ok(true) => continue,
+                                Ok(false) => {
+                                    drained = true;
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        drained
+                    };
+                    // Cleanup/restore runs even when setup or the
+                    // drain failed; the captured value is read
+                    // from the box before restoration.
+                    let value = self.ctx.with(|ctx| -> i32 {
+                        let Some(probe) = probe else { return 0 };
+                        let Ok(box_obj) = probe.restore(&ctx) else {
+                            return 0;
+                        };
+                        let Ok(restore) = ctx.eval::<Function, _>(
+                            "(box) => { \
+                               if (box.hadHandler) { \
+                                 __velquHandlers['__velqu.selfcheck'] = box.handler; \
+                               } else { \
+                                 delete __velquHandlers['__velqu.selfcheck']; \
+                               } \
+                               return !box.failed && typeof box.value === 'number' \
+                                 ? box.value : 0; \
+                             }",
+                        ) else {
+                            return 0;
+                        };
+                        restore.call::<_, i32>((box_obj,)).unwrap_or(0)
+                    });
+                    let trivial_ok = drained && value == 42;
+                    let report = SelfCheckReport {
+                        artifact_identity_verified: self.loaded_fingerprint.as_deref()
+                            == Some(expected_fingerprint.as_str()),
+                        trivial_handler_ok: trivial_ok,
+                        accounting_zero: self.pending.is_empty()
+                            && !self.shared.queue_poisoned.load(Ordering::Acquire),
+                    };
+                    let _ = reply.send(report);
                 }
                 WorkerMsg::Shutdown => break,
             }
@@ -1146,6 +1300,7 @@ impl WorkerInner {
         let eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.handler_cache = cache;
         self.function_vector = vec_fns;
+        self.loaded_fingerprint = Some(artifact_fingerprint(bundle, bytecode));
         let registered_count = if !self.function_vector.is_empty() {
             self.function_vector.len()
         } else {

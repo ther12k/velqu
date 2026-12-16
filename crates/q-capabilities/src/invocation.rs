@@ -453,6 +453,17 @@ impl InvocationOwnership {
         all
     }
 
+    /// Every live binding as its full generation-fenced owner,
+    /// ascending by invocation id (Phase 4 Dot P2: cancel /
+    /// interrupt routing must address the owning generation,
+    /// not just the slot's current engine after a replacement).
+    pub fn snapshot_owners(&self) -> Vec<InvocationOwner> {
+        let g = self.inner.lock().unwrap();
+        let mut all: Vec<InvocationOwner> = g.owners.values().map(|r| r.owner).collect();
+        all.sort_unstable_by_key(|o| o.invocation_id);
+        all
+    }
+
     /// Redacted observability snapshot: counters only, no invocation
     /// ids. `registered - settled == pending` holds between calls.
     pub fn stats(&self) -> InvocationOwnershipStats {

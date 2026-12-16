@@ -45,6 +45,7 @@ use std::thread::JoinHandle;
 
 use q_bridge::{BridgeCounters, CountersSnapshot};
 use q_engine::{Engine, EngineStats, InvocationSpec, LoadStats, Outcome};
+pub use worker::{artifact_fingerprint, SelfCheckReport};
 use worker::{WorkerMsg, WorkerShared};
 
 /// Narrow read-only handle for lock-free readiness checks (M2.2.1-r4.2.1).
@@ -73,6 +74,26 @@ impl EngineHealth {
     #[inline]
     pub fn is_ready(&self) -> bool {
         !self.is_quarantined()
+    }
+
+    /// True once the worker loop has terminated, including
+    /// panic unwind (Dot P3). Loop termination is not join
+    /// proof: TLS destructors may still be running.
+    #[inline]
+    pub fn is_exited(&self) -> bool {
+        self.shared
+            .exited
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// True only after `JoinHandle::join` returned for this
+    /// worker's OS thread (Dot P2): retired generations stay
+    /// tracked as unreaped until this proof exists.
+    #[inline]
+    pub fn is_joined(&self) -> bool {
+        self.shared
+            .joined
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Bounded shutdown (spec B3): request interruption of
@@ -319,12 +340,37 @@ pub struct QuickJsEngine {
 
 impl QuickJsEngine {
     /// Spawn a worker thread with an explicit thread name. `tokio_handle` drives native ops.
+    /// Panics on thread-spawn failure (startup path); the
+    /// replacement driver uses `try_spawn_named` so a transient
+    /// spawn error resolves its ticket instead of killing fleet
+    /// recovery (Dot P2).
     pub fn spawn_named(
         thread_name: String,
         config: QuickJsConfig,
         tokio_handle: tokio::runtime::Handle,
         mapper: Arc<dyn SourceMapper>,
     ) -> QuickJsEngine {
+        Self::try_spawn_named(thread_name, config, tokio_handle, mapper)
+            .expect("spawn quickjs worker thread")
+    }
+
+    /// Fallible `spawn_named` (Dot P2).
+    pub fn try_spawn_named(
+        thread_name: String,
+        config: QuickJsConfig,
+        tokio_handle: tokio::runtime::Handle,
+        mapper: Arc<dyn SourceMapper>,
+    ) -> std::io::Result<QuickJsEngine> {
+        Self::try_spawn_named_inner(thread_name, config, tokio_handle, mapper, None)
+    }
+
+    fn try_spawn_named_inner(
+        thread_name: String,
+        config: QuickJsConfig,
+        tokio_handle: tokio::runtime::Handle,
+        mapper: Arc<dyn SourceMapper>,
+        stack_size: Option<usize>,
+    ) -> std::io::Result<QuickJsEngine> {
         let (tx, rx) = std::sync::mpsc::channel::<WorkerMsg>();
         let worker_tx = tx.clone();
         let shared = Arc::new(WorkerShared::new());
@@ -332,38 +378,53 @@ impl QuickJsEngine {
         let bridge_counters = Arc::new(BridgeCounters::default());
         #[cfg(feature = "bench-instrumentation")]
         q_bridge::stage_timing::start_dumper("qengine");
-        let handle = std::thread::Builder::new()
-            .name(thread_name.clone())
-            .spawn({
-                let tx = worker_tx;
-                let shared = Arc::clone(&shared);
-                let last_error = Arc::clone(&last_error);
-                let bridge_counters = Arc::clone(&bridge_counters);
-                move || {
-                    let inner = worker::WorkerInner::new(
-                        config,
-                        bridge_counters,
-                        tokio_handle,
-                        mapper,
-                        shared.clone(),
-                        last_error.clone(),
-                    );
-                    match inner {
-                        Ok(w) => w.run(rx, tx),
-                        Err(e) => {
-                            *last_error.lock().unwrap() = Some(format!("engine init failed: {e}"));
-                            // drain until shutdown so senders do not block
-                            for msg in rx.iter() {
-                                if let WorkerMsg::Shutdown = msg {
-                                    break;
-                                }
+        let mut builder = std::thread::Builder::new().name(thread_name.clone());
+        if let Some(stack_size) = stack_size {
+            builder = builder.stack_size(stack_size);
+        }
+        let handle = builder.spawn({
+            let tx = worker_tx;
+            let shared = Arc::clone(&shared);
+            let last_error = Arc::clone(&last_error);
+            let bridge_counters = Arc::clone(&bridge_counters);
+            move || {
+                // Unwind-safe termination proof (Dot P3): the
+                // guard stores `exited` on EVERY exit path,
+                // including a panic unwinding initialization
+                // or the run loop. `joined` is separate and
+                // only the joiner sets it, after join returns.
+                struct ExitedGuard(Arc<worker::WorkerShared>);
+                impl Drop for ExitedGuard {
+                    fn drop(&mut self) {
+                        self.0
+                            .exited
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _exited_guard = ExitedGuard(Arc::clone(&shared));
+                let inner = worker::WorkerInner::new(
+                    config,
+                    bridge_counters,
+                    tokio_handle,
+                    mapper,
+                    shared.clone(),
+                    last_error.clone(),
+                );
+                match inner {
+                    Ok(w) => w.run(rx, tx),
+                    Err(e) => {
+                        *last_error.lock().unwrap() = Some(format!("engine init failed: {e}"));
+                        // drain until shutdown so senders do not block
+                        for msg in rx.iter() {
+                            if let WorkerMsg::Shutdown = msg {
+                                break;
                             }
                         }
                     }
                 }
-            })
-            .expect("spawn quickjs worker thread");
-        QuickJsEngine {
+            }
+        })?;
+        Ok(QuickJsEngine {
             tx,
             shared,
             handle: Some(handle),
@@ -371,7 +432,7 @@ impl QuickJsEngine {
             bridge_counters,
             worker_label: Some(thread_name),
             teardown_detached: false,
-        }
+        })
     }
 
     /// Spawn the single worker thread. `tokio_handle` drives native ops.
@@ -441,6 +502,78 @@ impl QuickJsEngine {
     #[doc(hidden)]
     pub fn settle_request(&self, handle: q_bridge::RequestHandle) {
         let _ = self.tx.send(WorkerMsg::SettleRequest { handle });
+    }
+
+    /// Phase 4 replacement self-check (spec P1.3, Dot P2):
+    /// the worker reports artifact identity of what it
+    /// actually loaded (vs `expected_fingerprint`), a trivial
+    /// handler exercised through the real registration table,
+    /// and pending/poison accounting at zero. Bounded so a
+    /// stuck fresh worker fails the check instead of hanging
+    /// recovery; on timeout the interrupt is requested so the
+    /// caller can reap or detach-account the worker.
+    pub fn self_check(&self, expected_fingerprint: &str) -> SelfCheckReport {
+        let failed = SelfCheckReport {
+            artifact_identity_verified: false,
+            trivial_handler_ok: false,
+            accounting_zero: false,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self
+            .tx
+            .send(WorkerMsg::SelfCheck {
+                expected_fingerprint: expected_fingerprint.to_string(),
+                reply: tx,
+            })
+            .is_err()
+        {
+            return failed;
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(report) => report,
+            Err(_) => {
+                self.health().request_interrupt(std::time::Instant::now());
+                failed
+            }
+        }
+    }
+
+    /// Bounded bundle load for replacement builds (Dot P2):
+    /// the trait `load` waits unbounded, so one hung loader
+    /// held the single recovery thread and its reservation,
+    /// stalling every subsequent slot. This variant fails at
+    /// `timeout`, requests interruption of synchronous JS so
+    /// the worker can be reaped, and leaves teardown/accounting
+    /// to the caller (detached charge if unreaped).
+    pub fn load_bounded(
+        &mut self,
+        bundle: &str,
+        bytecode: Option<&[u8]>,
+        plan: q_engine::EngineLoadPlan,
+        timeout: std::time::Duration,
+    ) -> Result<LoadStats, String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(WorkerMsg::Load {
+                bundle: bundle.to_string(),
+                bytecode: bytecode.map(Vec::from),
+                plan,
+                reply: reply_tx,
+            })
+            .map_err(|_| "engine worker gone".to_string())?;
+        match reply_rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.health().request_interrupt(std::time::Instant::now());
+                Err(format!(
+                    "replacement load exceeded {}ms bound",
+                    timeout.as_millis()
+                ))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("engine worker died during load".to_string())
+            }
+        }
     }
 
     /// M2.2.1-r4.2.1: narrow lock-free health handle for per-request readiness check
@@ -519,6 +652,16 @@ impl Engine for QuickJsEngine {
         let _ = self.tx.send(WorkerMsg::Shutdown);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+            // Join proof (Dot P1): the blocking path reaps the
+            // OS thread itself, so it must publish `joined`
+            // exactly like the bounded joiner — retired/discarded
+            // accounting keys reaping on this flag, and a worker
+            // shut down here would otherwise count unreaped
+            // forever. A panicked worker is still reaped by
+            // `join`, so publish regardless of its result.
+            self.shared
+                .joined
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -539,7 +682,7 @@ impl Engine for QuickJsEngine {
         // incomplete — `Drop` cannot re-join (handle is gone), so
         // process teardown stays bounded and physical accounting
         // must not be released early.
-        if join_bounded(handle, deadline) {
+        if join_bounded(handle, deadline, Some(Arc::clone(&self.shared))) {
             true
         } else {
             self.teardown_detached = true;
@@ -559,12 +702,25 @@ impl Engine for QuickJsEngine {
 /// returned at/before the deadline — the caller never blocks in
 /// `join()` itself, so a held thread-local destructor cannot
 /// stretch teardown.
-fn join_bounded(handle: JoinHandle<()>, deadline: std::time::Instant) -> bool {
+fn join_bounded(
+    handle: JoinHandle<()>,
+    deadline: std::time::Instant,
+    shared: Option<Arc<worker::WorkerShared>>,
+) -> bool {
     let (tx, rx) = std::sync::mpsc::channel::<std::time::Instant>();
     let spawned = std::thread::Builder::new()
         .name("velqu-engine-joiner".into())
         .spawn(move || {
             let _ = handle.join();
+            // Join proof (Dot P2): set only now, after the OS
+            // thread (incl. TLS destructors) is fully reaped —
+            // even if that lands after the caller's deadline,
+            // a later final snapshot may then count it reaped.
+            if let Some(shared) = shared {
+                shared
+                    .joined
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             let _ = tx.send(std::time::Instant::now());
         });
     if spawned.is_err() {
@@ -616,6 +772,42 @@ mod state_ownership_tests {
     }
 
     #[test]
+    fn try_spawn_named_reports_spawn_failure_instead_of_panicking() {
+        // Dot P2: an impossible stack size forces the OS spawn
+        // error the replacement driver must survive by resolving
+        // its ticket, not by panicking the recovery thread.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = QuickJsEngine::try_spawn_named_inner(
+            "velqu-qjs-spawn-fail".into(),
+            QuickJsConfig::default(),
+            rt.handle().clone(),
+            Arc::new(IdentityMapper),
+            Some(usize::MAX),
+        );
+        assert!(result.is_err(), "spawn failure is a typed Err");
+    }
+
+    #[test]
+    fn worker_exited_flag_set_after_shutdown() {
+        // Dot P3: retired handles prune on is_exited; the flag
+        // must actually become true when the worker loop exits.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut engine = QuickJsEngine::try_spawn_named(
+            "velqu-qjs-exited".into(),
+            QuickJsConfig::default(),
+            rt.handle().clone(),
+            Arc::new(IdentityMapper),
+        )
+        .unwrap();
+        let health = engine.health();
+        assert!(!health.is_exited());
+        assert!(
+            engine.shutdown_bounded(std::time::Instant::now() + std::time::Duration::from_secs(5))
+        );
+        assert!(health.is_exited(), "exited flag set on worker exit");
+    }
+
+    #[test]
     fn join_bounded_returns_at_deadline_for_held_thread() {
         // Simulates a worker whose exit is held (e.g. a blocked
         // thread-local destructor after the closure returned):
@@ -625,7 +817,11 @@ mod state_ownership_tests {
             std::thread::sleep(std::time::Duration::from_secs(5));
         });
         let started = std::time::Instant::now();
-        let joined = join_bounded(handle, started + std::time::Duration::from_millis(300));
+        let joined = join_bounded(
+            handle,
+            started + std::time::Duration::from_millis(300),
+            None,
+        );
         assert!(!joined, "held thread is not joined by the deadline");
         assert!(
             started.elapsed() >= std::time::Duration::from_millis(290)
@@ -640,7 +836,8 @@ mod state_ownership_tests {
         let handle = std::thread::spawn(|| {});
         assert!(join_bounded(
             handle,
-            std::time::Instant::now() + std::time::Duration::from_secs(5)
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            None
         ));
     }
 
@@ -654,14 +851,14 @@ mod state_ownership_tests {
         let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
         let exited = std::thread::spawn(|| {});
         assert!(
-            !join_bounded(exited, past),
+            !join_bounded(exited, past, None),
             "expired deadline fails closed for an exited thread"
         );
         let started = std::time::Instant::now();
         let held = std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(5));
         });
-        assert!(!join_bounded(held, past));
+        assert!(!join_bounded(held, past, None));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "expired deadline returns immediately: {:?}",

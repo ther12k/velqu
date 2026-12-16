@@ -168,6 +168,20 @@ pub struct ShutdownOutcome {
     /// Connection tasks whose cleanup failed abnormally (panicked)
     /// instead of completing; surfaced separately from unfinished.
     pub connection_cleanup_failed: usize,
+    /// Replacement builds still physically unresolved at the
+    /// report boundary (Dot P2): a drain-abandoned build whose
+    /// teardown was never proven joined/detached keeps shutdown
+    /// incomplete, never silently dropped from accounting.
+    pub replacement_builds_unresolved: u64,
+    /// Replacement builds resolved detached (worker never
+    /// reaped, no join proof) at the same final snapshot
+    /// (Dot P2): detaching before the report must not turn
+    /// an unreaped build into graceful exit 0.
+    pub detached_replacement_builds: u64,
+    /// Retired predecessor generations without join proof at
+    /// the final snapshot (Dot P2): current-engine teardown
+    /// does not cover a detached retiree.
+    pub retired_workers_unreaped: u64,
 }
 
 impl ShutdownOutcome {
@@ -177,6 +191,9 @@ impl ShutdownOutcome {
             && self.connection_cleanup_complete
             && self.connection_cleanup_unfinished == 0
             && self.connection_cleanup_failed == 0
+            && self.replacement_builds_unresolved == 0
+            && self.detached_replacement_builds == 0
+            && self.retired_workers_unreaped == 0
     }
 
     /// Exit code per the contract above: `0` only when complete.
@@ -187,6 +204,47 @@ impl ShutdownOutcome {
             EXIT_SHUTDOWN_INCOMPLETE
         }
     }
+}
+
+/// Build the exit outcome from the ONE final replacement-
+/// teardown snapshot (Dot P2/P3): the same snapshot value
+/// feeds `replacement_builds_report`, so count, report, and
+/// exit code cannot diverge between separate reads.
+pub struct ShutdownFinalFacts {
+    pub logical_pending: u64,
+    pub engine_complete: bool,
+    pub connection_cleanup_complete: bool,
+    pub connection_cleanup_unfinished: usize,
+    pub connection_cleanup_failed: usize,
+    pub replacement_teardown: q_capabilities::ReplacementTeardownSnapshot,
+    pub retired_workers_unreaped: u64,
+}
+
+pub fn shutdown_outcome_from_final_snapshot(facts: ShutdownFinalFacts) -> ShutdownOutcome {
+    ShutdownOutcome {
+        logical_pending: facts.logical_pending,
+        engine_complete: facts.engine_complete,
+        connection_cleanup_complete: facts.connection_cleanup_complete,
+        connection_cleanup_unfinished: facts.connection_cleanup_unfinished,
+        connection_cleanup_failed: facts.connection_cleanup_failed,
+        replacement_builds_unresolved: facts.replacement_teardown.unresolved_builds,
+        detached_replacement_builds: facts.replacement_teardown.detached_builds,
+        retired_workers_unreaped: facts.retired_workers_unreaped,
+    }
+}
+
+/// `shutdown.complete` replacement-builds fragment from the
+/// same final snapshot that built the exit outcome (Dot P3).
+pub fn replacement_builds_report(
+    replacement_teardown: q_capabilities::ReplacementTeardownSnapshot,
+    retired_workers_unreaped: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "unresolved": replacement_teardown.unresolved_builds,
+        "detachedBuilds": replacement_teardown.detached_builds,
+        "detachedFootprintUnits": replacement_teardown.detached_footprint_units,
+        "retiredWorkersUnreaped": retired_workers_unreaped,
+    })
 }
 
 /// Independent deadline for the `shutdown.complete` report to
@@ -255,6 +313,9 @@ pub fn arm_shutdown_watchdog(plan: q_capabilities::ShutdownPlan) -> bool {
             connection_cleanup_complete: false,
             connection_cleanup_unfinished: 0,
             connection_cleanup_failed: 0,
+            replacement_builds_unresolved: 0,
+            detached_replacement_builds: 0,
+            retired_workers_unreaped: 0,
         },
         shutdown_watchdog_deadline(plan),
     )
@@ -779,6 +840,12 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             postgres_handle: postgres_handle.clone(),
             ..Default::default()
         };
+        // Phase 4: replacement builds need the same engine config,
+        // mapper, bundle, bytecode, and load plan as startup —
+        // a fresh generation is built from the identical frozen
+        // artifact, never a re-read or re-resolved variant.
+        let replacement_config = config.clone();
+        let replacement_mapper = Arc::clone(&mapper);
         // #1423: spawn the configured worker fleet (ADR-0036 §1/§6).
         // Serverless spawns exactly 1 worker; service:N spawns all N
         // independent runtimes before readiness.
@@ -858,11 +925,23 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         // slots above; coordinator deadlines, the T+drain
         // interrupt, the host hard abort deadline, and the
         // final drain poll all derive from that one instant.
-        let health = Arc::new(serve::MultiEngineHealth::with_drain_config(
+        // Aggregate physical bound (spec round-3 R2): nominal
+        // fleet slot capacity + detached allowance of one
+        // worker's slot capacity. The allowance is what lets a
+        // replacement generation build beside a stuck predecessor
+        // (Phase 4 footprint = one worker's slot capacity)
+        // without ever exceeding the bound.
+        let slot_capacity = limits.max_queue.max(1) as u64;
+        let health = Arc::new(serve::MultiEngineHealth::with_configs(
             engines.iter().map(|e| e.health()).collect(),
-            // Aggregate physical bound: per-engine slot capacity x fleet.
-            (limits.max_queue.max(1) as u64).saturating_mul(startup_workers.max(1) as u64),
+            slot_capacity
+                .saturating_mul(startup_workers.max(1) as u64)
+                .saturating_add(slot_capacity),
             drain_config,
+            q_capabilities::RestartConfig {
+                replacement_footprint_units: slot_capacity,
+                ..q_capabilities::RestartConfig::default()
+            },
         ));
         // Publish health to the signal handler, THEN check for
         // a plan captured during startup (the handler records
@@ -1016,6 +1095,222 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             metrics_mode: serve::MetricsMode::parse_checked(resolved.metrics)
                 .unwrap_or(serve::MetricsMode::Off),
         });
+        // Phase 4 replacement driver: a dedicated OS thread (build
+        // is blocking: spawn + load + self-check) polling for
+        // quarantined slots. Budget/backoff/footprint decisions
+        // linearize in the coordinator; this thread only builds
+        // what the coordinator authorized and resolves the ticket.
+        // Shutdown dominates: the loop exits on the drain gate and
+        // a build racing drain is abandoned (ticket stale,
+        // footprint released by begin_drain), never installed
+        // over a draining slot's teardown path... except the
+        // engine swap below is skipped once draining is observed.
+        {
+            let driver_state = Arc::clone(&state);
+            let bundle = state.pack.bundle.clone();
+            let bytecode = bytecode_decoded.clone();
+            let load_plan = load_plan.clone();
+            // Expected artifact identity: fingerprint of the
+            // exact frozen bundle/bytecode every generation
+            // loads; the worker reports what it actually loaded
+            // and self-check compares the two (Dot P2).
+            let expected_fingerprint =
+                q_engine_quickjs::artifact_fingerprint(&bundle, bytecode.as_deref());
+            let tokio_handle = tokio::runtime::Handle::current();
+            let _ = std::thread::Builder::new()
+                .name("velqu-replacement-driver".into())
+                .spawn(move || loop {
+                    if driver_state.drain_gate.is_draining() {
+                        break;
+                    }
+                    let mut built_any = false;
+                    for idx in 0..driver_state.health.worker_count() {
+                        if driver_state.drain_gate.is_draining() {
+                            break;
+                        }
+                        let Ok(ticket) = driver_state.health.begin_replacement(idx) else {
+                            continue;
+                        };
+                        built_any = true;
+                        let new_generation = ticket.predecessor.generation + 1;
+                        // Fallible spawn (Dot P2): a transient
+                        // thread/resource error resolves THIS
+                        // ticket (backoff) and the driver moves
+                        // to the next slot — it must never panic
+                        // and leave the slot Recovering forever.
+                        let mut engine = match QuickJsEngine::try_spawn_named(
+                            format!("velqu-qjs-{idx}-r{new_generation}"),
+                            replacement_config.clone(),
+                            tokio_handle.clone(),
+                            Arc::clone(&replacement_mapper),
+                        ) {
+                            Ok(engine) => engine,
+                            Err(e) => {
+                                log_json_detached(serde_json::json!({
+                                    "level": "warn",
+                                    "event": "worker.replacement_spawn_failed",
+                                    "worker": idx,
+                                    "error": e.to_string(),
+                                }));
+                                let _ = driver_state.health.fail_replacement(ticket);
+                                continue;
+                            }
+                        };
+                        // Bounded build (Dot P2): a hung loader
+                        // must not hold this single recovery
+                        // thread (and its reservation) forever,
+                        // stalling every other slot.
+                        let load_ok = engine
+                            .load_bounded(
+                                &bundle,
+                                bytecode.as_deref(),
+                                load_plan.clone(),
+                                std::time::Duration::from_secs(10),
+                            )
+                            .is_ok();
+                        let report = if load_ok {
+                            engine.self_check(&expected_fingerprint)
+                        } else {
+                            q_engine_quickjs::SelfCheckReport {
+                                artifact_identity_verified: false,
+                                trivial_handler_ok: false,
+                                accounting_zero: false,
+                            }
+                        };
+                        let proof = q_capabilities::SelfCheckProof {
+                            pack_loaded: load_ok,
+                            artifact_identity_verified: report.artifact_identity_verified,
+                            trivial_handler_ok: report.trivial_handler_ok,
+                            accounting_zero: report.accounting_zero
+                                && engine.bridge_snapshot().live_slots == 0
+                                && !engine.health().is_quarantined(),
+                        };
+                        if !proof.is_complete() || driver_state.drain_gate.is_draining() {
+                            // Reap first, then resolve: if the
+                            // failed worker cannot be reaped its
+                            // footprint stays charged live
+                            // (detached), never reclaimed on hope.
+                            let reaped = engine.shutdown_bounded(
+                                Instant::now() + std::time::Duration::from_secs(2),
+                            );
+                            if reaped {
+                                let _ = driver_state.health.fail_replacement(ticket);
+                            } else {
+                                let _ =
+                                    driver_state.health.fail_replacement_detached(ticket);
+                            }
+                            continue;
+                        }
+                        // Publish the generation bundle atomically
+                        // wrt dispatch (Dot P2): health install +
+                        // engine swap + coordinator Ready flip
+                        // all under the slot engine mutex — the
+                        // same lock dispatch holds across its
+                        // gate check + enqueue (lock order
+                        // engine > coordinator). Started
+                        // predecessor work waiting on this mutex
+                        // then observes Recovering/new generation
+                        // at the gate and refuses typed, never
+                        // enqueuing onto the fresh engine. If
+                        // drain linearized first and resolution
+                        // fails, engine + health roll back under
+                        // the same mutex: no half-published
+                        // bundle is ever observable.
+                        let resolution = {
+                            let mut slot = driver_state.engines[idx]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            driver_state.health.install_replacement_health(
+                                idx,
+                                new_generation,
+                                engine.health(),
+                            );
+                            let old = std::mem::replace(&mut *slot, engine);
+                            match driver_state.health.complete_replacement(ticket, proof) {
+                                Ok(identity) => Ok((identity, old)),
+                                Err(e) => {
+                                    let fresh = std::mem::replace(&mut *slot, old);
+                                    driver_state
+                                        .health
+                                        .rollback_replacement_health(idx, new_generation);
+                                    Err((e, fresh))
+                                }
+                            }
+                        };
+                        match resolution {
+                            Ok((identity, mut old)) => {
+                                let predecessor = q_capabilities::WorkerIdentity {
+                                    worker_index: idx,
+                                    generation: identity.generation - 1,
+                                };
+                                log_json_detached(serde_json::json!({
+                                    "level": "info",
+                                    "event": "worker.replaced",
+                                    "worker": idx,
+                                    "generation": identity.generation,
+                                }));
+                                // Predecessor teardown bounded; if
+                                // it does not exit, it detaches and
+                                // its base footprint stays charged
+                                // until ack-zero AND join proof
+                                // (Dot P2), never reclaimed on
+                                // ack alone. Its
+                                // health handle stays retired and
+                                // cancel/interrupt-reachable until
+                                // observed exit.
+                                // Result is not discarded into
+                                // accounting hope (Dot P2): if
+                                // this detaches, the predecessor
+                                // stays in the retired set and
+                                // `retired_workers_unreaped`
+                                // keeps shutdown incomplete until
+                                // its joiner proves reaping.
+                                let predecessor_reaped = old.shutdown_bounded(
+                                    Instant::now() + std::time::Duration::from_secs(2),
+                                );
+                                if predecessor_reaped {
+                                    // Join proof releases the
+                                    // predecessor base footprint
+                                    // (Dot P2); a detached retiree
+                                    // reconciles on later
+                                    // admission/replacement reads.
+                                    driver_state
+                                        .health
+                                        .report_generation_joined(predecessor);
+                                }
+                            }
+                            Err((e, mut fresh)) => {
+                                log_json_detached(serde_json::json!({
+                                    "level": "warn",
+                                    "event": "worker.replacement_resolution_failed",
+                                    "worker": idx,
+                                    "error": e.to_string(),
+                                }));
+                                // Drain revoked publish eligibility
+                                // but physical ownership stayed with
+                                // the ticket (Dot P2): resolve it by
+                                // proven teardown — joined releases
+                                // the charge, unreaped converts it
+                                // to a detached live charge visible
+                                // in shutdown accounting.
+                                let reaped = fresh.shutdown_bounded(
+                                    Instant::now() + std::time::Duration::from_secs(2),
+                                );
+                                if reaped {
+                                    let _ = driver_state.health.fail_replacement(ticket);
+                                } else {
+                                    let _ = driver_state
+                                        .health
+                                        .fail_replacement_detached(ticket);
+                                }
+                            }
+                        }
+                    }
+                    if !built_any {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                });
+        }
         let handler = serve::make_handler(Arc::clone(&state));
         // Spec B3 shutdown driver: the single task that walks the
         // trusted plan's boundaries. At T (signal) the signal
@@ -1092,57 +1387,28 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             drain_state
                 .health
                 .request_worker_interrupt(plan.interrupt_at());
-            // Async-pending work: cancel through ownership. Never
-            // block on an engine mutex — try_lock, retrying missed
-            // cancels until the force boundary. Delivery is claimed
-            // exactly once per invocation (ownership claim gate
-            // shared with the connection-drop guard and the
-            // outer-timeout notify): claim only once the engine
-            // lock is held, so a missed lock never consumes the
-            // claim, and an already-claimed invocation is not
-            // re-cancelled when its guard later drops.
-            let mut missed: Vec<(u64, usize)> = Vec::new();
+            // Async-pending work: cancel through ownership,
+            // generation-keyed (Phase 4 Dot P2): delivery goes
+            // to the owning generation's queue (current or
+            // retired) via the lock-free health channel, never
+            // the slot's current engine after a replacement and
+            // never blocking on an engine mutex. Delivery is
+            // claimed exactly once per invocation (ownership
+            // claim gate shared with the connection-drop guard
+            // and the outer-timeout notify); claim+publish is
+            // indivisible, so no claimed-but-unpublished window.
             let mut cancel_requested: u64 = 0;
-            for (id, worker) in drain_state.ownership.snapshot() {
-                match drain_state.engines.get(worker) {
-                    Some(engine) => match engine.try_lock() {
-                        Ok(mut eng) => {
-                            // Claim+publish indivisible (Dot P2):
-                            // no claimed-but-unpublished window.
-                            if drain_state
-                                .ownership
-                                .claim_cancel_on_and_publish(id, worker, || eng.cancel(id))
-                            {
-                                cancel_requested += 1;
-                            }
-                        }
-                        Err(_) => missed.push((id, worker)),
-                    },
-                    None => missed.push((id, worker)),
+            for owner in drain_state.ownership.snapshot_owners() {
+                if drain_state
+                    .ownership
+                    .claim_cancel_as_and_publish(owner, || {
+                        drain_state.health.cancel_owner(owner)
+                    })
+                {
+                    cancel_requested += 1;
                 }
             }
-            while !missed.is_empty() && Instant::now() < plan.force_at() {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                missed.retain(|(id, worker)| {
-                    match drain_state
-                        .engines
-                        .get(*worker)
-                        .and_then(|engine| engine.try_lock().ok())
-                    {
-                        Some(mut eng) => {
-                            if drain_state.ownership.claim_cancel_on_and_publish(
-                                *id,
-                                *worker,
-                                || eng.cancel(*id),
-                            ) {
-                                cancel_requested += 1;
-                            }
-                            false
-                        }
-                        None => true,
-                    }
-                });
-            }
+            let missed: Vec<()> = Vec::new();
             log_json_detached(serde_json::json!({
                 "level": "info",
                 "event": "drain.interrupt",
@@ -1370,13 +1636,22 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // every engine exited). Logical pending is part of the
             // exit-0 predicate directly, not inferred from the
             // other facts.
-            let outcome = ShutdownOutcome {
+            // ONE final replacement-teardown snapshot feeds
+            // both the exit predicate and the report (Dot
+            // P2): a build detaching between separate reads
+            // cannot vanish from the predicate.
+            state.health.reconcile_retired_joins();
+            let replacement_teardown = state.health.replacement_teardown_snapshot();
+            let retired_workers_unreaped = state.health.retired_workers_unreaped();
+            let outcome = shutdown_outcome_from_final_snapshot(ShutdownFinalFacts {
                 logical_pending: report_drain.logical_pending,
                 engine_complete: teardown_complete,
                 connection_cleanup_complete,
                 connection_cleanup_unfinished,
                 connection_cleanup_failed,
-            };
+                replacement_teardown,
+                retired_workers_unreaped,
+            });
             let done = serde_json::json!({
                 "level": if outcome.complete() { "info" } else { "warn" },
                 "event": "shutdown.complete",
@@ -1443,6 +1718,13 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     "complete": teardown_complete,
                     "incompleteWorkers": incomplete_workers,
                 },
+                // Replacement-build physical accounting (Dot P2):
+                // unresolved builds keep shutdown incomplete;
+                // detached units are unreaped builds still charged.
+                "replacementBuilds": replacement_builds_report(
+                    replacement_teardown,
+                    retired_workers_unreaped,
+                ),
                 // Connection cleanup, separate from logical
                 // settlement and engine exit: complete only when
                 // every aborted connection task was joined before

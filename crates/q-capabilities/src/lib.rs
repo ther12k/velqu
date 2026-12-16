@@ -47,7 +47,9 @@ pub use worker_fleet::{
     DeliveryState, DispatchOutcome, DrainConfig, DrainPhase, DrainSnapshot, FleetGateSnapshot,
     IllegalTransition, IntegrityCauseScope, IntegrityLatchSnapshot, InvocationOwner,
     InvocationSnapshot, LatchedCauseSnapshot, LedgerSnapshot, PublicationDecision,
-    RevalidationError, RevalidationOutcome, RevalidationProof, ShutdownPlan, TerminalOutcome,
+    ReplacementRejection, ReplacementResolutionError, ReplacementSnapshot,
+    ReplacementTeardownSnapshot, ReplacementTicket, RestartConfig, RevalidationError,
+    RevalidationOutcome, RevalidationProof, SelfCheckProof, ShutdownPlan, TerminalOutcome,
     TerminalSettlement, WorkerEvent, WorkerIdentity, WorkerSlot, WorkerState,
     DEFAULT_DRAIN_WINDOW_MS, DEFAULT_INTERRUPT_BUDGET_MS,
 };
