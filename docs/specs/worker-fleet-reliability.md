@@ -712,13 +712,29 @@ Completion requires the full self-check proof (pack loaded,
 artifact identity, trivial handler, accounting zero) and flips
 `Recovering -> Ready` with the generation increment atomically;
 the footprint charge stays live only while the predecessor holds
-started-unacked work and releases on the ack that zeroes it.
+started-unacked work and releases on the ack that zeroes it;
+charges are keyed per predecessor generation, so a second
+replacement never orphans the first predecessor's charge.
 Stale-generation dispatch refuses typed `WorkerUnavailable` and
-never runs on the replacement. The runtime driver thread builds
-the fresh generation from the identical frozen bundle/bytecode/
-load plan, self-checks it (engine trivial-eval + accounting),
-swaps engine + health handle, and bounded-shuts-down the
-predecessor. Honest gaps: no operator surface yet for
+never runs on the replacement; started predecessor work reaching
+the dispatch gate during `Recovering` (identity still
+predecessor) likewise refuses — the gate requires a healthy
+(`Ready`/`Saturated`) slot under exactly the bound generation.
+The runtime driver thread builds the fresh generation from the
+identical frozen bundle/bytecode/load plan under a bounded load
+(10s; timeout interrupts synchronous JS), self-checks it with
+worker-reported evidence (fingerprint of the artifact the worker
+actually loaded vs the frozen artifact, a trivial handler
+exercised through the real registration table, accounting zero),
+and publishes health install + engine swap + coordinator Ready
+flip under the slot engine mutex, rolling engine + health back
+under the same mutex if resolution fails (e.g. drain linearized
+first). A failed build whose worker cannot be reaped keeps its
+footprint charged live permanently (detached), never reclaimed
+on hope. Predecessor health handles stay retired and
+generation-keyed — cancel/interrupt (drop, timeout, latch sweep,
+drain) route by recorded owner generation, not slot index —
+until the predecessor worker provably exits. Honest gaps: no operator surface yet for
 `reset_restart_budget` (coordinator API only), no env knob for
 restart policy, detector/operator wiring for the integrity latch
 still absent, and saturation is still not driven from live

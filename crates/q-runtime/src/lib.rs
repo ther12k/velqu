@@ -1047,9 +1047,14 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         {
             let driver_state = Arc::clone(&state);
             let bundle = state.pack.bundle.clone();
-            let contract_hash = state.pack.contract_hash.clone();
             let bytecode = bytecode_decoded.clone();
             let load_plan = load_plan.clone();
+            // Expected artifact identity: fingerprint of the
+            // exact frozen bundle/bytecode every generation
+            // loads; the worker reports what it actually loaded
+            // and self-check compares the two (Dot P2).
+            let expected_fingerprint =
+                q_engine_quickjs::artifact_fingerprint(&bundle, bytecode.as_deref());
             let tokio_handle = tokio::runtime::Handle::current();
             let _ = std::thread::Builder::new()
                 .name("velqu-replacement-driver".into())
@@ -1066,70 +1071,126 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                             continue;
                         };
                         built_any = true;
+                        let new_generation = ticket.predecessor.generation + 1;
                         let mut engine = QuickJsEngine::spawn_named(
-                            format!(
-                                "velqu-qjs-{idx}-r{}",
-                                ticket.predecessor.generation + 1
-                            ),
+                            format!("velqu-qjs-{idx}-r{new_generation}"),
                             replacement_config.clone(),
                             tokio_handle.clone(),
                             Arc::clone(&replacement_mapper),
                         );
+                        // Bounded build (Dot P2): a hung loader
+                        // must not hold this single recovery
+                        // thread (and its reservation) forever,
+                        // stalling every other slot.
                         let load_ok = engine
-                            .load(&bundle, bytecode.as_deref(), load_plan.clone())
+                            .load_bounded(
+                                &bundle,
+                                bytecode.as_deref(),
+                                load_plan.clone(),
+                                std::time::Duration::from_secs(10),
+                            )
                             .is_ok();
+                        let report = if load_ok {
+                            engine.self_check(&expected_fingerprint)
+                        } else {
+                            q_engine_quickjs::SelfCheckReport {
+                                artifact_identity_verified: false,
+                                trivial_handler_ok: false,
+                                accounting_zero: false,
+                            }
+                        };
                         let proof = q_capabilities::SelfCheckProof {
                             pack_loaded: load_ok,
-                            artifact_identity_verified: driver_state.pack.contract_hash
-                                == contract_hash,
-                            trivial_handler_ok: load_ok && engine.self_check(),
-                            accounting_zero: engine.bridge_snapshot().live_slots == 0
+                            artifact_identity_verified: report.artifact_identity_verified,
+                            trivial_handler_ok: report.trivial_handler_ok,
+                            accounting_zero: report.accounting_zero
+                                && engine.bridge_snapshot().live_slots == 0
                                 && !engine.health().is_quarantined(),
                         };
                         if !proof.is_complete() || driver_state.drain_gate.is_draining() {
-                            let _ = driver_state.health.fail_replacement(ticket);
-                            engine.shutdown_bounded(
+                            // Reap first, then resolve: if the
+                            // failed worker cannot be reaped its
+                            // footprint stays charged live
+                            // (detached), never reclaimed on hope.
+                            let reaped = engine.shutdown_bounded(
                                 Instant::now() + std::time::Duration::from_secs(2),
                             );
+                            if reaped {
+                                let _ = driver_state.health.fail_replacement(ticket);
+                            } else {
+                                let _ =
+                                    driver_state.health.fail_replacement_detached(ticket);
+                            }
                             continue;
                         }
-                        // Install health + swap engine contents
-                        // under the engine mutex (dispatch to this
-                        // slot is fenced by coordinator state:
-                        // Recovering is not admission-eligible and
-                        // stale-generation dispatch refuses), then
-                        // flip Ready under the new generation.
-                        driver_state
-                            .health
-                            .install_replacement_health(idx, engine.health());
-                        let old = {
+                        // Publish the generation bundle atomically
+                        // wrt dispatch (Dot P2): health install +
+                        // engine swap + coordinator Ready flip
+                        // all under the slot engine mutex — the
+                        // same lock dispatch holds across its
+                        // gate check + enqueue (lock order
+                        // engine > coordinator). Started
+                        // predecessor work waiting on this mutex
+                        // then observes Recovering/new generation
+                        // at the gate and refuses typed, never
+                        // enqueuing onto the fresh engine. If
+                        // drain linearized first and resolution
+                        // fails, engine + health roll back under
+                        // the same mutex: no half-published
+                        // bundle is ever observable.
+                        let resolution = {
                             let mut slot = driver_state.engines[idx]
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
-                            std::mem::replace(&mut *slot, engine)
+                            driver_state.health.install_replacement_health(
+                                idx,
+                                new_generation,
+                                engine.health(),
+                            );
+                            let old = std::mem::replace(&mut *slot, engine);
+                            match driver_state.health.complete_replacement(ticket, proof) {
+                                Ok(identity) => Ok((identity, old)),
+                                Err(e) => {
+                                    let fresh = std::mem::replace(&mut *slot, old);
+                                    driver_state
+                                        .health
+                                        .rollback_replacement_health(idx, new_generation);
+                                    Err((e, fresh))
+                                }
+                            }
                         };
-                        match driver_state.health.complete_replacement(ticket, proof) {
-                            Ok(identity) => log_json_detached(serde_json::json!({
-                                "level": "info",
-                                "event": "worker.replaced",
-                                "worker": idx,
-                                "generation": identity.generation,
-                            })),
-                            Err(e) => log_json_detached(serde_json::json!({
-                                "level": "warn",
-                                "event": "worker.replacement_resolution_failed",
-                                "worker": idx,
-                                "error": e.to_string(),
-                            })),
+                        match resolution {
+                            Ok((identity, mut old)) => {
+                                log_json_detached(serde_json::json!({
+                                    "level": "info",
+                                    "event": "worker.replaced",
+                                    "worker": idx,
+                                    "generation": identity.generation,
+                                }));
+                                // Predecessor teardown bounded; if
+                                // it does not exit, it detaches and
+                                // its physical charge stays until
+                                // its terminal ack (coordinator
+                                // footprint), never reclaimed. Its
+                                // health handle stays retired and
+                                // cancel/interrupt-reachable until
+                                // observed exit.
+                                old.shutdown_bounded(
+                                    Instant::now() + std::time::Duration::from_secs(2),
+                                );
+                            }
+                            Err((e, mut fresh)) => {
+                                log_json_detached(serde_json::json!({
+                                    "level": "warn",
+                                    "event": "worker.replacement_resolution_failed",
+                                    "worker": idx,
+                                    "error": e.to_string(),
+                                }));
+                                fresh.shutdown_bounded(
+                                    Instant::now() + std::time::Duration::from_secs(2),
+                                );
+                            }
                         }
-                        // Predecessor teardown bounded; if it does
-                        // not exit, it detaches and its physical
-                        // charge stays until its terminal ack
-                        // (coordinator footprint), never reclaimed.
-                        let mut old = old;
-                        old.shutdown_bounded(
-                            Instant::now() + std::time::Duration::from_secs(2),
-                        );
                     }
                     if !built_any {
                         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -1212,57 +1273,28 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             drain_state
                 .health
                 .request_worker_interrupt(plan.interrupt_at());
-            // Async-pending work: cancel through ownership. Never
-            // block on an engine mutex — try_lock, retrying missed
-            // cancels until the force boundary. Delivery is claimed
-            // exactly once per invocation (ownership claim gate
-            // shared with the connection-drop guard and the
-            // outer-timeout notify): claim only once the engine
-            // lock is held, so a missed lock never consumes the
-            // claim, and an already-claimed invocation is not
-            // re-cancelled when its guard later drops.
-            let mut missed: Vec<(u64, usize)> = Vec::new();
+            // Async-pending work: cancel through ownership,
+            // generation-keyed (Phase 4 Dot P2): delivery goes
+            // to the owning generation's queue (current or
+            // retired) via the lock-free health channel, never
+            // the slot's current engine after a replacement and
+            // never blocking on an engine mutex. Delivery is
+            // claimed exactly once per invocation (ownership
+            // claim gate shared with the connection-drop guard
+            // and the outer-timeout notify); claim+publish is
+            // indivisible, so no claimed-but-unpublished window.
             let mut cancel_requested: u64 = 0;
-            for (id, worker) in drain_state.ownership.snapshot() {
-                match drain_state.engines.get(worker) {
-                    Some(engine) => match engine.try_lock() {
-                        Ok(mut eng) => {
-                            // Claim+publish indivisible (Dot P2):
-                            // no claimed-but-unpublished window.
-                            if drain_state
-                                .ownership
-                                .claim_cancel_on_and_publish(id, worker, || eng.cancel(id))
-                            {
-                                cancel_requested += 1;
-                            }
-                        }
-                        Err(_) => missed.push((id, worker)),
-                    },
-                    None => missed.push((id, worker)),
+            for owner in drain_state.ownership.snapshot_owners() {
+                if drain_state
+                    .ownership
+                    .claim_cancel_as_and_publish(owner, || {
+                        drain_state.health.cancel_owner(owner)
+                    })
+                {
+                    cancel_requested += 1;
                 }
             }
-            while !missed.is_empty() && Instant::now() < plan.force_at() {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                missed.retain(|(id, worker)| {
-                    match drain_state
-                        .engines
-                        .get(*worker)
-                        .and_then(|engine| engine.try_lock().ok())
-                    {
-                        Some(mut eng) => {
-                            if drain_state.ownership.claim_cancel_on_and_publish(
-                                *id,
-                                *worker,
-                                || eng.cancel(*id),
-                            ) {
-                                cancel_requested += 1;
-                            }
-                            false
-                        }
-                        None => true,
-                    }
-                });
-            }
+            let missed: Vec<()> = Vec::new();
             log_json_detached(serde_json::json!({
                 "level": "info",
                 "event": "drain.interrupt",

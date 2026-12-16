@@ -45,6 +45,7 @@ use std::thread::JoinHandle;
 
 use q_bridge::{BridgeCounters, CountersSnapshot};
 use q_engine::{Engine, EngineStats, InvocationSpec, LoadStats, Outcome};
+pub use worker::{artifact_fingerprint, SelfCheckReport};
 use worker::{WorkerMsg, WorkerShared};
 
 /// Narrow read-only handle for lock-free readiness checks (M2.2.1-r4.2.1).
@@ -73,6 +74,15 @@ impl EngineHealth {
     #[inline]
     pub fn is_ready(&self) -> bool {
         !self.is_quarantined()
+    }
+
+    /// True once the worker loop has fully exited (Phase 4:
+    /// retired-generation handles prune only on this proof).
+    #[inline]
+    pub fn is_exited(&self) -> bool {
+        self.shared
+            .exited
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Bounded shutdown (spec B3): request interruption of
@@ -443,17 +453,76 @@ impl QuickJsEngine {
         let _ = self.tx.send(WorkerMsg::SettleRequest { handle });
     }
 
-    /// Phase 4 replacement self-check (spec P1.3): trivial JS
-    /// evaluation on the worker thread with pending/poison
-    /// accounting at zero, bounded so a stuck fresh worker
-    /// fails the check instead of hanging recovery.
-    pub fn self_check(&self) -> bool {
+    /// Phase 4 replacement self-check (spec P1.3, Dot P2):
+    /// the worker reports artifact identity of what it
+    /// actually loaded (vs `expected_fingerprint`), a trivial
+    /// handler exercised through the real registration table,
+    /// and pending/poison accounting at zero. Bounded so a
+    /// stuck fresh worker fails the check instead of hanging
+    /// recovery; on timeout the interrupt is requested so the
+    /// caller can reap or detach-account the worker.
+    pub fn self_check(&self, expected_fingerprint: &str) -> SelfCheckReport {
+        let failed = SelfCheckReport {
+            artifact_identity_verified: false,
+            trivial_handler_ok: false,
+            accounting_zero: false,
+        };
         let (tx, rx) = std::sync::mpsc::channel();
-        if self.tx.send(WorkerMsg::SelfCheck { reply: tx }).is_err() {
-            return false;
+        if self
+            .tx
+            .send(WorkerMsg::SelfCheck {
+                expected_fingerprint: expected_fingerprint.to_string(),
+                reply: tx,
+            })
+            .is_err()
+        {
+            return failed;
         }
-        rx.recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap_or(false)
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(report) => report,
+            Err(_) => {
+                self.health().request_interrupt(std::time::Instant::now());
+                failed
+            }
+        }
+    }
+
+    /// Bounded bundle load for replacement builds (Dot P2):
+    /// the trait `load` waits unbounded, so one hung loader
+    /// held the single recovery thread and its reservation,
+    /// stalling every subsequent slot. This variant fails at
+    /// `timeout`, requests interruption of synchronous JS so
+    /// the worker can be reaped, and leaves teardown/accounting
+    /// to the caller (detached charge if unreaped).
+    pub fn load_bounded(
+        &mut self,
+        bundle: &str,
+        bytecode: Option<&[u8]>,
+        plan: q_engine::EngineLoadPlan,
+        timeout: std::time::Duration,
+    ) -> Result<LoadStats, String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(WorkerMsg::Load {
+                bundle: bundle.to_string(),
+                bytecode: bytecode.map(Vec::from),
+                plan,
+                reply: reply_tx,
+            })
+            .map_err(|_| "engine worker gone".to_string())?;
+        match reply_rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.health().request_interrupt(std::time::Instant::now());
+                Err(format!(
+                    "replacement load exceeded {}ms bound",
+                    timeout.as_millis()
+                ))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("engine worker died during load".to_string())
+            }
+        }
     }
 
     /// M2.2.1-r4.2.1: narrow lock-free health handle for per-request readiness check

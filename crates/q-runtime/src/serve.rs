@@ -322,16 +322,28 @@ mod route_metrics_tests {
 /// endpoint is the on-demand scrape surface).
 /// #1423: aggregated multi-engine health handle. Lock-free queries across
 /// all initialized worker engines without taking any engine mutex.
-#[derive(Clone)]
+/// Per-slot health handles, generation-keyed (Phase 4 Dot
+/// P2): the current generation plus every retired generation
+/// whose worker has not provably exited. Cancel/interrupt
+/// for predecessor work must reach the predecessor's queue,
+/// not the replacement's — routing by slot index alone lost
+/// it after the swap. Retired handles prune only on observed
+/// worker exit.
+struct SlotHealth {
+    generation: u64,
+    current: q_engine_quickjs::EngineHealth,
+    retired: Vec<(u64, q_engine_quickjs::EngineHealth)>,
+}
+
 pub struct MultiEngineHealth {
     /// Phase 4: health handles are replaceable per slot — a
     /// completed replacement installs the fresh generation's
-    /// handle here before the coordinator flips Ready, so
-    /// quarantine sync/cancel/interrupt always address the
-    /// current generation. Readers clone the handle vec
+    /// handle here (predecessor retained as retired) before
+    /// the coordinator flips Ready. Readers clone handles
     /// (cheap Arc clones) and never hold the lock across
-    /// coordinator or engine work.
-    workers: std::sync::RwLock<Vec<q_engine_quickjs::EngineHealth>>,
+    /// coordinator or engine work. Not `Clone`: callers share
+    /// via `Arc` (Dot P1 — `RwLock` is not `Clone`).
+    workers: std::sync::RwLock<Vec<SlotHealth>>,
     /// Packet 2 Phase 2: atomic admission coordinator (eligible-set
     /// selection + physical ledger + typed rejection). Engines
     /// reaching this aggregator are initialized, so workers start
@@ -376,13 +388,60 @@ impl MultiEngineHealth {
             restart_config,
         ));
         MultiEngineHealth {
-            workers: std::sync::RwLock::new(workers),
+            workers: std::sync::RwLock::new(
+                workers
+                    .into_iter()
+                    .map(|current| SlotHealth {
+                        generation: 0,
+                        current,
+                        retired: Vec::new(),
+                    })
+                    .collect(),
+            ),
             coordinator,
         }
     }
 
+    /// Current-generation handles only (quarantine sync,
+    /// admission flags, fresh-dispatch latch clear).
     fn workers_snapshot(&self) -> Vec<q_engine_quickjs::EngineHealth> {
-        self.workers.read().unwrap().clone()
+        self.workers
+            .read()
+            .unwrap()
+            .iter()
+            .map(|slot| slot.current.clone())
+            .collect()
+    }
+
+    /// Current + retired handles (fleet interrupt/latch arm,
+    /// cumulative gauges): predecessor work still running on a
+    /// retired generation must stay reachable.
+    fn all_handles_snapshot(&self) -> Vec<q_engine_quickjs::EngineHealth> {
+        self.workers
+            .read()
+            .unwrap()
+            .iter()
+            .flat_map(|slot| {
+                std::iter::once(slot.current.clone())
+                    .chain(slot.retired.iter().map(|(_, h)| h.clone()))
+            })
+            .collect()
+    }
+
+    /// The handle owning exactly `identity`'s generation.
+    fn handle_for(
+        &self,
+        identity: q_capabilities::WorkerIdentity,
+    ) -> Option<q_engine_quickjs::EngineHealth> {
+        let workers = self.workers.read().unwrap();
+        let slot = workers.get(identity.worker_index)?;
+        if slot.generation == identity.generation {
+            return Some(slot.current.clone());
+        }
+        slot.retired
+            .iter()
+            .find(|(generation, _)| *generation == identity.generation)
+            .map(|(_, h)| h.clone())
     }
 
     pub fn worker_count(&self) -> usize {
@@ -401,12 +460,41 @@ impl MultiEngineHealth {
         self.coordinator.begin_replacement(idx)
     }
 
-    /// Install the fresh generation's health handle. Call after
-    /// build+self-check, before `complete_replacement` flips the
-    /// slot Ready under the new generation.
-    pub fn install_replacement_health(&self, idx: usize, health: q_engine_quickjs::EngineHealth) {
+    /// Install the fresh generation's health handle, retaining
+    /// the predecessor as retired (its in-flight work stays
+    /// cancel/interrupt-reachable until it provably exits).
+    /// Call after build+self-check, under the slot's engine
+    /// mutex, before `complete_replacement` flips the slot
+    /// Ready; on resolution failure call
+    /// `rollback_replacement_health` under the same mutex so
+    /// no observer sees a half-published generation bundle.
+    pub fn install_replacement_health(
+        &self,
+        idx: usize,
+        generation: u64,
+        health: q_engine_quickjs::EngineHealth,
+    ) {
         if let Some(slot) = self.workers.write().unwrap().get_mut(idx) {
-            *slot = health;
+            slot.retired.retain(|(_, h)| !h.is_exited());
+            let predecessor = std::mem::replace(&mut slot.current, health);
+            slot.retired.push((slot.generation, predecessor));
+            slot.generation = generation;
+        }
+    }
+
+    /// Undo `install_replacement_health` when coordinator
+    /// resolution fails (e.g. drain linearized first): restore
+    /// the predecessor as current. No-op if the slot no longer
+    /// carries `generation` as current.
+    pub fn rollback_replacement_health(&self, idx: usize, generation: u64) {
+        if let Some(slot) = self.workers.write().unwrap().get_mut(idx) {
+            if slot.generation != generation {
+                return;
+            }
+            if let Some((predecessor_generation, predecessor)) = slot.retired.pop() {
+                slot.current = predecessor;
+                slot.generation = predecessor_generation;
+            }
         }
     }
 
@@ -423,6 +511,15 @@ impl MultiEngineHealth {
         ticket: q_capabilities::ReplacementTicket,
     ) -> Result<(), q_capabilities::ReplacementResolutionError> {
         self.coordinator.fail_replacement(ticket)
+    }
+
+    /// Failed build whose worker could not be reaped: the
+    /// footprint stays charged live (Dot P2).
+    pub fn fail_replacement_detached(
+        &self,
+        ticket: q_capabilities::ReplacementTicket,
+    ) -> Result<(), q_capabilities::ReplacementResolutionError> {
+        self.coordinator.fail_replacement_detached(ticket)
     }
 
     pub fn replacement_snapshot(&self, idx: usize) -> Option<q_capabilities::ReplacementSnapshot> {
@@ -487,8 +584,24 @@ impl MultiEngineHealth {
     /// connection-drop and force-abort cleanup must never block on
     /// a contended engine lock past the shutdown force deadline.
     pub fn cancel_worker(&self, worker_index: usize, invocation_id: u64) {
-        if let Some(w) = self.workers_snapshot().get(worker_index) {
-            w.cancel(invocation_id);
+        // Slot-scoped cancel (tests / legacy callers): deliver
+        // to every generation of the slot; invocation ids are
+        // never reused, so only the owning queue acts on it.
+        let workers = self.workers.read().unwrap();
+        if let Some(slot) = workers.get(worker_index) {
+            slot.current.cancel(invocation_id);
+            for (_, retired) in &slot.retired {
+                retired.cancel(invocation_id);
+            }
+        }
+    }
+
+    /// Generation-keyed cancel (Phase 4 Dot P2): deliver to
+    /// exactly the owning generation's queue, current or
+    /// retired. Lock-free channel send, never the engine mutex.
+    pub fn cancel_owner(&self, owner: q_capabilities::InvocationOwner) {
+        if let Some(handle) = self.handle_for(owner.identity) {
+            handle.cancel(owner.invocation_id);
         }
     }
 
@@ -516,7 +629,7 @@ impl MultiEngineHealth {
     /// ownership by the shutdown driver. Physical accounting is
     /// untouched: units stay charged until worker terminal ack.
     pub fn request_worker_interrupt(&self, at: Instant) {
-        for worker in &self.workers_snapshot() {
+        for worker in &self.all_handles_snapshot() {
             worker.request_interrupt(at);
         }
     }
@@ -567,19 +680,17 @@ impl MultiEngineHealth {
             |snapshot, in_flight| {
                 // Interrupt first (lock-free atomic, reaches synchronous
                 // JS the message queue cannot), then cancel async work.
-                for worker in &self.workers_snapshot() {
+                for worker in &self.all_handles_snapshot() {
                     worker.request_latch_interrupt(Instant::now(), snapshot.epoch);
                 }
-                for &(invocation_id, worker_index) in in_flight {
+                for &owner in in_flight {
                     // Claim+publish indivisible (Dot P2): a prior
                     // claimant (drop guard / outer timeout) either
                     // already enqueued its cancel ahead of any
                     // post-reopen clear, or this sweep wins both —
                     // never a consumed claim whose cancel is still
                     // unpublished behind fresh work.
-                    ownership.claim_cancel_on_and_publish(invocation_id, worker_index, || {
-                        self.cancel_worker(worker_index, invocation_id)
-                    });
+                    ownership.claim_cancel_as_and_publish(owner, || self.cancel_owner(owner));
                 }
             },
         )
@@ -675,7 +786,7 @@ impl MultiEngineHealth {
 
     #[inline]
     pub fn poison_events(&self) -> u64 {
-        self.workers_snapshot()
+        self.all_handles_snapshot()
             .iter()
             .map(|w| w.poison_events())
             .sum()
@@ -683,7 +794,7 @@ impl MultiEngineHealth {
 
     #[inline]
     pub fn native_tasks_started(&self) -> u64 {
-        self.workers_snapshot()
+        self.all_handles_snapshot()
             .iter()
             .map(|w| w.native_tasks_started())
             .sum()
@@ -691,7 +802,7 @@ impl MultiEngineHealth {
 
     #[inline]
     pub fn native_tasks_completed(&self) -> u64 {
-        self.workers_snapshot()
+        self.all_handles_snapshot()
             .iter()
             .map(|w| w.native_tasks_completed())
             .sum()
@@ -699,7 +810,7 @@ impl MultiEngineHealth {
 
     #[inline]
     pub fn native_tasks_aborted(&self) -> u64 {
-        self.workers_snapshot()
+        self.all_handles_snapshot()
             .iter()
             .map(|w| w.native_tasks_aborted())
             .sum()
@@ -707,7 +818,10 @@ impl MultiEngineHealth {
 
     #[inline]
     pub fn live_slots(&self) -> u64 {
-        self.workers_snapshot().iter().map(|w| w.live_slots()).sum()
+        self.all_handles_snapshot()
+            .iter()
+            .map(|w| w.live_slots())
+            .sum()
     }
 }
 
@@ -1917,9 +2031,7 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 state
                     .ownership
                     .claim_cancel_as_and_publish(invocation_owner, || {
-                        state
-                            .health
-                            .cancel_worker(invocation_owner.identity.worker_index, invocation_id)
+                        state.health.cancel_owner(invocation_owner)
                     });
             }
             // Full-owner fenced settlement: only the recorded
@@ -2519,9 +2631,7 @@ impl Drop for CancelOnDrop<'_> {
             self.state
                 .ownership
                 .claim_cancel_as_and_publish(self.owner, || {
-                    self.state
-                        .health
-                        .cancel_worker(self.owner.identity.worker_index, self.owner.invocation_id)
+                    self.state.health.cancel_owner(self.owner)
                 });
             // M3-007-A + #1423: settling IS the exactly-once
             // accounting gate. A racing delivered outcome that
@@ -3612,9 +3722,13 @@ mod dispatch_gate_tests {
 
     /// Phase 4: quarantined slot rebuilds as a fresh generation
     /// through Recovering + self-check; health handle swaps to
-    /// the new engine and admission binds the new generation.
+    /// the new engine, admission binds the new generation, and
+    /// a handler actually invokes on the fresh generation
+    /// through the dispatch gate (Dot P2: manual health install
+    /// + coordinator admit alone proved neither).
     #[tokio::test]
     async fn replacement_installs_fresh_generation_and_admits() {
+        const BUNDLE: &str = "async function test_slow(ctx) { return { ok: true }; } __velquRegister(\"test.slow\", test_slow);";
         let spawn = || {
             QuickJsEngine::spawn(
                 q_engine_quickjs::QuickJsConfig::default(),
@@ -3622,18 +3736,22 @@ mod dispatch_gate_tests {
                 Arc::new(q_engine_quickjs::IdentityMapper),
             )
         };
+        let load = |engine: &mut QuickJsEngine| {
+            engine
+                .load(
+                    BUNDLE,
+                    None,
+                    q_engine::EngineLoadPlan::Legacy {
+                        expected_handlers: std::collections::BTreeMap::from([(
+                            "test.slow".to_string(),
+                            String::new(),
+                        )]),
+                    },
+                )
+                .expect("load bundle");
+        };
         let mut old = spawn();
-        old.load(
-            "async function h(ctx) { return { ok: true }; } __velquRegister(\"t.h\", h);",
-            None,
-            q_engine::EngineLoadPlan::Legacy {
-                expected_handlers: std::collections::BTreeMap::from([(
-                    "t.h".to_string(),
-                    String::new(),
-                )]),
-            },
-        )
-        .expect("load old");
+        load(&mut old);
         // Bound 2 = nominal 1 + detached allowance 1; footprint 1.
         let health = MultiEngineHealth::new(vec![old.health()], 2);
         health.coordinator.quarantine(0);
@@ -3644,39 +3762,164 @@ mod dispatch_gate_tests {
             Some(q_capabilities::WorkerState::Recovering)
         );
         let mut fresh = spawn();
-        fresh
-            .load(
-                "async function h(ctx) { return { ok: true }; } __velquRegister(\"t.h\", h);",
-                None,
-                q_engine::EngineLoadPlan::Legacy {
-                    expected_handlers: std::collections::BTreeMap::from([(
-                        "t.h".to_string(),
-                        String::new(),
-                    )]),
+        load(&mut fresh);
+        // Worker-reported evidence: identity of what it loaded
+        // + trivial handler through the registration table.
+        let report = fresh.self_check(&q_engine_quickjs::artifact_fingerprint(BUNDLE, None));
+        assert!(report.is_complete(), "self-check report: {report:?}");
+        let wrong = fresh.self_check("0000000000000000");
+        assert!(
+            !wrong.artifact_identity_verified,
+            "wrong artifact identity must fail self-check"
+        );
+        health.install_replacement_health(0, 1, fresh.health());
+        let identity = health
+            .complete_replacement(
+                ticket,
+                q_capabilities::SelfCheckProof {
+                    pack_loaded: true,
+                    artifact_identity_verified: report.artifact_identity_verified,
+                    trivial_handler_ok: report.trivial_handler_ok,
+                    accounting_zero: report.accounting_zero
+                        && fresh.bridge_snapshot().live_slots == 0,
                 },
             )
-            .expect("load fresh");
-        assert!(fresh.self_check(), "trivial handler self-check");
-        health.install_replacement_health(0, fresh.health());
-        let identity = health
+            .expect("complete replacement");
+        assert_eq!(identity.generation, 1);
+        assert!(health.is_ready());
+        // Fresh work dispatches and invokes on the fresh engine.
+        let ownership = q_capabilities::InvocationOwnership::with_workers(1, 16);
+        let fresh = Mutex::new(fresh);
+        let gate = q_capabilities::DrainGate::new();
+        let admission = health.admit(7, &gate).expect("admit on fresh generation");
+        assert_eq!(admission.owner().identity.generation, 1);
+        let owner = admission.owner();
+        ownership.track_owned(owner).expect("track");
+        health.start_admission(&admission, &gate).expect("start");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            dispatch_through_gate(
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner,
+                    admission: &admission,
+                    engine: &fresh,
+                },
+                spec(7),
+                tx,
+            ),
+            q_capabilities::DispatchOutcome::Dispatched
+        );
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(_outcome)) => {}
+            other => panic!("fresh generation handler did not complete: {other:?}"),
+        }
+        assert_eq!(fresh.lock().unwrap().stats().handler_calls, 1);
+        admission.acknowledge_terminal();
+        old.shutdown();
+        fresh.lock().unwrap().shutdown();
+    }
+
+    /// Phase 4 Dot P2: predecessor work still in flight when
+    /// replacement publishes stays cancel-reachable through its
+    /// retired generation handle; the fresh generation's queue
+    /// never sees the cancel.
+    #[tokio::test]
+    async fn retired_generation_cancel_reaches_predecessor_not_fresh() {
+        const BUNDLE: &str = "async function test_slow(ctx) { await ctx.native.timer.delay(30000); return { ok: true }; } __velquRegister(\"test.slow\", test_slow);";
+        let spawn = || {
+            QuickJsEngine::spawn(
+                q_engine_quickjs::QuickJsConfig::default(),
+                tokio::runtime::Handle::current(),
+                Arc::new(q_engine_quickjs::IdentityMapper),
+            )
+        };
+        let load = |engine: &mut QuickJsEngine| {
+            engine
+                .load(
+                    BUNDLE,
+                    None,
+                    q_engine::EngineLoadPlan::Legacy {
+                        expected_handlers: std::collections::BTreeMap::from([(
+                            "test.slow".to_string(),
+                            String::new(),
+                        )]),
+                    },
+                )
+                .expect("load bundle");
+        };
+        let mut old = spawn();
+        load(&mut old);
+        let health = MultiEngineHealth::new(vec![old.health()], 4);
+        let ownership = q_capabilities::InvocationOwnership::with_workers(1, 16);
+        let gate = q_capabilities::DrainGate::new();
+        let admission = health.admit(1, &gate).expect("admit");
+        let owner = admission.owner();
+        ownership.track_owned(owner).expect("track");
+        health.start_admission(&admission, &gate).expect("start");
+        let old_engine = Mutex::new(old);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            dispatch_through_gate(
+                DispatchGate {
+                    health: &health,
+                    worker_index: 0,
+                    ownership: &ownership,
+                    owner,
+                    admission: &admission,
+                    engine: &old_engine,
+                },
+                spec(1),
+                tx,
+            ),
+            q_capabilities::DispatchOutcome::Dispatched
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while old_engine.lock().unwrap().stats().handler_calls == 0 {
+            assert!(Instant::now() < deadline, "handler never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Replacement publishes generation 1 beside the stuck
+        // predecessor.
+        health.coordinator.quarantine(0);
+        let ticket = health.begin_replacement(0).expect("begin replacement");
+        let mut fresh = spawn();
+        load(&mut fresh);
+        let report = fresh.self_check(&q_engine_quickjs::artifact_fingerprint(BUNDLE, None));
+        assert!(report.is_complete(), "self-check report: {report:?}");
+        health.install_replacement_health(0, 1, fresh.health());
+        health
             .complete_replacement(
                 ticket,
                 q_capabilities::SelfCheckProof {
                     pack_loaded: true,
                     artifact_identity_verified: true,
                     trivial_handler_ok: true,
-                    accounting_zero: fresh.bridge_snapshot().live_slots == 0,
+                    accounting_zero: true,
                 },
             )
             .expect("complete replacement");
-        assert_eq!(identity.generation, 1);
-        assert!(health.is_ready());
-        let admission = health
-            .admit(7, &q_capabilities::DrainGate::new())
-            .expect("admit on fresh generation");
-        assert_eq!(admission.owner().identity.generation, 1);
-        drop(admission);
-        old.shutdown();
+        // Owner-keyed cancel reaches the retired predecessor.
+        assert!(ownership.claim_cancel_as_and_publish(owner, || { health.cancel_owner(owner) }));
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Err(_closed)) => {}
+            other => panic!("predecessor cancel did not ack-close: {other:?}"),
+        }
+        assert_eq!(
+            old_engine.lock().unwrap().stats().cancelled_invocations,
+            1,
+            "predecessor recorded the cancel"
+        );
+        assert_eq!(
+            fresh.stats().cancelled_invocations,
+            0,
+            "fresh generation never saw the predecessor cancel"
+        );
+        admission.acknowledge_terminal();
+        assert_eq!(health.ledger().committed(), 0, "unit + footprint released");
+        old_engine.lock().unwrap().shutdown();
         fresh.shutdown();
     }
 }
