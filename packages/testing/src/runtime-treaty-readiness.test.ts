@@ -100,9 +100,103 @@ describe("runtimeTreaty readiness (fake runtime)", () => {
       console.error("boom: pack load failed");
       process.exit(3);
     `);
+    // The diagnostic line must be drained before the error is composed,
+    // even though exit and pipe delivery race.
     await expect(
       runtimeTreaty({ packPath, qRuntimeBin: bin, drainTimeoutMs: 1_000 }),
-    ).rejects.toThrow("exited (3) before readiness");
+    ).rejects.toThrow("boom: pack load failed");
+  });
+
+  it("redacts secret-shaped child text from caller exceptions", async () => {
+    const bin = fakeRuntime("fake-secret", `
+      console.error("boom: token=supersecretvalue pack load failed");
+      process.exit(3);
+    `);
+    const err = await runtimeTreaty({ packPath, qRuntimeBin: bin, drainTimeoutMs: 1_000 }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toContain("supersecretvalue");
+    expect((err as Error).message).toContain("[redacted]");
+  });
+
+  it("ignores nested, wrong-profile, and mistyped ready-shaped records", async () => {
+    // Listener up immediately; bogus ready-shaped lines first, the
+    // genuine top-level identity (requested profile) 200ms later.
+    // Resolving on any bogus record would report the wrong identity.
+    const bin = fakeRuntime("fake-bogus-ready", `
+      const port = Number(${argValue("--port")});
+      const server = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {}, open(s) { s.end(); } } });
+      process.on("SIGTERM", () => { server.stop(true); process.exit(0); });
+      console.log(JSON.stringify({ event: "log", nested: { event: "ready", appId: "nested", routes: 1, serviceProfile: "service:2" } }));
+      console.log(JSON.stringify({ event: "ready", appId: "wrong", routes: 1, serviceProfile: "service:9" }));
+      console.log(JSON.stringify({ event: "ready", appId: "mistyped", routes: "1", serviceProfile: "service:2" }));
+      await Bun.sleep(200);
+      console.log(JSON.stringify({ level: "info", event: "ready", appId: "genuine", routes: 1, serviceProfile: "service:2" }));
+      await Bun.sleep(60_000);
+    `);
+    const started = Date.now();
+    const rt = await runtimeTreaty({
+      packPath,
+      qRuntimeBin: bin,
+      serviceProfile: "service:2",
+      drainTimeoutMs: 1_000,
+    });
+    try {
+      expect(rt.ready?.appId).toBe("genuine");
+      expect(Date.now() - started).toBeGreaterThanOrEqual(150);
+    } finally {
+      await rt.close();
+    }
+  });
+
+  it("does not resolve on a ready identity that arrives after the deadline", async () => {
+    const pidFile = join(root, "late.pid");
+    const bin = fakeRuntime("fake-late-ready", `
+      require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      const port = Number(${argValue("--port")});
+      Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {}, open(s) { s.end(); } } });
+      process.on("SIGTERM", () => process.exit(0));
+      await Bun.sleep(600);
+      console.log(JSON.stringify({ event: "ready", appId: "late", routes: 1, serviceProfile: "serverless" }));
+      await Bun.sleep(60_000);
+    `);
+    await expect(
+      runtimeTreaty({ packPath, qRuntimeBin: bin, startupTimeoutMs: 250, drainTimeoutMs: 1_000 }),
+    ).rejects.toThrow("did not become ready within 250ms");
+    expect(pidAlive(Number(readFileSync(pidFile, "utf8")))).toBe(false);
+  });
+
+  it("kills a child that ignores SIGTERM within startup + cleanup budget", async () => {
+    const pidFile = join(root, "stubborn.pid");
+    const bin = fakeRuntime("fake-stubborn", `
+      require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      process.on("SIGTERM", () => {});
+      await Bun.sleep(60_000);
+    `);
+    const started = Date.now();
+    await expect(
+      runtimeTreaty({ packPath, qRuntimeBin: bin, startupTimeoutMs: 250, drainTimeoutMs: 300 }),
+    ).rejects.toThrow("did not become ready within 250ms");
+    // Startup budget (250ms) + cleanup budget (300ms SIGTERM grace,
+    // then SIGKILL) — bounded, and the child is really gone.
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(pidAlive(Number(readFileSync(pidFile, "utf8")))).toBe(false);
+  });
+
+  it("bounds newline-free child output instead of buffering it unbounded", async () => {
+    const pidFile = join(root, "spew.pid");
+    const bin = fakeRuntime("fake-spew", `
+      require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      process.on("SIGTERM", () => process.exit(0));
+      const chunk = "x".repeat(65_536);
+      for (let i = 0; i < 64; i++) process.stderr.write(chunk);
+      await Bun.sleep(60_000);
+    `);
+    await expect(
+      runtimeTreaty({ packPath, qRuntimeBin: bin, startupTimeoutMs: 400, drainTimeoutMs: 1_000 }),
+    ).rejects.toThrow("did not become ready within 400ms");
+    expect(pidAlive(Number(readFileSync(pidFile, "utf8")))).toBe(false);
   });
 
   it("times out boundedly when ready never arrives and kills the child", async () => {

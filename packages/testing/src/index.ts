@@ -250,8 +250,11 @@ export interface RuntimeTreatyOptions {
   drainTimeoutMs?: number;
   /**
    * Bounded wait for the runtime's ready identity + accepting listener
-   * (default 10_000). Expiry kills the child before rejecting — a failed
-   * start never leaves an orphan runtime behind.
+   * (default 10_000), measured on a monotonic clock and enforced at the
+   * success boundary too. Expiry kills the child before rejecting — a
+   * failed start never leaves an orphan runtime behind. This is the
+   * startup budget only: cleanup after a failed start can add up to
+   * drainTimeoutMs more (SIGTERM grace before SIGKILL).
    */
   startupTimeoutMs?: number;
   /**
@@ -318,8 +321,61 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
   let ready: RuntimeReadyInfo | null = null;
   let startupError: string | null = null;
   // Bounded diagnostic tail so a failed start reports why, without
-  // retaining unbounded child output.
+  // retaining unbounded child output. Raw child text is sanitized
+  // before it can reach a caller exception (secret-shaped values are
+  // redacted, control characters stripped, length capped).
   let diagnostics = "";
+  const sanitize = (text: string): string =>
+    text
+      .replace(/[\u0000-\u001f\u007f]/g, " ")
+      .replace(/\b(password|passwd|secret|token|api[_-]?key|authorization)\b(\s*[:=]\s*)\S+/gi, "$1$2[redacted]")
+      .replace(/\bBearer\s+\S+/g, "Bearer [redacted]")
+      .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, "$1[redacted]@");
+  // A ready identity is accepted only as a validated TOP-LEVEL record:
+  // event exactly "ready", typed identity fields, and — when the caller
+  // requested one — the exact service profile. A nested ready-shaped
+  // object inside an unrelated log line, a wrong-profile record, or a
+  // mistyped field never sets readiness; the genuine line must arrive.
+  const acceptLine = (line: string) => {
+    if (!line.includes('"event":"ready"') && !line.includes('"event": "ready"')) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return; // not a ready identity; keep waiting
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+    const rec = parsed as Record<string, unknown>;
+    if (rec.event !== "ready") return;
+    // Startup rejections also emit an "event":"ready" line with
+    // ok:false (stderr) before exiting 2 — that is a failed
+    // start, never a readiness identity.
+    if (rec.ok === false) {
+      startupError ??=
+        typeof rec.error === "string" && rec.error
+          ? sanitize(rec.error).slice(0, 512)
+          : "startup rejected";
+      return;
+    }
+    if (rec.ok !== undefined && rec.ok !== true) return;
+    if (typeof rec.appId !== "string" || rec.appId.length === 0) return;
+    if (typeof rec.routes !== "number" || !Number.isInteger(rec.routes) || rec.routes < 0) return;
+    if (typeof rec.serviceProfile !== "string" || rec.serviceProfile.length === 0) return;
+    if (opts.serviceProfile !== undefined && rec.serviceProfile !== opts.serviceProfile) return;
+    if (rec.engine !== undefined && typeof rec.engine !== "string") return;
+    if (
+      rec.startupMs !== undefined &&
+      (typeof rec.startupMs !== "number" || !Number.isFinite(rec.startupMs) || rec.startupMs < 0)
+    ) return;
+    ready ??= {
+      appId: rec.appId,
+      routes: rec.routes,
+      serviceProfile: rec.serviceProfile,
+      ...(typeof rec.engine === "string" ? { engine: rec.engine } : {}),
+      ...(typeof rec.startupMs === "number" ? { startupMs: rec.startupMs } : {}),
+    };
+  };
+  const MAX_PENDING_LINE = 65_536;
   const consume = async (stream: ReadableStream<Uint8Array>) => {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
@@ -333,23 +389,24 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
         const line = buffer.slice(0, idx).trim();
         buffer = buffer.slice(idx + 1);
         if (!line) continue;
-        diagnostics = (diagnostics + line + "\n").slice(-4096);
-        if (line.includes('"event":"ready"')) {
-          try {
-            const parsed = JSON.parse(line) as RuntimeReadyInfo & { ok?: boolean; error?: string };
-            // Startup rejections also emit an "event":"ready" line with
-            // ok:false (stderr) before exiting 2 — that is a failed
-            // start, never a readiness identity.
-            if (parsed.ok === false) startupError ??= parsed.error ?? "startup rejected";
-            else ready ??= parsed;
-          } catch { /* not a ready identity; keep waiting */ }
-        }
+        diagnostics = (diagnostics + sanitize(line) + "\n").slice(-4096);
+        acceptLine(line);
       }
+      // Bound incomplete lines too: a child spewing newline-free output
+      // must not grow the pending buffer until the startup timeout.
+      // Keep only a bounded tail (an over-long line can never be a
+      // valid ready identity, which is far below this cap).
+      if (buffer.length > MAX_PENDING_LINE) buffer = buffer.slice(-4096);
+    }
+    const tail = buffer.trim();
+    if (tail) {
+      diagnostics = (diagnostics + sanitize(tail) + "\n").slice(-4096);
+      acceptLine(tail);
     }
   };
   // The runtime writes the readiness identity to stdout and diagnostics to
   // stderr. Consume both bounded pipes so either stream can never deadlock.
-  void Promise.all([
+  const consumed = Promise.all([
     consume(proc.stdout as ReadableStream<Uint8Array>),
     consume(proc.stderr as ReadableStream<Uint8Array>),
   ]).catch(() => {});
@@ -378,32 +435,78 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
   // a child that exits first, or a deadline expiry, kills/reaps the
   // child before rejecting so no orphan runtime survives a failed start.
   const startupTimeoutMs = opts.startupTimeoutMs ?? 10_000;
-  const deadline = Date.now() + startupTimeoutMs;
+  // Monotonic deadline: wall-clock steps must not extend or shorten it.
+  const deadline = performance.now() + startupTimeoutMs;
   let exitedCode: number | null = null;
   void proc.exited.then((code) => { exitedCode = code; });
-  try {
-    for (;;) {
+  const childExit = (): number | null => exitedCode ?? proc.exitCode;
+  // Exit and pipe drains race: when the child is gone, give the pipes a
+  // bounded chance to deliver their final lines (rejection record,
+  // diagnostics) before composing the error. Bounded, so a pipe held
+  // open by a grandchild cannot stall the failure path.
+  const drainPipesBounded = async () => {
+    await Promise.race([consumed, Bun.sleep(250)]);
+  };
+  const failIfTerminal = async (): Promise<void> => {
+    if (startupError !== null) {
+      throw new Error(`velqu-runtime startup rejected: ${startupError}`);
+    }
+    const code = childExit();
+    if (code !== null) {
+      await drainPipesBounded();
       if (startupError !== null) {
         throw new Error(`velqu-runtime startup rejected: ${startupError}`);
       }
-      if (exitedCode !== null) {
-        throw new Error(
-          `velqu-runtime exited (${exitedCode}) before readiness${diagnostics ? `: ${diagnostics.trim()}` : ""}`,
-        );
-      }
+      throw new Error(
+        `velqu-runtime exited (${code}) before readiness${diagnostics ? `: ${diagnostics.trim()}` : ""}`,
+      );
+    }
+  };
+  const failIfPastDeadline = (): void => {
+    if (performance.now() >= deadline) {
+      throw new Error(
+        `velqu-runtime did not become ready within ${startupTimeoutMs}ms${diagnostics ? `: ${diagnostics.trim()}` : ""}`,
+      );
+    }
+  };
+  try {
+    for (;;) {
+      await failIfTerminal();
+      failIfPastDeadline();
       if (ready !== null) {
-        try {
-          const c = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {}, open() {} } });
-          c.end?.(); c.terminate?.();
-          break;
-        } catch { /* listener not accepting yet; keep polling */ }
-      }
-      if (Date.now() > deadline) {
-        throw new Error(
-          `velqu-runtime did not become ready within ${startupTimeoutMs}ms${diagnostics ? `: ${diagnostics.trim()}` : ""}`,
+        // Bound the probe by the remaining startup budget: a delayed
+        // connect (or an event-loop stall at the boundary) must not
+        // produce success after the deadline. A probe that lands late
+        // is closed, never held.
+        const remaining = deadline - performance.now();
+        let probe: ReturnType<typeof Bun.connect> | null = Bun.connect({
+          hostname: "127.0.0.1",
+          port,
+          socket: { data() {}, open() {} },
+        });
+        void probe.then(
+          (c) => { if (probe === null) { c.end?.(); c.terminate?.(); } },
+          () => {},
         );
+        const outcome = await Promise.race([
+          probe.then(() => "connected" as const, () => "refused" as const),
+          Bun.sleep(Math.max(0, remaining)).then(() => "deadline" as const),
+        ]);
+        if (outcome === "connected") {
+          const c = await probe;
+          c.end?.(); c.terminate?.();
+          // Recheck terminal state and deadline at the success
+          // boundary: an exit/rejection observed during the probe, or
+          // a deadline crossed while it ran, is a failed start.
+          await failIfTerminal();
+          failIfPastDeadline();
+          break;
+        }
+        probe = null; // late landing closes itself via the handler above
+        if (outcome === "deadline") failIfPastDeadline();
+        // "refused": listener not accepting yet; keep polling.
       }
-      await Bun.sleep(5);
+      await Bun.sleep(Math.min(5, Math.max(0, deadline - performance.now())));
     }
   } catch (err) {
     await close();
