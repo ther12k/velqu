@@ -206,6 +206,47 @@ impl ShutdownOutcome {
     }
 }
 
+/// Build the exit outcome from the ONE final replacement-
+/// teardown snapshot (Dot P2/P3): the same snapshot value
+/// feeds `replacement_builds_report`, so count, report, and
+/// exit code cannot diverge between separate reads.
+pub struct ShutdownFinalFacts {
+    pub logical_pending: u64,
+    pub engine_complete: bool,
+    pub connection_cleanup_complete: bool,
+    pub connection_cleanup_unfinished: usize,
+    pub connection_cleanup_failed: usize,
+    pub replacement_teardown: q_capabilities::ReplacementTeardownSnapshot,
+    pub retired_workers_unreaped: u64,
+}
+
+pub fn shutdown_outcome_from_final_snapshot(facts: ShutdownFinalFacts) -> ShutdownOutcome {
+    ShutdownOutcome {
+        logical_pending: facts.logical_pending,
+        engine_complete: facts.engine_complete,
+        connection_cleanup_complete: facts.connection_cleanup_complete,
+        connection_cleanup_unfinished: facts.connection_cleanup_unfinished,
+        connection_cleanup_failed: facts.connection_cleanup_failed,
+        replacement_builds_unresolved: facts.replacement_teardown.unresolved_builds,
+        detached_replacement_builds: facts.replacement_teardown.detached_builds,
+        retired_workers_unreaped: facts.retired_workers_unreaped,
+    }
+}
+
+/// `shutdown.complete` replacement-builds fragment from the
+/// same final snapshot that built the exit outcome (Dot P3).
+pub fn replacement_builds_report(
+    replacement_teardown: q_capabilities::ReplacementTeardownSnapshot,
+    retired_workers_unreaped: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "unresolved": replacement_teardown.unresolved_builds,
+        "detachedBuilds": replacement_teardown.detached_builds,
+        "detachedFootprintUnits": replacement_teardown.detached_footprint_units,
+        "retiredWorkersUnreaped": retired_workers_unreaped,
+    })
+}
+
 /// Independent deadline for the `shutdown.complete` report to
 /// reach stdout, for BOTH complete and incomplete outcomes.
 /// Bounded shutdown must not depend on a supervisor reading
@@ -1198,6 +1239,10 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                         };
                         match resolution {
                             Ok((identity, mut old)) => {
+                                let predecessor = q_capabilities::WorkerIdentity {
+                                    worker_index: idx,
+                                    generation: identity.generation - 1,
+                                };
                                 log_json_detached(serde_json::json!({
                                     "level": "info",
                                     "event": "worker.replaced",
@@ -1206,9 +1251,10 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                                 }));
                                 // Predecessor teardown bounded; if
                                 // it does not exit, it detaches and
-                                // its physical charge stays until
-                                // its terminal ack (coordinator
-                                // footprint), never reclaimed. Its
+                                // its base footprint stays charged
+                                // until ack-zero AND join proof
+                                // (Dot P2), never reclaimed on
+                                // ack alone. Its
                                 // health handle stays retired and
                                 // cancel/interrupt-reachable until
                                 // observed exit.
@@ -1219,9 +1265,19 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                                 // `retired_workers_unreaped`
                                 // keeps shutdown incomplete until
                                 // its joiner proves reaping.
-                                let _predecessor_reaped = old.shutdown_bounded(
+                                let predecessor_reaped = old.shutdown_bounded(
                                     Instant::now() + std::time::Duration::from_secs(2),
                                 );
+                                if predecessor_reaped {
+                                    // Join proof releases the
+                                    // predecessor base footprint
+                                    // (Dot P2); a detached retiree
+                                    // reconciles on later
+                                    // admission/replacement reads.
+                                    driver_state
+                                        .health
+                                        .report_generation_joined(predecessor);
+                                }
                             }
                             Err((e, mut fresh)) => {
                                 log_json_detached(serde_json::json!({
@@ -1584,18 +1640,18 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // both the exit predicate and the report (Dot
             // P2): a build detaching between separate reads
             // cannot vanish from the predicate.
+            state.health.reconcile_retired_joins();
             let replacement_teardown = state.health.replacement_teardown_snapshot();
             let retired_workers_unreaped = state.health.retired_workers_unreaped();
-            let outcome = ShutdownOutcome {
+            let outcome = shutdown_outcome_from_final_snapshot(ShutdownFinalFacts {
                 logical_pending: report_drain.logical_pending,
                 engine_complete: teardown_complete,
                 connection_cleanup_complete,
                 connection_cleanup_unfinished,
                 connection_cleanup_failed,
-                replacement_builds_unresolved: replacement_teardown.unresolved_builds,
-                detached_replacement_builds: replacement_teardown.detached_builds,
+                replacement_teardown,
                 retired_workers_unreaped,
-            };
+            });
             let done = serde_json::json!({
                 "level": if outcome.complete() { "info" } else { "warn" },
                 "event": "shutdown.complete",
@@ -1665,12 +1721,10 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 // Replacement-build physical accounting (Dot P2):
                 // unresolved builds keep shutdown incomplete;
                 // detached units are unreaped builds still charged.
-                "replacementBuilds": {
-                    "unresolved": replacement_teardown.unresolved_builds,
-                    "detachedBuilds": replacement_teardown.detached_builds,
-                    "detachedFootprintUnits": replacement_teardown.detached_footprint_units,
-                    "retiredWorkersUnreaped": retired_workers_unreaped,
-                },
+                "replacementBuilds": replacement_builds_report(
+                    replacement_teardown,
+                    retired_workers_unreaped,
+                ),
                 // Connection cleanup, separate from logical
                 // settlement and engine exit: complete only when
                 // every aborted connection task was joined before

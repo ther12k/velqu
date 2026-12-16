@@ -335,6 +335,60 @@ struct SlotHealth {
     retired: Vec<(u64, q_engine_quickjs::EngineHealth)>,
 }
 
+/// Cumulative counters rolled up from retired generations
+/// whose handles were pruned on join proof (Dot P3): fleet
+/// poison/native-task totals are cumulative, so pruning a
+/// joined handle must not make them decrease. `live_slots`
+/// is a gauge and is deliberately not rolled up.
+#[derive(Default, Clone, Copy)]
+struct RetiredCounterBaseline {
+    poison_events: u64,
+    native_tasks_started: u64,
+    native_tasks_completed: u64,
+    native_tasks_aborted: u64,
+}
+
+impl RetiredCounterBaseline {
+    fn absorb(&mut self, handle: &q_engine_quickjs::EngineHealth) {
+        self.poison_events += handle.poison_events();
+        self.native_tasks_started += handle.native_tasks_started();
+        self.native_tasks_completed += handle.native_tasks_completed();
+        self.native_tasks_aborted += handle.native_tasks_aborted();
+    }
+}
+
+struct HealthInner {
+    slots: Vec<SlotHealth>,
+    retired_baseline: RetiredCounterBaseline,
+}
+
+impl HealthInner {
+    /// Prune retired handles with join proof, rolling their
+    /// cumulative counters into the baseline (Dot P3).
+    /// Returns the pruned identities so the caller can report
+    /// join proof to the coordinator AFTER dropping this lock
+    /// (lock order: coordinator > health, per latch sweep).
+    fn prune_joined_retired(&mut self) -> Vec<q_capabilities::WorkerIdentity> {
+        let mut pruned = Vec::new();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let mut i = 0;
+            while i < slot.retired.len() {
+                if slot.retired[i].1.is_joined() {
+                    let (generation, handle) = slot.retired.remove(i);
+                    self.retired_baseline.absorb(&handle);
+                    pruned.push(q_capabilities::WorkerIdentity {
+                        worker_index: idx,
+                        generation,
+                    });
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        pruned
+    }
+}
+
 pub struct MultiEngineHealth {
     /// Phase 4: health handles are replaceable per slot — a
     /// completed replacement installs the fresh generation's
@@ -343,7 +397,7 @@ pub struct MultiEngineHealth {
     /// (cheap Arc clones) and never hold the lock across
     /// coordinator or engine work. Not `Clone`: callers share
     /// via `Arc` (Dot P1 — `RwLock` is not `Clone`).
-    workers: std::sync::RwLock<Vec<SlotHealth>>,
+    workers: std::sync::RwLock<HealthInner>,
     /// Packet 2 Phase 2: atomic admission coordinator (eligible-set
     /// selection + physical ledger + typed rejection). Engines
     /// reaching this aggregator are initialized, so workers start
@@ -388,8 +442,8 @@ impl MultiEngineHealth {
             restart_config,
         ));
         MultiEngineHealth {
-            workers: std::sync::RwLock::new(
-                workers
+            workers: std::sync::RwLock::new(HealthInner {
+                slots: workers
                     .into_iter()
                     .map(|current| SlotHealth {
                         generation: 0,
@@ -397,7 +451,8 @@ impl MultiEngineHealth {
                         retired: Vec::new(),
                     })
                     .collect(),
-            ),
+                retired_baseline: RetiredCounterBaseline::default(),
+            }),
             coordinator,
         }
     }
@@ -408,6 +463,7 @@ impl MultiEngineHealth {
         self.workers
             .read()
             .unwrap()
+            .slots
             .iter()
             .map(|slot| slot.current.clone())
             .collect()
@@ -421,6 +477,7 @@ impl MultiEngineHealth {
         self.workers
             .read()
             .unwrap()
+            .slots
             .iter()
             .map(|slot| (slot.generation, slot.current.clone()))
             .collect()
@@ -433,6 +490,7 @@ impl MultiEngineHealth {
         self.workers
             .read()
             .unwrap()
+            .slots
             .iter()
             .flat_map(|slot| {
                 std::iter::once(slot.current.clone())
@@ -447,7 +505,7 @@ impl MultiEngineHealth {
         identity: q_capabilities::WorkerIdentity,
     ) -> Option<q_engine_quickjs::EngineHealth> {
         let workers = self.workers.read().unwrap();
-        let slot = workers.get(identity.worker_index)?;
+        let slot = workers.slots.get(identity.worker_index)?;
         if slot.generation == identity.generation {
             return Some(slot.current.clone());
         }
@@ -458,7 +516,7 @@ impl MultiEngineHealth {
     }
 
     pub fn worker_count(&self) -> usize {
-        self.workers.read().unwrap().len()
+        self.workers.read().unwrap().slots.len()
     }
 
     /// Phase 4: begin a replacement build for a quarantined
@@ -469,8 +527,45 @@ impl MultiEngineHealth {
         &self,
         idx: usize,
     ) -> Result<q_capabilities::ReplacementTicket, q_capabilities::ReplacementRejection> {
+        self.reconcile_retired_joins();
         self.sync_quarantine();
         self.coordinator.begin_replacement(idx)
+    }
+
+    /// Report one generation's join proof to the coordinator
+    /// (Dot P2): releases its retired base-footprint charge
+    /// once request units are also ack-zero. The replacement
+    /// driver calls this when predecessor bounded shutdown
+    /// proves reaping; late joins are reconciled below.
+    pub fn report_generation_joined(&self, identity: q_capabilities::WorkerIdentity) {
+        self.coordinator.report_generation_joined(identity);
+    }
+
+    /// Reconcile late predecessor joins (Dot P2): a retiree
+    /// whose bounded shutdown detached may join afterwards;
+    /// prune it (counters rolled into the baseline, Dot P3)
+    /// and report join proof so its base footprint releases
+    /// before the next admission/replacement decision reads
+    /// the ledger. Health lock is dropped before coordinator
+    /// reports (lock order coordinator > health).
+    pub fn reconcile_retired_joins(&self) {
+        // Fast path (admission hot path): no retired handle
+        // joined yet — shared read lock only.
+        {
+            let inner = self.workers.read().unwrap();
+            let any_joined = inner
+                .slots
+                .iter()
+                .flat_map(|slot| slot.retired.iter())
+                .any(|(_, h)| h.is_joined());
+            if !any_joined {
+                return;
+            }
+        }
+        let pruned = self.workers.write().unwrap().prune_joined_retired();
+        for identity in pruned {
+            self.coordinator.report_generation_joined(identity);
+        }
     }
 
     /// Install the fresh generation's health handle, retaining
@@ -487,13 +582,21 @@ impl MultiEngineHealth {
         generation: u64,
         health: q_engine_quickjs::EngineHealth,
     ) {
-        if let Some(slot) = self.workers.write().unwrap().get_mut(idx) {
+        let pruned = {
+            let mut inner = self.workers.write().unwrap();
             // Prune only on join proof (Dot P2): loop exit
-            // alone leaves TLS teardown unproven.
-            slot.retired.retain(|(_, h)| !h.is_joined());
-            let predecessor = std::mem::replace(&mut slot.current, health);
-            slot.retired.push((slot.generation, predecessor));
-            slot.generation = generation;
+            // alone leaves TLS teardown unproven. Counters
+            // roll into the baseline (Dot P3).
+            let pruned = inner.prune_joined_retired();
+            if let Some(slot) = inner.slots.get_mut(idx) {
+                let predecessor = std::mem::replace(&mut slot.current, health);
+                slot.retired.push((slot.generation, predecessor));
+                slot.generation = generation;
+            }
+            pruned
+        };
+        for identity in pruned {
+            self.coordinator.report_generation_joined(identity);
         }
     }
 
@@ -502,14 +605,19 @@ impl MultiEngineHealth {
     /// the predecessor as current. No-op if the slot no longer
     /// carries `generation` as current.
     pub fn rollback_replacement_health(&self, idx: usize, generation: u64) {
-        if let Some(slot) = self.workers.write().unwrap().get_mut(idx) {
-            if slot.generation != generation {
-                return;
-            }
-            if let Some((predecessor_generation, predecessor)) = slot.retired.pop() {
-                slot.current = predecessor;
-                slot.generation = predecessor_generation;
-            }
+        let mut inner = self.workers.write().unwrap();
+        let Some(slot) = inner.slots.get_mut(idx) else {
+            return;
+        };
+        if slot.generation != generation {
+            return;
+        }
+        if let Some((predecessor_generation, predecessor)) = slot.retired.pop() {
+            // The discarded fresh handle's cumulative counters
+            // roll into the baseline (Dot P3), never vanish.
+            let fresh = std::mem::replace(&mut slot.current, predecessor);
+            inner.retired_baseline.absorb(&fresh);
+            slot.generation = predecessor_generation;
         }
     }
 
@@ -572,6 +680,7 @@ impl MultiEngineHealth {
         self.workers
             .read()
             .unwrap()
+            .slots
             .iter()
             .flat_map(|slot| slot.retired.iter())
             .filter(|(_, h)| !h.is_joined())
@@ -636,7 +745,7 @@ impl MultiEngineHealth {
         // to every generation of the slot; invocation ids are
         // never reused, so only the owning queue acts on it.
         let workers = self.workers.read().unwrap();
-        if let Some(slot) = workers.get(worker_index) {
+        if let Some(slot) = workers.slots.get(worker_index) {
             slot.current.cancel(invocation_id);
             for (_, retired) in &slot.retired {
                 retired.cancel(invocation_id);
@@ -782,6 +891,9 @@ impl MultiEngineHealth {
         invocation_id: u64,
         drain_gate: &q_capabilities::DrainGate,
     ) -> Result<q_capabilities::Admission, q_capabilities::AdmissionRejection> {
+        // Late predecessor join releases its base footprint
+        // before this admission reads the ledger (Dot P2).
+        self.reconcile_retired_joins();
         self.coordinator
             .admit_with_gates(invocation_id, drain_gate, &self.quarantine_flags())
     }
@@ -832,36 +944,39 @@ impl MultiEngineHealth {
         self.coordinator.gates().fleet_ready
     }
 
+    /// Cumulative fleet counters: current + unpruned retired
+    /// handles + the pruned-retired baseline (Dot P3), so a
+    /// replacement can never make them decrease.
+    fn cumulative_counters(&self) -> RetiredCounterBaseline {
+        let inner = self.workers.read().unwrap();
+        let mut total = inner.retired_baseline;
+        for slot in &inner.slots {
+            total.absorb(&slot.current);
+            for (_, retired) in &slot.retired {
+                total.absorb(retired);
+            }
+        }
+        total
+    }
+
     #[inline]
     pub fn poison_events(&self) -> u64 {
-        self.all_handles_snapshot()
-            .iter()
-            .map(|w| w.poison_events())
-            .sum()
+        self.cumulative_counters().poison_events
     }
 
     #[inline]
     pub fn native_tasks_started(&self) -> u64 {
-        self.all_handles_snapshot()
-            .iter()
-            .map(|w| w.native_tasks_started())
-            .sum()
+        self.cumulative_counters().native_tasks_started
     }
 
     #[inline]
     pub fn native_tasks_completed(&self) -> u64 {
-        self.all_handles_snapshot()
-            .iter()
-            .map(|w| w.native_tasks_completed())
-            .sum()
+        self.cumulative_counters().native_tasks_completed
     }
 
     #[inline]
     pub fn native_tasks_aborted(&self) -> u64 {
-        self.all_handles_snapshot()
-            .iter()
-            .map(|w| w.native_tasks_aborted())
-            .sum()
+        self.cumulative_counters().native_tasks_aborted
     }
 
     #[inline]
@@ -3972,8 +4087,26 @@ mod dispatch_gate_tests {
             "fresh generation never saw the predecessor cancel"
         );
         admission.acknowledge_terminal();
-        assert_eq!(health.ledger().committed(), 0, "unit + footprint released");
+        assert_eq!(
+            health.ledger().committed(),
+            1,
+            "unit released; base footprint held until predecessor join"
+        );
+        let native_started_before = health.native_tasks_started();
+        assert!(
+            native_started_before >= 1,
+            "predecessor native timer counted"
+        );
         old_engine.lock().unwrap().shutdown();
+        // Join proof reconciles on the next admission decision
+        // and releases the footprint (Dot P2).
+        health.reconcile_retired_joins();
+        assert_eq!(health.ledger().committed(), 0, "join releases footprint");
+        assert_eq!(
+            health.native_tasks_started(),
+            native_started_before,
+            "pruned retired counters roll into baseline, never decrease (Dot P3)"
+        );
         fresh.shutdown();
     }
 }

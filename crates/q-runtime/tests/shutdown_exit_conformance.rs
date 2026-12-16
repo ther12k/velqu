@@ -163,6 +163,131 @@ fn exit_contract_mapping() {
     );
 }
 
+const TEARDOWN_SNAPSHOT_CHILD_ENV: &str = "VELQU_SHUTDOWN_TEARDOWN_SNAPSHOT_CHILD";
+
+/// Dot P3 (#1454): process-level teardown wiring — the SAME
+/// final replacement-teardown snapshot (real coordinator
+/// detached build + real retired-unreaped predecessor, not
+/// pre-filled counts) drives the outcome fields, the report
+/// fragment, and exit 4. Bypassing the snapshot wiring in
+/// `run()` helpers would fail this child.
+#[test]
+fn final_teardown_snapshot_drives_report_and_exit_4() {
+    if std::env::var_os(TEARDOWN_SNAPSHOT_CHILD_ENV).is_some() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("child runtime");
+        let outcome = rt.block_on(async {
+            let spawn = || {
+                q_engine_quickjs::QuickJsEngine::spawn(
+                    q_engine_quickjs::QuickJsConfig::default(),
+                    tokio::runtime::Handle::current(),
+                    Arc::new(q_engine_quickjs::IdentityMapper),
+                )
+            };
+            let old = spawn();
+            let fresh = spawn();
+            // Retired predecessor generation 0, still resident
+            // (old engine alive, never joined).
+            let health = velqu_runtime::serve::MultiEngineHealth::new(vec![old.health()], 4);
+            health.install_replacement_health(0, 1, fresh.health());
+            // Real detached replacement build in a coordinator.
+            let coordinator = q_capabilities::AdmissionCoordinator::with_configs(
+                1,
+                4,
+                q_capabilities::DrainConfig::default(),
+                q_capabilities::RestartConfig::default(),
+            );
+            coordinator.quarantine(0);
+            let ticket = coordinator.begin_replacement(0).expect("begin build");
+            coordinator
+                .fail_replacement_detached(ticket)
+                .expect("detach build");
+            // ONE final snapshot, exactly as run() samples it.
+            health.reconcile_retired_joins();
+            let snapshot = coordinator.replacement_teardown_snapshot();
+            let retired = health.retired_workers_unreaped();
+            assert_eq!(snapshot.detached_builds, 1);
+            assert_eq!(retired, 1);
+            let outcome = velqu_runtime::shutdown_outcome_from_final_snapshot(
+                velqu_runtime::ShutdownFinalFacts {
+                    logical_pending: 0,
+                    engine_complete: true,
+                    connection_cleanup_complete: true,
+                    connection_cleanup_unfinished: 0,
+                    connection_cleanup_failed: 0,
+                    replacement_teardown: snapshot,
+                    retired_workers_unreaped: retired,
+                },
+            );
+            let report = serde_json::json!({
+                "event": "shutdown.complete",
+                "replacementBuilds": velqu_runtime::replacement_builds_report(snapshot, retired),
+                "shutdownOutcome": {
+                    "complete": outcome.complete(),
+                    "exitCode": outcome.exit_code(),
+                },
+            })
+            .to_string();
+            velqu_runtime::emit_shutdown_report(&report, outcome);
+            // Engines intentionally left resident: exit must be
+            // forced by the outcome, not by clean teardown.
+            std::mem::forget((old, fresh, health));
+            outcome
+        });
+        std::process::exit(outcome.exit_code());
+    }
+    let exe = std::env::current_exe().expect("current exe");
+    let started = Instant::now();
+    let mut child = Command::new(&exe)
+        .args([
+            "--exact",
+            "final_teardown_snapshot_drives_report_and_exit_4",
+            "--nocapture",
+        ])
+        .env(TEARDOWN_SNAPSHOT_CHILD_ENV, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+    let bound = Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => break status,
+            None => {
+                if started.elapsed() > bound {
+                    let _ = child.kill();
+                    panic!("teardown-snapshot child exceeded {bound:?}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    assert_eq!(
+        status.code(),
+        Some(EXIT_SHUTDOWN_INCOMPLETE),
+        "detached build + retired unreaped exits 4; stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"detachedBuilds\":1"),
+        "report carries snapshot detached count: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"retiredWorkersUnreaped\":1"),
+        "report carries retired-unreaped count: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"exitCode\":4"),
+        "report exit code matches process exit: {stdout}"
+    );
+}
+
 struct BlockedCleanupGuard;
 impl Drop for BlockedCleanupGuard {
     fn drop(&mut self) {

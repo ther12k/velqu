@@ -490,8 +490,11 @@ invariant (round-4 R2, at every linearization point):
   occupies its resources (no double count); slot units for its
   future invocations are reserved per admission like any worker's,
   not pre-charged. Build failure/abandonment releases the
-  reservation exactly once; a stopped generation releases its live
-  footprint only when its physical accounting reaches zero. If
+  reservation exactly once; a stopped/retired generation releases
+  its live base footprint only when its request accounting reaches
+  zero AND its thread/runtime is proven joined — ack-zero alone
+  never frees base capacity while the retired generation is still
+  resident (deferred cleanup/TLS teardown included). If
   the reservation would exceed the bound — typically because a stuck
   predecessor still holds detached work — replacement is **rejected /
   deferred**: the slot stays `Quarantined`, no partial build, no
@@ -711,10 +714,17 @@ budget and increment `replacement_deferred_physical_capacity`.
 Completion requires the full self-check proof (pack loaded,
 artifact identity, trivial handler, accounting zero) and flips
 `Recovering -> Ready` with the generation increment atomically;
-the footprint charge stays live only while the predecessor holds
-started-unacked work and releases on the ack that zeroes it;
-charges are keyed per predecessor generation, so a second
+the footprint charge stays live against the predecessor generation
+until BOTH its started-unacked work acks to zero AND join proof
+for that generation is reported (`report_generation_joined` —
+driver-reported on bounded predecessor reap, reconciled on
+admission/replacement decisions for late joins); ack-zero alone
+never reclaims an idle-but-resident predecessor's base capacity.
+Charges are keyed per predecessor generation, so a second
 replacement never orphans the first predecessor's charge.
+Cumulative poison/native-task counters roll pruned retired
+handles into a fleet baseline, so replacement never makes them
+decrease.
 Stale-generation dispatch refuses typed `WorkerUnavailable` and
 never runs on the replacement; started predecessor work reaching
 the dispatch gate during `Recovering` (identity still

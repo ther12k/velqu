@@ -1196,6 +1196,15 @@ enum SettleKind {
     Aborted,
 }
 
+/// One completed replacement's live base-footprint charge,
+/// held against its predecessor generation until ack-zero
+/// and join proof both hold (Dot P2).
+struct LiveFootprint {
+    predecessor: WorkerIdentity,
+    units: u64,
+    predecessor_joined: bool,
+}
+
 /// Per-slot Phase 4 recovery state. Attempt timestamps are
 /// bounded by the restart budget (an attempt is recorded only
 /// when it starts, and starting requires window count below
@@ -1221,13 +1230,26 @@ struct SlotRecovery {
     /// stays charged and visible in shutdown accounting.
     drain_abandoned: bool,
     /// Footprint units still charged live for completed
-    /// replacements whose predecessor has not reached physical
-    /// zero, keyed by predecessor generation (Dot P2): a second
-    /// replacement must never overwrite the first predecessor's
-    /// charge entry, or that charge could never be released.
-    /// Each entry is released by the ack that zeroes its own
-    /// predecessor generation.
-    live_footprints: Vec<(WorkerIdentity, u64)>,
+    /// replacements whose predecessor generation is still
+    /// resident, keyed by predecessor generation (Dot P2): a
+    /// second replacement must never overwrite the first
+    /// predecessor's charge entry, or that charge could never
+    /// be released. An entry releases only when BOTH facts
+    /// hold for its own predecessor: started/unacked request
+    /// units reached zero (ack release) AND the predecessor
+    /// thread/runtime was proven joined (join release) — an
+    /// idle predecessor, or one whose last ack lands before
+    /// deferred cleanup/TLS teardown hangs, still occupies
+    /// its base footprint until join (spec aggregate bound
+    /// covers resident retired generations).
+    live_footprints: Vec<LiveFootprint>,
+    /// Join proofs reported before the corresponding footprint
+    /// entry exists (driver reaped the predecessor before
+    /// `complete_replacement` linearized). Consumed when the
+    /// entry is created; only recorded for the slot's current
+    /// identity, so a duplicate report for an already-released
+    /// generation cannot accumulate here.
+    joined_generations: Vec<WorkerIdentity>,
     /// Footprint units of failed builds whose worker could not
     /// be reaped (bounded load/self-check timeout, detached
     /// teardown): charged live permanently — the physical
@@ -1372,21 +1394,26 @@ impl CoordinatorInner {
     }
 
     /// Release a completed replacement's live footprint charge
-    /// once its predecessor's physical accounting reaches zero
-    /// (no started, unacked records bound to that generation).
-    /// Called from every terminal-ack path and at completion.
-    fn release_footprint_if_predecessor_zero_locked(&mut self) {
+    /// once its predecessor is provably gone: join proof
+    /// reported for that generation AND no started, unacked
+    /// records bound to it (Dot P2). Ack-zero alone never
+    /// releases — the retired thread/runtime is still resident
+    /// until joined. Called from every terminal-ack path, at
+    /// completion, and on join-proof report.
+    fn release_footprints_locked(&mut self) {
         for idx in 0..self.recovery.len() {
             let mut i = 0;
             while i < self.recovery[idx].live_footprints.len() {
-                let (predecessor, units) = self.recovery[idx].live_footprints[i];
+                let entry = &self.recovery[idx].live_footprints[i];
+                let predecessor = entry.predecessor;
                 let predecessor_live = self
                     .records
                     .values()
                     .any(|r| r.owner.identity == predecessor && r.started && !r.physical_acked);
-                if predecessor_live {
+                if predecessor_live || !entry.predecessor_joined {
                     i += 1;
                 } else {
+                    let units = entry.units;
                     self.live = self.live.saturating_sub(units);
                     self.recovery[idx].live_footprints.remove(i);
                 }
@@ -1949,7 +1976,7 @@ impl AdmissionCoordinator {
                 );
             }
             g.cleanup_record_locked(admission_id);
-            g.release_footprint_if_predecessor_zero_locked();
+            g.release_footprints_locked();
             g.maybe_settle_drain_locked();
             true
         } else {
@@ -2055,6 +2082,39 @@ impl AdmissionCoordinator {
                 .flat_map(|r| r.detached_footprints.iter().map(|(_, units)| *units))
                 .sum(),
         }
+    }
+
+    /// Join proof for one generation (Dot P2): the driver /
+    /// health layer reports that generation's worker thread
+    /// was actually joined (OS thread reaped, TLS teardown
+    /// done), not merely loop-exited or ack-zero. This is the
+    /// second, independent release fact for a completed
+    /// replacement's live base-footprint charge: admission
+    /// cannot reclaim a retired generation's base capacity
+    /// before this report, however idle the predecessor was.
+    /// Idempotent; a report for an already-released generation
+    /// is ignored, and a report linearized before
+    /// `complete_replacement` is held for the entry it creates.
+    pub fn report_generation_joined(&self, identity: WorkerIdentity) {
+        let mut g = self.inner.lock().unwrap();
+        let is_current_identity = g
+            .slots
+            .get(identity.worker_index)
+            .is_some_and(|slot| slot.identity() == identity);
+        let Some(rec) = g.recovery.get_mut(identity.worker_index) else {
+            return;
+        };
+        let mut matched = false;
+        for entry in rec.live_footprints.iter_mut() {
+            if entry.predecessor == identity {
+                entry.predecessor_joined = true;
+                matched = true;
+            }
+        }
+        if !matched && is_current_identity && !rec.joined_generations.contains(&identity) {
+            rec.joined_generations.push(identity);
+        }
+        g.release_footprints_locked();
     }
 
     pub fn restart_config(&self) -> RestartConfig {
@@ -2167,10 +2227,12 @@ impl AdmissionCoordinator {
     /// complete, then `Recovering -> Ready` with the generation
     /// increment in the same step (no observer sees Ready under
     /// the predecessor generation). The footprint reservation
-    /// converts to a live charge only while the predecessor
-    /// still holds physical work; at predecessor physical zero
-    /// it releases, since the replacement footprint is then the
-    /// slot's nominal footprint inside the bound.
+    /// converts to a live charge held against the predecessor
+    /// generation until its request units ack to zero AND its
+    /// thread/runtime is proven joined
+    /// (`report_generation_joined`); only then is the
+    /// replacement footprint the slot's nominal footprint
+    /// inside the bound (Dot P2).
     pub fn complete_replacement(
         &self,
         ticket: ReplacementTicket,
@@ -2214,11 +2276,20 @@ impl AdmissionCoordinator {
             rec.consecutive_failures = 0;
             rec.next_attempt_at_ms = None;
             rec.healthy_since_ms = Some(now_ms);
-            rec.live_footprints
-                .push((ticket.predecessor, ticket.footprint_units));
+            let predecessor_joined = rec
+                .joined_generations
+                .iter()
+                .position(|id| *id == ticket.predecessor)
+                .map(|pos| rec.joined_generations.remove(pos))
+                .is_some();
+            rec.live_footprints.push(LiveFootprint {
+                predecessor: ticket.predecessor,
+                units: ticket.footprint_units,
+                predecessor_joined,
+            });
         }
         g.live += ticket.footprint_units;
-        g.release_footprint_if_predecessor_zero_locked();
+        g.release_footprints_locked();
         debug_assert!(g.ledger().committed() <= g.bound);
         Ok(identity)
     }
@@ -3556,9 +3627,10 @@ impl Admission {
             }
         }
         g.cleanup_record_locked(self.admission_id);
-        // Phase 4: this ack may zero a replaced predecessor,
-        // releasing the replacement's live footprint charge.
-        g.release_footprint_if_predecessor_zero_locked();
+        // Phase 4: this ack may zero a replaced predecessor's
+        // request units; the footprint charge releases here
+        // only if join proof already landed (Dot P2).
+        g.release_footprints_locked();
         g.maybe_settle_drain_locked();
     }
 
@@ -6030,9 +6102,18 @@ mod tests {
         assert_eq!(c.worker_state(0), Some(WorkerState::Ready));
         assert_eq!(
             c.ledger().committed(),
-            0,
-            "predecessor zero: footprint released"
+            2,
+            "predecessor ack-zero but unjoined: base footprint still charged"
         );
+        c.report_generation_joined(ticket.predecessor);
+        assert_eq!(
+            c.ledger().committed(),
+            0,
+            "join proof releases the footprint"
+        );
+        // Duplicate join report is a no-op, never a credit.
+        c.report_generation_joined(ticket.predecessor);
+        assert_eq!(c.ledger().committed(), 0);
         // Stale ticket cannot resolve again.
         assert_eq!(
             c.complete_replacement_at(ticket, full_proof(), 11),
@@ -6166,7 +6247,7 @@ mod tests {
     }
 
     #[test]
-    fn replacement_with_stuck_predecessor_footprint_held_until_ack() {
+    fn replacement_with_stuck_predecessor_footprint_held_until_ack_and_join() {
         // Worker 0 has stuck started work; replacement builds
         // beside it within the bound, footprint stays charged
         // live until the predecessor ack zeroes it.
@@ -6191,10 +6272,57 @@ mod tests {
             stuck.snapshot().unwrap().terminal,
             Some(TerminalOutcome::WorkerUnavailable)
         );
-        // Predecessor ack releases both its unit and footprint.
+        // Predecessor ack releases its request unit only; the
+        // base footprint stays charged until join proof (the
+        // retired thread/runtime is still resident).
         stuck.acknowledge_terminal();
-        assert_eq!(c.ledger().committed(), 0);
+        assert_eq!(c.ledger().live, 2, "footprint held: ack-zero, join held");
+        c.report_generation_joined(ticket.predecessor);
+        assert_eq!(c.ledger().committed(), 0, "join releases footprint");
         drop(stuck);
+    }
+
+    #[test]
+    fn idle_predecessor_footprint_blocks_capacity_until_join() {
+        // Dot P2 regression: predecessor has ZERO request units
+        // (idle) but its thread/runtime is not yet joined. The
+        // base footprint must keep occupying the aggregate
+        // bound — admission sees no extra capacity — until join
+        // proof lands. Bound 2 = nominal 1 + allowance 1,
+        // footprint 1.
+        let c = AdmissionCoordinator::with_configs(1, 2, DrainConfig::default(), restart_cfg(1));
+        c.quarantine_at(0, 0);
+        let ticket = c.begin_replacement_at(0, 0).unwrap();
+        c.complete_replacement_at(ticket, full_proof(), 0).unwrap();
+        assert_eq!(
+            c.ledger().live,
+            1,
+            "idle predecessor footprint charged while join held"
+        );
+        let a = c.admit(1).unwrap();
+        assert_eq!(
+            c.admit(2).err(),
+            Some(AdmissionRejection::PhysicalCapacity),
+            "no extra capacity reclaimed before join"
+        );
+        drop(a);
+        // Join proof is the release: full nominal+allowance
+        // capacity is available again.
+        c.report_generation_joined(ticket.predecessor);
+        assert_eq!(c.ledger().committed(), 0);
+        let a = c.admit(3).unwrap();
+        let b = c.admit(4).unwrap();
+        assert_eq!(c.ledger().committed(), 2);
+        drop(a);
+        drop(b);
+        // Join reported before completion linearizes is held
+        // for the entry completion creates (no leaked charge).
+        let c2 = AdmissionCoordinator::with_configs(1, 2, DrainConfig::default(), restart_cfg(1));
+        c2.quarantine_at(0, 0);
+        let t2 = c2.begin_replacement_at(0, 0).unwrap();
+        c2.report_generation_joined(t2.predecessor);
+        c2.complete_replacement_at(t2, full_proof(), 0).unwrap();
+        assert_eq!(c2.ledger().committed(), 0, "early join proof consumed");
     }
 
     #[test]
@@ -6343,6 +6471,8 @@ mod tests {
         );
         c.complete_replacement_at(ticket, full_proof(), 0).unwrap();
         old.acknowledge_terminal();
+        assert_eq!(c.ledger().committed(), 1, "footprint held until join");
+        c.report_generation_joined(ticket.predecessor);
         assert_eq!(c.ledger().committed(), 0);
     }
 
@@ -6375,8 +6505,16 @@ mod tests {
             "2 stuck units + 2 predecessor footprint charges"
         );
         stuck0.acknowledge_terminal();
-        assert_eq!(c.ledger().live, 2, "first charge + unit released");
+        assert_eq!(
+            c.ledger().live,
+            3,
+            "first unit released; both footprint charges held unjoined"
+        );
+        c.report_generation_joined(t1.predecessor);
+        assert_eq!(c.ledger().live, 2, "first charge released on its join");
         stuck1.acknowledge_terminal();
+        assert_eq!(c.ledger().live, 1, "second charge held until its join");
+        c.report_generation_joined(t2.predecessor);
         assert_eq!(c.ledger().committed(), 0, "second charge released too");
     }
 
