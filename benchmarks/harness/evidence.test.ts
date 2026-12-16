@@ -11,6 +11,7 @@ import {
   pruneCheckpointGenerations,
   readCheckpoint,
   readManifestChain,
+  selectIncumbent,
   sha256Hex,
   shouldSupersede,
   validateChain,
@@ -111,6 +112,37 @@ describe("evidence manifest chain", () => {
     // Upgrade declared -> attested, complete comparable: yes.
     const declared = appendEntry([], input({ label: "run:y", buildConfig: cfg, runtimeFlags: flags }));
     expect(shouldSupersede(declared, input({ ...attested }), true)).toBe(true);
+    // Same protocol on a different measured host is different evidence:
+    // it must not hide the incumbent from the current view.
+    expect(
+      shouldSupersede(incumbent, input({ ...attested, hostIdentity: "other-host linux/x64 Other CPU" }), true),
+    ).toBe(false);
+    // Same host, different toolchain (Bun version): likewise preserved
+    // separately, never a silent supersede.
+    expect(
+      shouldSupersede(
+        incumbent,
+        input({ ...attested, toolchain: { bun: "1.4.4", rustc: "1.96.0" } }),
+        true,
+      ),
+    ).toBe(false);
+    // All-error workload, infrastructure-clean: still complete terminal
+    // evidence, and supersede eligibility is unaffected by request errors.
+    const allError = appendEntry(
+      [],
+      input({
+        buildConfig: {
+          ...cfg,
+          infraValidCells: "4",
+          infraFailedCells: "0",
+          workloadErrorCells: "4",
+          allWorkloadErrorCells: "4",
+        },
+        runtimeFlags: flags,
+      }),
+    );
+    expect(entryIsComplete(allError)).toBe(true);
+    expect(shouldSupersede(allError, input({ ...attested }), true)).toBe(true);
     // Completeness reads the recorded counts, not just the flags.
     const partial = appendEntry(
       [],
@@ -122,6 +154,41 @@ describe("evidence manifest chain", () => {
       input({ buildConfig: { ...cfg, failedCells: "1" }, runtimeFlags: flags }),
     );
     expect(entryIsComplete(failedCell)).toBe(false);
+  });
+
+  test("incumbent selection by runId+role survives suffix-shaped IDs and interleaved attempts", () => {
+    // Run "x" primary, then its attempt, then a different run whose ID
+    // literally ends in ":attempt" (primary), then another attempt of "x".
+    // Label-suffix encoding would conflate the last three; fields must not.
+    const xPrimary = appendEntry([], input({ label: "run:x", runId: "x", runRole: "primary" }));
+    const xAttempt = appendEntry(
+      [xPrimary],
+      input({ label: "run:x", runId: "x", runRole: "attempt", capturedAt: "2026-12-16T01:00:00.000Z" }),
+    );
+    const suffixPrimary = appendEntry(
+      [xPrimary, xAttempt],
+      input({
+        label: "run:x:attempt",
+        runId: "x:attempt",
+        runRole: "primary",
+        capturedAt: "2026-12-16T02:00:00.000Z",
+      }),
+    );
+    const xAttempt2 = appendEntry(
+      [xPrimary, xAttempt, suffixPrimary],
+      input({ label: "run:x", runId: "x", runRole: "attempt", capturedAt: "2026-12-16T03:00:00.000Z" }),
+    );
+    const chain = [xPrimary, xAttempt, suffixPrimary, xAttempt2];
+    validateChain(chain);
+    expect(selectIncumbent(chain, "x")?.entryDigest).toBe(xPrimary.entryDigest);
+    expect(selectIncumbent(chain, "x:attempt")?.entryDigest).toBe(suffixPrimary.entryDigest);
+    expect(selectIncumbent(chain, "missing")).toBeNull();
+    // Attempts stay in the current view alongside primaries.
+    expect(currentEntries(chain)).toHaveLength(4);
+    // Run identity is a pair; half of it is rejected, never guessed.
+    expect(() => appendEntry([], input({ runId: "x" }))).toThrow(/together/);
+    expect(() => appendEntry([], input({ runRole: "primary" }))).toThrow(/together/);
+    expect(() => appendEntry([], input({ runId: "", runRole: "primary" }))).toThrow(/runId/);
   });
 
   test("atomic write replaces whole file and leaves no temp", () => {

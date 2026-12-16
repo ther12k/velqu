@@ -170,6 +170,8 @@ test("completed fixture run appends evidence manifest binding actual raw+summary
       harnessSha: head,
       methodologyVersion: "warm-v6-goodput-accounting",
       label: "run:manifest-fixture",
+      runId: "manifest-fixture",
+      runRole: "primary",
       supersedes: null,
     });
     // Digest equality against the actual emitted bytes on disk.
@@ -265,7 +267,10 @@ test("completed fixture run appends evidence manifest binding actual raw+summary
     const chain3 = readManifestChain(manifestPath);
     expect(chain3).toHaveLength(4);
     expect(chain3[3]).toMatchObject({
-      label: "run:manifest-fixture-b:attempt",
+      // Role is its own field; the label carries no attempt suffix.
+      label: "run:manifest-fixture-b",
+      runId: "manifest-fixture-b",
+      runRole: "attempt",
       subjectProvenance: "declared-ref-only",
       supersedes: null,
     });

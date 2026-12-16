@@ -13,9 +13,9 @@ import {
   appendManifestEntry,
   artifactDigestOf,
   canonicalJson,
-  currentEntries,
   pruneCheckpointGenerations,
   readManifestChain,
+  selectIncumbent,
   sha256Hex,
   shouldSupersede,
   writeCheckpoint,
@@ -176,6 +176,10 @@ async function runWarmLoad(
     } catch {}
 
     const teardown = await terminateProcess(proc, { graceMs: teardownGraceMs });
+    // `valid` is infrastructure validity only: the cell was measured and
+    // the candidate exited under bounded teardown. It is NOT workload
+    // success — a cell whose requests all errored is valid terminal
+    // evidence (errors/terminal counts carry the workload outcome).
     // A candidate that survives bounded teardown invalidates the cell:
     // record the measured failure instead of hanging or dropping it.
     return {
@@ -439,8 +443,20 @@ async function main() {
         ...revision,
       },
       candidates: candidates.map((cand) => candidateMeta.get(cand.id)),
+      // valid/failed = infrastructure validity (measured + clean
+      // teardown), never workload success. Workload outcomes are counted
+      // separately: workloadErrorCells had request errors, of which
+      // allWorkloadErrorCells had zero successes. An all-error run can
+      // be infrastructure-complete; completeness/supersede use the
+      // infrastructure sense only (see entryIsComplete).
       validCells: results.filter((row) => row.valid === true).length,
       failedCells: results.filter((row) => row.valid !== true).length,
+      infraValidCells: results.filter((row) => row.valid === true).length,
+      infraFailedCells: results.filter((row) => row.valid !== true).length,
+      workloadErrorCells: results.filter((row) => (row.errors ?? 0) > 0).length,
+      allWorkloadErrorCells: results.filter(
+        (row) => (row.errors ?? 0) > 0 && (row.terminal?.success ?? 0) === 0,
+      ).length,
       plannedCells,
       completedCells: results.length,
       partial: results.length < plannedCells,
@@ -488,13 +504,14 @@ async function main() {
 
   // Append this run to the persisted evidence manifest, hashing the actual
   // final raw+summary bytes on disk. A rerun with the same runId supersedes
-  // the current entry only when it is complete, comparable, and no weaker
-  // in provenance (see shouldSupersede); a partial/stopped-early or
-  // downgraded rerun is recorded as an independent attempt
-  // (`run:<id>:attempt`) so it can never displace complete evidence from
-  // the current view. History is never overwritten. Without both revision
-  // identities no entry is appended and that absence is reported, not
-  // papered over with invented SHAs.
+  // the current primary entry only when it is infrastructure-complete,
+  // comparable (same protocol AND same measured host/toolchain), and no
+  // weaker in provenance (see shouldSupersede); anything else is recorded
+  // as an independent attempt (runRole="attempt", selected by the separate
+  // runId+runRole fields, never by label suffix) so it can never displace
+  // complete evidence from the current view. History is never overwritten.
+  // Without both revision identities no entry is appended and that absence
+  // is reported, not papered over with invented SHAs.
   const finalizeEvidence = () => {
     if (!manifestIdentityAvailable) {
       // Not a run failure: summary.evidenceManifest.identityAvailable=false
@@ -506,7 +523,7 @@ async function main() {
     }
     const label = `run:${runId}`;
     const chain = readManifestChain(manifestPath);
-    const incumbent = currentEntries(chain).filter((entry) => entry.label === label).at(-1) ?? null;
+    const incumbent = selectIncumbent(chain, runId);
     const complete =
       !stoppedEarly && results.length === plannedCells && results.every((row) => row.valid === true);
     // Immutable per-run summary for the manifest, separate from the mutable
@@ -541,7 +558,15 @@ async function main() {
         stoppedEarly: String(stoppedEarly),
         completedCells: String(results.length),
         plannedCells: String(plannedCells),
+        // failedCells kept as the legacy name for infrastructure-failed
+        // cells; workload outcomes are separate and never gate complete.
         failedCells: String(results.filter((row) => row.valid !== true).length),
+        infraValidCells: String(results.filter((row) => row.valid === true).length),
+        infraFailedCells: String(results.filter((row) => row.valid !== true).length),
+        workloadErrorCells: String(results.filter((row) => (row.errors ?? 0) > 0).length),
+        allWorkloadErrorCells: String(
+          results.filter((row) => (row.errors ?? 0) > 0 && (row.terminal?.success ?? 0) === 0).length,
+        ),
         complete: String(complete),
       },
       runtimeFlags: [
@@ -559,19 +584,22 @@ async function main() {
       capturedAt: new Date().toISOString(),
       supersedes: null,
       label,
+      runId,
+      runRole: "primary",
     };
     // Only a complete, comparable, non-downgraded rerun supersedes the
     // incumbent; anything else is an independent attempt and the incumbent
-    // (if any) stays in the current view.
+    // (if any) stays in the current view. Role lives in its own field —
+    // the label is identical for primary and attempt.
     if (incumbent && shouldSupersede(incumbent, input, complete)) {
       input.supersedes = incumbent.entryDigest;
     } else if (!complete || incumbent) {
-      input.label = `${label}:attempt`;
+      input.runRole = "attempt";
     }
     const entry = appendManifestEntry(manifestPath, input);
     console.log(
       `evidence manifest ${manifestRelative}: appended ${entry.entryDigest} (tip anchor)` +
-        (entry.label?.endsWith(":attempt")
+        (entry.runRole === "attempt"
           ? ` as attempt (complete=${complete}; incumbent ${incumbent ? "retained" : "none"})`
           : ""),
     );

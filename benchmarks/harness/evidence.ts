@@ -56,6 +56,16 @@ export interface ArtifactDigest {
 
 export type SubjectProvenance = "declared-ref-only" | "build-attested";
 
+/**
+ * Role of a run entry within its runId: the "primary" entry is the run's
+ * current evidence (the only role a comparable rerun may supersede); an
+ * "attempt" is a partial/incomparable/downgraded rerun recorded alongside,
+ * never displacing the primary. Stored as separate fields — never encoded
+ * in the label — so a runId that itself ends in ":attempt" cannot collide
+ * with another run's attempt entry.
+ */
+export type RunRole = "primary" | "attempt";
+
 export interface EvidenceEntryInput {
   /** Declared subject revision ref (see subjectProvenance for its strength). */
   subjectSha: string;
@@ -83,6 +93,13 @@ export interface EvidenceEntryInput {
   supersedes?: string | null;
   /** Free-form label, e.g. "historical" for pre-freeze captures. */
   label?: string;
+  /**
+   * Run identity, stored separately from the label: the unrestricted run
+   * ID plus its role. Both or neither; entries without them (legacy or
+   * non-run evidence) are never selected as a run's incumbent.
+   */
+  runId?: string | null;
+  runRole?: RunRole | null;
 }
 
 export interface EvidenceEntry extends Required<Omit<EvidenceEntryInput, "label">> {
@@ -146,6 +163,14 @@ export function validateEntryInput(input: EvidenceEntryInput): void {
     if (!Number.isSafeInteger(a.bytes) || a.bytes < 0) fail(`artifact ${a.path} bytes invalid`);
   }
   if (input.supersedes != null && !SHA256_HEX.test(input.supersedes)) fail("supersedes must be an entry digest");
+  // Run identity is a pair: an ID without a role (or vice versa) would
+  // reintroduce label-suffix guessing, so it is rejected whole.
+  const hasRunId = input.runId != null;
+  const hasRunRole = input.runRole != null;
+  if (hasRunId !== hasRunRole) fail("runId and runRole must be recorded together or not at all");
+  if (hasRunId && (typeof input.runId !== "string" || !input.runId)) fail("runId must be a non-empty string");
+  if (hasRunRole && input.runRole !== "primary" && input.runRole !== "attempt")
+    fail("runRole must be primary or attempt");
 }
 
 function entryDigestOf(entry: Omit<EvidenceEntry, "entryDigest">): string {
@@ -175,6 +200,8 @@ export function appendEntry(chain: readonly EvidenceEntry[], input: EvidenceEntr
     capturedAt: input.capturedAt,
     supersedes: input.supersedes ?? null,
     label: input.label ?? null,
+    runId: input.runId ?? null,
+    runRole: input.runRole ?? null,
     prevEntryDigest: prev ? prev.entryDigest : null,
   };
   return { ...base, entryDigest: entryDigestOf(base) };
@@ -226,29 +253,45 @@ const PROVENANCE_RANK: Record<SubjectProvenance, number> = {
 };
 
 /**
- * Whether an entry records a complete run: every planned cell completed,
- * none failed, not stopped early. Entries written before the cell counts
- * were recorded fall back to the partial/stoppedEarly flags alone.
+ * Whether an entry records an infrastructure-complete run: every planned
+ * cell was measured and torn down cleanly, none infrastructure-failed,
+ * not stopped early. This is deliberately NOT a workload-success claim:
+ * a cell whose requests all errored (workloadErrorCells, recorded
+ * separately) is still complete terminal evidence — the errors are the
+ * measurement. Supersede eligibility uses this infrastructure sense only.
+ * Entries written before the cell counts were recorded fall back to the
+ * partial/stoppedEarly flags alone.
  */
 export function entryIsComplete(entry: EvidenceEntry): boolean {
   const cfg = entry.buildConfig;
   if (cfg.partial !== "false" || cfg.stoppedEarly !== "false") return false;
-  if (cfg.completedCells !== undefined || cfg.plannedCells !== undefined || cfg.failedCells !== undefined)
-    return cfg.completedCells === cfg.plannedCells && cfg.failedCells === "0";
+  // failedCells is the legacy name for infrastructure-failed cells.
+  const infraFailed = cfg.infraFailedCells ?? cfg.failedCells;
+  if (cfg.completedCells !== undefined || cfg.plannedCells !== undefined || infraFailed !== undefined)
+    return cfg.completedCells === cfg.plannedCells && infraFailed === "0";
   return true;
 }
 
 /**
  * Measurement-identity key for supersede comparability: methodology,
- * fixture, candidate set/build modes, and protocol flags. The seed is
- * randomization, not protocol, so it is excluded; subject/harness SHAs are
- * what a correction may legitimately change, so they are excluded too.
+ * fixture, candidate set/build modes, protocol flags, AND the execution
+ * environment — measured host identity and toolchain. A rerun on a
+ * different CPU/OS or Bun version is different evidence, not a correction
+ * of the incumbent: it is preserved alongside (as an attempt) instead of
+ * hiding the incumbent from the current view. Changing environment
+ * therefore never supersedes; to retire evidence from an old environment,
+ * that is an explicit operator decision outside this contract, not a
+ * side effect of rerunning elsewhere. The seed is randomization, not
+ * protocol, so it is excluded; subject/harness SHAs are what a
+ * correction may legitimately change, so they are excluded too.
  */
 export function comparableKeyOf(parts: {
   methodologyVersion: string;
   fixtureDigest: string;
   buildConfig: Record<string, string>;
   runtimeFlags: string[];
+  hostIdentity: string;
+  toolchain: Record<string, string>;
 }): string {
   return canonicalJson({
     methodologyVersion: parts.methodologyVersion,
@@ -256,7 +299,23 @@ export function comparableKeyOf(parts: {
     candidates: parts.buildConfig.candidates ?? null,
     buildModes: parts.buildConfig.buildModes ?? null,
     runtimeFlags: parts.runtimeFlags.filter((f) => !f.startsWith("seed=")).sort(),
+    hostIdentity: parts.hostIdentity,
+    toolchain: parts.toolchain,
   });
+}
+
+/**
+ * The current primary entry for a run, selected by the separate runId +
+ * runRole fields — never by label, so a runId ending in ":attempt" and
+ * another run's attempt entry cannot be confused. Attempt entries and
+ * legacy label-only entries are never incumbents.
+ */
+export function selectIncumbent(chain: readonly EvidenceEntry[], runId: string): EvidenceEntry | null {
+  return (
+    currentEntries(chain)
+      .filter((entry) => entry.runId === runId && entry.runRole === "primary")
+      .at(-1) ?? null
+  );
 }
 
 /**
