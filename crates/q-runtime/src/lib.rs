@@ -779,6 +779,12 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             postgres_handle: postgres_handle.clone(),
             ..Default::default()
         };
+        // Phase 4: replacement builds need the same engine config,
+        // mapper, bundle, bytecode, and load plan as startup —
+        // a fresh generation is built from the identical frozen
+        // artifact, never a re-read or re-resolved variant.
+        let replacement_config = config.clone();
+        let replacement_mapper = Arc::clone(&mapper);
         // #1423: spawn the configured worker fleet (ADR-0036 §1/§6).
         // Serverless spawns exactly 1 worker; service:N spawns all N
         // independent runtimes before readiness.
@@ -858,11 +864,23 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         // slots above; coordinator deadlines, the T+drain
         // interrupt, the host hard abort deadline, and the
         // final drain poll all derive from that one instant.
-        let health = Arc::new(serve::MultiEngineHealth::with_drain_config(
+        // Aggregate physical bound (spec round-3 R2): nominal
+        // fleet slot capacity + detached allowance of one
+        // worker's slot capacity. The allowance is what lets a
+        // replacement generation build beside a stuck predecessor
+        // (Phase 4 footprint = one worker's slot capacity)
+        // without ever exceeding the bound.
+        let slot_capacity = limits.max_queue.max(1) as u64;
+        let health = Arc::new(serve::MultiEngineHealth::with_configs(
             engines.iter().map(|e| e.health()).collect(),
-            // Aggregate physical bound: per-engine slot capacity x fleet.
-            (limits.max_queue.max(1) as u64).saturating_mul(startup_workers.max(1) as u64),
+            slot_capacity
+                .saturating_mul(startup_workers.max(1) as u64)
+                .saturating_add(slot_capacity),
             drain_config,
+            q_capabilities::RestartConfig {
+                replacement_footprint_units: slot_capacity,
+                ..q_capabilities::RestartConfig::default()
+            },
         ));
         // Publish health to the signal handler, THEN check for
         // a plan captured during startup (the handler records
@@ -1016,6 +1034,108 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             metrics_mode: serve::MetricsMode::parse_checked(resolved.metrics)
                 .unwrap_or(serve::MetricsMode::Off),
         });
+        // Phase 4 replacement driver: a dedicated OS thread (build
+        // is blocking: spawn + load + self-check) polling for
+        // quarantined slots. Budget/backoff/footprint decisions
+        // linearize in the coordinator; this thread only builds
+        // what the coordinator authorized and resolves the ticket.
+        // Shutdown dominates: the loop exits on the drain gate and
+        // a build racing drain is abandoned (ticket stale,
+        // footprint released by begin_drain), never installed
+        // over a draining slot's teardown path... except the
+        // engine swap below is skipped once draining is observed.
+        {
+            let driver_state = Arc::clone(&state);
+            let bundle = state.pack.bundle.clone();
+            let contract_hash = state.pack.contract_hash.clone();
+            let bytecode = bytecode_decoded.clone();
+            let load_plan = load_plan.clone();
+            let tokio_handle = tokio::runtime::Handle::current();
+            let _ = std::thread::Builder::new()
+                .name("velqu-replacement-driver".into())
+                .spawn(move || loop {
+                    if driver_state.drain_gate.is_draining() {
+                        break;
+                    }
+                    let mut built_any = false;
+                    for idx in 0..driver_state.health.worker_count() {
+                        if driver_state.drain_gate.is_draining() {
+                            break;
+                        }
+                        let Ok(ticket) = driver_state.health.begin_replacement(idx) else {
+                            continue;
+                        };
+                        built_any = true;
+                        let mut engine = QuickJsEngine::spawn_named(
+                            format!(
+                                "velqu-qjs-{idx}-r{}",
+                                ticket.predecessor.generation + 1
+                            ),
+                            replacement_config.clone(),
+                            tokio_handle.clone(),
+                            Arc::clone(&replacement_mapper),
+                        );
+                        let load_ok = engine
+                            .load(&bundle, bytecode.as_deref(), load_plan.clone())
+                            .is_ok();
+                        let proof = q_capabilities::SelfCheckProof {
+                            pack_loaded: load_ok,
+                            artifact_identity_verified: driver_state.pack.contract_hash
+                                == contract_hash,
+                            trivial_handler_ok: load_ok && engine.self_check(),
+                            accounting_zero: engine.bridge_snapshot().live_slots == 0
+                                && !engine.health().is_quarantined(),
+                        };
+                        if !proof.is_complete() || driver_state.drain_gate.is_draining() {
+                            let _ = driver_state.health.fail_replacement(ticket);
+                            engine.shutdown_bounded(
+                                Instant::now() + std::time::Duration::from_secs(2),
+                            );
+                            continue;
+                        }
+                        // Install health + swap engine contents
+                        // under the engine mutex (dispatch to this
+                        // slot is fenced by coordinator state:
+                        // Recovering is not admission-eligible and
+                        // stale-generation dispatch refuses), then
+                        // flip Ready under the new generation.
+                        driver_state
+                            .health
+                            .install_replacement_health(idx, engine.health());
+                        let old = {
+                            let mut slot = driver_state.engines[idx]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            std::mem::replace(&mut *slot, engine)
+                        };
+                        match driver_state.health.complete_replacement(ticket, proof) {
+                            Ok(identity) => log_json_detached(serde_json::json!({
+                                "level": "info",
+                                "event": "worker.replaced",
+                                "worker": idx,
+                                "generation": identity.generation,
+                            })),
+                            Err(e) => log_json_detached(serde_json::json!({
+                                "level": "warn",
+                                "event": "worker.replacement_resolution_failed",
+                                "worker": idx,
+                                "error": e.to_string(),
+                            })),
+                        }
+                        // Predecessor teardown bounded; if it does
+                        // not exit, it detaches and its physical
+                        // charge stays until its terminal ack
+                        // (coordinator footprint), never reclaimed.
+                        let mut old = old;
+                        old.shutdown_bounded(
+                            Instant::now() + std::time::Duration::from_secs(2),
+                        );
+                    }
+                    if !built_any {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                });
+        }
         let handler = serve::make_handler(Arc::clone(&state));
         // Spec B3 shutdown driver: the single task that walks the
         // trusted plan's boundaries. At T (signal) the signal

@@ -72,6 +72,13 @@ pub(crate) enum WorkerMsg {
     QuerySettlementTableSize {
         reply: std::sync::mpsc::Sender<usize>,
     },
+    /// Phase 4 replacement self-check: trivial JS evaluation on
+    /// the worker thread plus pending/poison accounting. Runs
+    /// in FIFO order, so it proves the fresh generation's loop
+    /// is live after load, not merely spawned.
+    SelfCheck {
+        reply: std::sync::mpsc::Sender<bool>,
+    },
     Shutdown,
 }
 
@@ -906,6 +913,15 @@ impl WorkerInner {
                 }
                 WorkerMsg::QuerySettlementTableSize { reply } => {
                     let _ = reply.send(self.settlement_table_len());
+                }
+                WorkerMsg::SelfCheck { reply } => {
+                    let trivial_ok = self
+                        .ctx
+                        .with(|ctx| ctx.eval::<i32, _>("1 + 1").map(|v| v == 2).unwrap_or(false));
+                    let ok = trivial_ok
+                        && self.pending.is_empty()
+                        && !self.shared.queue_poisoned.load(Ordering::Acquire);
+                    let _ = reply.send(ok);
                 }
                 WorkerMsg::Shutdown => break,
             }

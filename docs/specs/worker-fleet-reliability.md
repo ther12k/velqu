@@ -698,6 +698,32 @@ with operator signal and no rebuild loop even after the rolling window
 passes; only manual/operator reset clears latched exhaustion.
 Rolling-window expiry alone never unlatches.
 
+Implementation status (Phase 4): the coordinator owns the
+replacement contract — `begin_replacement` linearizes budget
+(per-slot 5/rolling 10min latched exhaustion, fleet 20/rolling
+10min), failure backoff (1s/2s/4s/8s/16s cap 30s + bounded
+deterministic jitter), stability reset (10min continuously
+healthy, evaluated at quarantine), and the footprint reservation
+(one worker's slot capacity, bound = nominal + one worker's
+capacity detached allowance) in one lock acquisition against
+admission/drain/ledger. Deferred-by-bound attempts consume no
+budget and increment `replacement_deferred_physical_capacity`.
+Completion requires the full self-check proof (pack loaded,
+artifact identity, trivial handler, accounting zero) and flips
+`Recovering -> Ready` with the generation increment atomically;
+the footprint charge stays live only while the predecessor holds
+started-unacked work and releases on the ack that zeroes it.
+Stale-generation dispatch refuses typed `WorkerUnavailable` and
+never runs on the replacement. The runtime driver thread builds
+the fresh generation from the identical frozen bundle/bytecode/
+load plan, self-checks it (engine trivial-eval + accounting),
+swaps engine + health handle, and bounded-shuts-down the
+predecessor. Honest gaps: no operator surface yet for
+`reset_restart_budget` (coordinator API only), no env knob for
+restart policy, detector/operator wiring for the integrity latch
+still absent, and saturation is still not driven from live
+gauges (Phase 5).
+
 ## Metrics (eligible-capacity truth)
 
 Per fleet and per worker, from one consistent snapshot; numerator and

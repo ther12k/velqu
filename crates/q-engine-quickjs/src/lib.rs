@@ -443,6 +443,19 @@ impl QuickJsEngine {
         let _ = self.tx.send(WorkerMsg::SettleRequest { handle });
     }
 
+    /// Phase 4 replacement self-check (spec P1.3): trivial JS
+    /// evaluation on the worker thread with pending/poison
+    /// accounting at zero, bounded so a stuck fresh worker
+    /// fails the check instead of hanging recovery.
+    pub fn self_check(&self) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.tx.send(WorkerMsg::SelfCheck { reply: tx }).is_err() {
+            return false;
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or(false)
+    }
+
     /// M2.2.1-r4.2.1: narrow lock-free health handle for per-request readiness check
     pub fn health(&self) -> EngineHealth {
         EngineHealth {

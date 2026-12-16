@@ -324,7 +324,14 @@ mod route_metrics_tests {
 /// all initialized worker engines without taking any engine mutex.
 #[derive(Clone)]
 pub struct MultiEngineHealth {
-    workers: Vec<q_engine_quickjs::EngineHealth>,
+    /// Phase 4: health handles are replaceable per slot — a
+    /// completed replacement installs the fresh generation's
+    /// handle here before the coordinator flips Ready, so
+    /// quarantine sync/cancel/interrupt always address the
+    /// current generation. Readers clone the handle vec
+    /// (cheap Arc clones) and never hold the lock across
+    /// coordinator or engine work.
+    workers: std::sync::RwLock<Vec<q_engine_quickjs::EngineHealth>>,
     /// Packet 2 Phase 2: atomic admission coordinator (eligible-set
     /// selection + physical ledger + typed rejection). Engines
     /// reaching this aggregator are initialized, so workers start
@@ -346,23 +353,91 @@ impl MultiEngineHealth {
         physical_bound: u64,
         drain_config: q_capabilities::DrainConfig,
     ) -> Self {
-        let coordinator =
-            std::sync::Arc::new(q_capabilities::AdmissionCoordinator::with_drain_config(
-                workers.len(),
-                physical_bound,
-                drain_config,
-            ));
-        MultiEngineHealth {
+        Self::with_configs(
             workers,
+            physical_bound,
+            drain_config,
+            q_capabilities::RestartConfig::default(),
+        )
+    }
+
+    /// As `with_drain_config`, with explicit restart/replacement
+    /// policy (Phase 4).
+    pub fn with_configs(
+        workers: Vec<q_engine_quickjs::EngineHealth>,
+        physical_bound: u64,
+        drain_config: q_capabilities::DrainConfig,
+        restart_config: q_capabilities::RestartConfig,
+    ) -> Self {
+        let coordinator = std::sync::Arc::new(q_capabilities::AdmissionCoordinator::with_configs(
+            workers.len(),
+            physical_bound,
+            drain_config,
+            restart_config,
+        ));
+        MultiEngineHealth {
+            workers: std::sync::RwLock::new(workers),
             coordinator,
         }
+    }
+
+    fn workers_snapshot(&self) -> Vec<q_engine_quickjs::EngineHealth> {
+        self.workers.read().unwrap().clone()
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.workers.read().unwrap().len()
+    }
+
+    /// Phase 4: begin a replacement build for a quarantined
+    /// slot (budget/backoff/footprint linearized in the
+    /// coordinator). Quarantine sync first so a poisoned engine
+    /// is observed by this decision.
+    pub fn begin_replacement(
+        &self,
+        idx: usize,
+    ) -> Result<q_capabilities::ReplacementTicket, q_capabilities::ReplacementRejection> {
+        self.sync_quarantine();
+        self.coordinator.begin_replacement(idx)
+    }
+
+    /// Install the fresh generation's health handle. Call after
+    /// build+self-check, before `complete_replacement` flips the
+    /// slot Ready under the new generation.
+    pub fn install_replacement_health(&self, idx: usize, health: q_engine_quickjs::EngineHealth) {
+        if let Some(slot) = self.workers.write().unwrap().get_mut(idx) {
+            *slot = health;
+        }
+    }
+
+    pub fn complete_replacement(
+        &self,
+        ticket: q_capabilities::ReplacementTicket,
+        proof: q_capabilities::SelfCheckProof,
+    ) -> Result<q_capabilities::WorkerIdentity, q_capabilities::ReplacementResolutionError> {
+        self.coordinator.complete_replacement(ticket, proof)
+    }
+
+    pub fn fail_replacement(
+        &self,
+        ticket: q_capabilities::ReplacementTicket,
+    ) -> Result<(), q_capabilities::ReplacementResolutionError> {
+        self.coordinator.fail_replacement(ticket)
+    }
+
+    pub fn replacement_snapshot(&self, idx: usize) -> Option<q_capabilities::ReplacementSnapshot> {
+        self.coordinator.replacement_snapshot(idx)
+    }
+
+    pub fn replacement_deferred_count(&self) -> u64 {
+        self.coordinator.replacement_deferred_count()
     }
 
     /// Reconcile engine-level poison into coordinator quarantine
     /// before any gate/admission decision (isolation, D3: one
     /// quarantined worker never closes admission for healthy peers).
     fn sync_quarantine(&self) {
-        for (i, w) in self.workers.iter().enumerate() {
+        for (i, w) in self.workers_snapshot().iter().enumerate() {
             if w.is_quarantined() {
                 self.coordinator.quarantine(i);
             }
@@ -381,7 +456,10 @@ impl MultiEngineHealth {
     /// latches directly via `begin_drain`, so a sampled-false
     /// drain cannot un-latch a coordinator already draining.
     fn quarantine_flags(&self) -> Vec<bool> {
-        self.workers.iter().map(|w| w.is_quarantined()).collect()
+        self.workers_snapshot()
+            .iter()
+            .map(|w| w.is_quarantined())
+            .collect()
     }
 
     /// Drain flip from the one trusted shutdown plan. The signal
@@ -409,7 +487,7 @@ impl MultiEngineHealth {
     /// connection-drop and force-abort cleanup must never block on
     /// a contended engine lock past the shutdown force deadline.
     pub fn cancel_worker(&self, worker_index: usize, invocation_id: u64) {
-        if let Some(w) = self.workers.get(worker_index) {
+        if let Some(w) = self.workers_snapshot().get(worker_index) {
             w.cancel(invocation_id);
         }
     }
@@ -438,7 +516,7 @@ impl MultiEngineHealth {
     /// ownership by the shutdown driver. Physical accounting is
     /// untouched: units stay charged until worker terminal ack.
     pub fn request_worker_interrupt(&self, at: Instant) {
-        for worker in &self.workers {
+        for worker in &self.workers_snapshot() {
             worker.request_interrupt(at);
         }
     }
@@ -489,7 +567,7 @@ impl MultiEngineHealth {
             |snapshot, in_flight| {
                 // Interrupt first (lock-free atomic, reaches synchronous
                 // JS the message queue cannot), then cancel async work.
-                for worker in &self.workers {
+                for worker in &self.workers_snapshot() {
                     worker.request_latch_interrupt(Instant::now(), snapshot.epoch);
                 }
                 for &(invocation_id, worker_index) in in_flight {
@@ -518,7 +596,7 @@ impl MultiEngineHealth {
         if through_epoch == 0 {
             return;
         }
-        if let Some(w) = self.workers.get(worker_index) {
+        if let Some(w) = self.workers_snapshot().get(worker_index) {
             w.clear_latch_interrupt(through_epoch);
         }
     }
@@ -583,7 +661,7 @@ impl MultiEngineHealth {
 
     #[inline]
     pub fn is_quarantined(&self) -> bool {
-        self.workers.iter().any(|w| w.is_quarantined())
+        self.workers_snapshot().iter().any(|w| w.is_quarantined())
     }
 
     /// Fleet readiness (spec B1): at least one healthy worker and
@@ -597,17 +675,23 @@ impl MultiEngineHealth {
 
     #[inline]
     pub fn poison_events(&self) -> u64 {
-        self.workers.iter().map(|w| w.poison_events()).sum()
+        self.workers_snapshot()
+            .iter()
+            .map(|w| w.poison_events())
+            .sum()
     }
 
     #[inline]
     pub fn native_tasks_started(&self) -> u64 {
-        self.workers.iter().map(|w| w.native_tasks_started()).sum()
+        self.workers_snapshot()
+            .iter()
+            .map(|w| w.native_tasks_started())
+            .sum()
     }
 
     #[inline]
     pub fn native_tasks_completed(&self) -> u64 {
-        self.workers
+        self.workers_snapshot()
             .iter()
             .map(|w| w.native_tasks_completed())
             .sum()
@@ -615,12 +699,15 @@ impl MultiEngineHealth {
 
     #[inline]
     pub fn native_tasks_aborted(&self) -> u64 {
-        self.workers.iter().map(|w| w.native_tasks_aborted()).sum()
+        self.workers_snapshot()
+            .iter()
+            .map(|w| w.native_tasks_aborted())
+            .sum()
     }
 
     #[inline]
     pub fn live_slots(&self) -> u64 {
-        self.workers.iter().map(|w| w.live_slots()).sum()
+        self.workers_snapshot().iter().map(|w| w.live_slots()).sum()
     }
 }
 
@@ -672,6 +759,22 @@ pub fn worker_ops_status(state: &ServeState) -> serde_json::Value {
             "quarantined": state.health.is_quarantined(),
             "queuePoisoned": stats.queue_poisoned,
             "poisonEvents": stats.poison_events,
+        },
+        // Phase 4: per-slot recovery/restart-budget position.
+        "replacement": {
+            "deferredPhysicalCapacity": state.health.replacement_deferred_count(),
+            "slots": (0..state.health.worker_count())
+                .filter_map(|i| state.health.replacement_snapshot(i))
+                .map(|snap| serde_json::json!({
+                    "worker": snap.worker_index,
+                    "generation": snap.identity.generation,
+                    "attemptsInWindow": snap.attempts_in_window,
+                    "budgetRemaining": snap.budget_remaining,
+                    "consecutiveFailures": snap.consecutive_failures,
+                    "exhaustedLatched": snap.exhausted_latched,
+                    "recovering": snap.recovering,
+                }))
+                .collect::<Vec<_>>(),
         },
         // BETA-006-D: memory / tasks / slots gauges
         "memory": {
@@ -3505,5 +3608,75 @@ mod dispatch_gate_tests {
         let ledger = health.ledger();
         assert_eq!((ledger.live, ledger.reserved), (0, 0), "capacity recovered");
         engine.lock().unwrap().shutdown();
+    }
+
+    /// Phase 4: quarantined slot rebuilds as a fresh generation
+    /// through Recovering + self-check; health handle swaps to
+    /// the new engine and admission binds the new generation.
+    #[tokio::test]
+    async fn replacement_installs_fresh_generation_and_admits() {
+        let spawn = || {
+            QuickJsEngine::spawn(
+                q_engine_quickjs::QuickJsConfig::default(),
+                tokio::runtime::Handle::current(),
+                Arc::new(q_engine_quickjs::IdentityMapper),
+            )
+        };
+        let mut old = spawn();
+        old.load(
+            "async function h(ctx) { return { ok: true }; } __velquRegister(\"t.h\", h);",
+            None,
+            q_engine::EngineLoadPlan::Legacy {
+                expected_handlers: std::collections::BTreeMap::from([(
+                    "t.h".to_string(),
+                    String::new(),
+                )]),
+            },
+        )
+        .expect("load old");
+        // Bound 2 = nominal 1 + detached allowance 1; footprint 1.
+        let health = MultiEngineHealth::new(vec![old.health()], 2);
+        health.coordinator.quarantine(0);
+        assert!(!health.is_ready(), "sole worker quarantined: not ready");
+        let ticket = health.begin_replacement(0).expect("begin replacement");
+        assert_eq!(
+            health.worker_state(0),
+            Some(q_capabilities::WorkerState::Recovering)
+        );
+        let mut fresh = spawn();
+        fresh
+            .load(
+                "async function h(ctx) { return { ok: true }; } __velquRegister(\"t.h\", h);",
+                None,
+                q_engine::EngineLoadPlan::Legacy {
+                    expected_handlers: std::collections::BTreeMap::from([(
+                        "t.h".to_string(),
+                        String::new(),
+                    )]),
+                },
+            )
+            .expect("load fresh");
+        assert!(fresh.self_check(), "trivial handler self-check");
+        health.install_replacement_health(0, fresh.health());
+        let identity = health
+            .complete_replacement(
+                ticket,
+                q_capabilities::SelfCheckProof {
+                    pack_loaded: true,
+                    artifact_identity_verified: true,
+                    trivial_handler_ok: true,
+                    accounting_zero: fresh.bridge_snapshot().live_slots == 0,
+                },
+            )
+            .expect("complete replacement");
+        assert_eq!(identity.generation, 1);
+        assert!(health.is_ready());
+        let admission = health
+            .admit(7, &q_capabilities::DrainGate::new())
+            .expect("admit on fresh generation");
+        assert_eq!(admission.owner().identity.generation, 1);
+        drop(admission);
+        old.shutdown();
+        fresh.shutdown();
     }
 }
