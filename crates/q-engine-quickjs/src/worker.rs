@@ -407,6 +407,13 @@ pub(crate) struct WorkerShared {
     /// returns (Dot P2): the sole proof the OS thread is fully
     /// reaped. Retired generations stay tracked until this.
     pub joined: AtomicBool,
+    /// Fingerprint of the bundle/bytecode this generation
+    /// actually loaded, published for the host integrity
+    /// detector (spec B5): the detector compares every current
+    /// generation against the frozen artifact fingerprint and
+    /// latches the fleet on mismatch. `None` until load
+    /// completes; a not-yet-loaded worker is not evidence.
+    pub loaded_fingerprint: Mutex<Option<String>>,
 }
 
 impl WorkerShared {
@@ -457,6 +464,7 @@ impl WorkerShared {
             latch_interrupt_lock: Mutex::new(()),
             exited: AtomicBool::new(false),
             joined: AtomicBool::new(false),
+            loaded_fingerprint: Mutex::new(None),
         }
     }
 
@@ -1301,6 +1309,11 @@ impl WorkerInner {
         self.handler_cache = cache;
         self.function_vector = vec_fns;
         self.loaded_fingerprint = Some(artifact_fingerprint(bundle, bytecode));
+        *self
+            .shared
+            .loaded_fingerprint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = self.loaded_fingerprint.clone();
         let registered_count = if !self.function_vector.is_empty() {
             self.function_vector.len()
         } else {

@@ -696,6 +696,33 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             return 2;
         }
     };
+    // Operator token: environment-only secret, read here and
+    // nowhere else; a weak token rejects startup (never
+    // echoed). Unset = no operator surface.
+    let operator_token =
+        match config::operator_token_from_os(std::env::var_os(config::ENV_OPERATOR_TOKEN)) {
+            Ok(token) => token,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "level": "error", "event": "startup.rejected",
+                        "stage": "config.resolve", "error": e,
+                    })
+                );
+                return 2;
+            }
+        };
+    if let Err(e) = config::validate_operator_token(operator_token.as_deref()) {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "level": "error", "event": "startup.rejected",
+                "stage": "config.resolve", "error": e,
+            })
+        );
+        return 2;
+    }
     if let Err(e) = config::validate_proxy_bind(resolved.proxy_mode, &resolved.host) {
         eprintln!(
             "{}",
@@ -1097,6 +1124,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             dispatcher_queue_capacity: limits.max_queue.max(1) as u64,
             metrics_mode: serve::MetricsMode::parse_checked(resolved.metrics)
                 .unwrap_or(serve::MetricsMode::Off),
+            operator_token,
         });
         // Phase 4 replacement driver: a dedicated OS thread (build
         // is blocking: spawn + load + self-check) polling for
@@ -1119,12 +1147,38 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // and self-check compares the two (Dot P2).
             let expected_fingerprint =
                 q_engine_quickjs::artifact_fingerprint(&bundle, bytecode.as_deref());
+            // Publish before the driver (and any operator
+            // revalidation) can run: artifact-scope reopen
+            // verifies current generations against this frozen
+            // identity and fails closed while it is unset
+            // (Dot P1).
+            state
+                .health
+                .set_expected_artifact_fingerprint(&expected_fingerprint);
             let tokio_handle = tokio::runtime::Handle::current();
             let _ = std::thread::Builder::new()
                 .name("velqu-replacement-driver".into())
                 .spawn(move || loop {
                     if driver_state.drain_gate.is_draining() {
                         break;
+                    }
+                    // Shared-integrity detector (spec B5): a
+                    // current generation reporting a loaded
+                    // fingerprint other than the frozen
+                    // artifact latches the fleet. Poll cadence
+                    // is this loop's (250ms idle); the check
+                    // is O(workers) atomic/mutex reads.
+                    if let Some(latch) = driver_state.health.detect_artifact_identity_mismatch(
+                        &expected_fingerprint,
+                        &driver_state.ownership,
+                    ) {
+                        log_json_detached(serde_json::json!({
+                            "level": "error",
+                            "event": "worker.integrity_latched",
+                            "scope": "artifact-identity",
+                            "epoch": latch.epoch,
+                            "evidence": latch.evidence,
+                        }));
                     }
                     let mut built_any = false;
                     for idx in 0..driver_state.health.worker_count() {
@@ -1188,6 +1242,30 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                                 && engine.bridge_snapshot().live_slots == 0
                                 && !engine.health().is_quarantined(),
                         };
+                        // Detector (spec B5): a replacement that
+                        // loaded a DIFFERENT artifact than the
+                        // frozen pack is canonical artifact
+                        // corruption — fleet latch, not just a
+                        // failed replacement. The fresh engine
+                        // is still reaped below and never
+                        // installed.
+                        if load_ok && !report.artifact_identity_verified {
+                            let latch = driver_state.health.latch_shared_integrity(
+                                q_capabilities::IntegrityCauseScope::ArtifactIdentity,
+                                format!(
+                                    "replacement worker slot {idx} loaded an artifact \
+                                     whose fingerprint does not match the frozen pack"
+                                ),
+                                &driver_state.ownership,
+                            );
+                            log_json_detached(serde_json::json!({
+                                "level": "error",
+                                "event": "worker.integrity_latched",
+                                "scope": "artifact-identity",
+                                "epoch": latch.epoch,
+                                "worker": idx,
+                            }));
+                        }
                         if !proof.is_complete() || driver_state.drain_gate.is_draining() {
                             // Reap first, then resolve: if the
                             // failed worker cannot be reaped its
