@@ -7,10 +7,12 @@ import {
   appendManifestEntry,
   artifactDigestOf,
   currentEntries,
+  entryIsComplete,
   pruneCheckpointGenerations,
   readCheckpoint,
   readManifestChain,
   sha256Hex,
+  shouldSupersede,
   validateChain,
   verifyEntryArtifacts,
   writeCheckpoint,
@@ -66,6 +68,60 @@ describe("evidence manifest chain", () => {
     expect(() =>
       appendEntry([], input({ artifacts: [{ path: "x", sha256: "zz", bytes: 1 }] })),
     ).toThrow(/sha256/);
+  });
+
+  test("only complete comparable non-downgraded rerun may supersede", () => {
+    const cfg = {
+      candidates: "velqu",
+      buildModes: "velqu:release",
+      partial: "false",
+      stoppedEarly: "false",
+      completedCells: "4",
+      plannedCells: "4",
+      failedCells: "0",
+      complete: "true",
+    };
+    const flags = ["durationSec=1", "repetitions=1", "concurrency=1", "seed=42"];
+    const attested = {
+      subjectProvenance: "build-attested" as const,
+      buildAttestationDigest: sha256Hex("attestation"),
+      buildConfig: cfg,
+      runtimeFlags: flags,
+    };
+    const incumbent = appendEntry([], input({ label: "run:x", ...attested }));
+    expect(entryIsComplete(incumbent)).toBe(true);
+    // Complete, comparable, equal provenance (seed may differ): supersedes.
+    expect(
+      shouldSupersede(incumbent, input({ ...attested, runtimeFlags: [...flags.slice(0, 3), "seed=7"] }), true),
+    ).toBe(true);
+    // Partial / stopped-early rerun: independent attempt, never supersedes.
+    expect(shouldSupersede(incumbent, input({ ...attested }), false)).toBe(false);
+    // Provenance downgrade build-attested -> declared-ref-only: no.
+    expect(
+      shouldSupersede(incumbent, input({ buildConfig: cfg, runtimeFlags: flags }), true),
+    ).toBe(false);
+    // Different protocol (duration) is not comparable: no.
+    expect(
+      shouldSupersede(
+        incumbent,
+        input({ ...attested, runtimeFlags: ["durationSec=10", ...flags.slice(1)] }),
+        true,
+      ),
+    ).toBe(false);
+    // Upgrade declared -> attested, complete comparable: yes.
+    const declared = appendEntry([], input({ label: "run:y", buildConfig: cfg, runtimeFlags: flags }));
+    expect(shouldSupersede(declared, input({ ...attested }), true)).toBe(true);
+    // Completeness reads the recorded counts, not just the flags.
+    const partial = appendEntry(
+      [],
+      input({ buildConfig: { ...cfg, partial: "true", completedCells: "2" }, runtimeFlags: flags }),
+    );
+    expect(entryIsComplete(partial)).toBe(false);
+    const failedCell = appendEntry(
+      [],
+      input({ buildConfig: { ...cfg, failedCells: "1" }, runtimeFlags: flags }),
+    );
+    expect(entryIsComplete(failedCell)).toBe(false);
   });
 
   test("atomic write replaces whole file and leaves no temp", () => {

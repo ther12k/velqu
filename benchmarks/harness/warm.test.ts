@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readCheckpoint, readManifestChain, sha256Hex, validateChain, verifyEntryArtifacts, writeCheckpoint } from "./evidence";
+import { currentEntries, readCheckpoint, readManifestChain, sha256Hex, validateChain, verifyEntryArtifacts, writeCheckpoint } from "./evidence";
 import { measureWarmLoad } from "./warm-measure";
 import { runCellsUntilTeardownFailure, terminateProcess, type TeardownResult, type TerminableProcess } from "./warm-process";
 import { WARM_ROUTES } from "./warm-routes";
@@ -257,10 +257,141 @@ test("completed fixture run appends evidence manifest binding actual raw+summary
     expect(chain2[2].supersedes).toBe(chain2[0].entryDigest);
     expect(chain2[2].prevEntryDigest).toBe(chain2[1].entryDigest);
     for (const e of chain2) verifyEntryArtifacts(e, root);
+
+    // Provenance-downgrade rerun of the build-attested run B (complete but
+    // declared-ref-only): recorded as an independent attempt, and the
+    // attested original remains in the current view.
+    await runOnce("manifest-fixture-b");
+    const chain3 = readManifestChain(manifestPath);
+    expect(chain3).toHaveLength(4);
+    expect(chain3[3]).toMatchObject({
+      label: "run:manifest-fixture-b:attempt",
+      subjectProvenance: "declared-ref-only",
+      supersedes: null,
+    });
+    const current = currentEntries(chain3).map((e) => e.entryDigest);
+    expect(current).toContain(chain3[1].entryDigest);
+    expect(current).toContain(chain3[3].entryDigest);
+    expect(current).not.toContain(chain3[0].entryDigest);
+    for (const e of chain3) verifyEntryArtifacts(e, root);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 }, 90_000);
+
+test("build attestation binds the loaded QPack, not only the executable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "velqu-warm-qpack-attest-"));
+  try {
+    const harness = join(root, "benchmarks/harness");
+    const runtimeDir = join(root, "target/release");
+    const packDir = join(root, "examples/proof/dist");
+    mkdirSync(harness, { recursive: true });
+    mkdirSync(runtimeDir, { recursive: true });
+    mkdirSync(packDir, { recursive: true });
+    for (const name of ["warm.ts", "warm-stats.ts", "warm-measure.ts", "warm-routes.ts", "warm-process.ts", "evidence.ts"]) {
+      copyFileSync(join(import.meta.dir, name), join(harness, name));
+    }
+    // Fake velqu-runtime: serves the canonical routes on --port, ignores
+    // --pack content (the pack bytes are what attestation must bind).
+    const runtimePath = join(runtimeDir, "velqu-runtime");
+    writeFileSync(runtimePath, `#!/usr/bin/env bun
+      const port = Number(process.argv[process.argv.indexOf("--port") + 1]);
+      const bodies = {
+        "/health/live": '{"status":"ok"}',
+        "/js-text": "plain",
+        "/js-json": '{"ok":true}',
+        "/hello/Rafi": '{"message":"Hello Rafi"}',
+      };
+      Bun.serve({
+        hostname: "127.0.0.1", port,
+        fetch: (req) => new Response(bodies[new URL(req.url).pathname] ?? "wrong", { status: 200 }),
+      });
+    `);
+    chmodSync(runtimePath, 0o755);
+    const packPath = join(packDir, "app.qpack");
+    writeFileSync(packPath, "qpack-bundle-v2");
+    const git = (...args: string[]) => {
+      const p = Bun.spawnSync(["git", "-C", root, ...args], { stdout: "pipe", stderr: "pipe" });
+      expect(p.exitCode).toBe(0);
+      return p.stdout.toString().trim();
+    };
+    git("init", "-q");
+    git("config", "user.email", "fixture@velqu.invalid");
+    git("config", "user.name", "Fixture");
+    git("add", "-A");
+    git("commit", "-qm", "fixture");
+    const head = git("rev-parse", "HEAD");
+    const artifactSha = sha256Hex(readFileSync(runtimePath));
+    const packSha = sha256Hex(readFileSync(packPath));
+
+    const runVelqu = async (attestationFile: string) => {
+      const proc = Bun.spawn(["bun", join(harness, "warm.ts")], {
+        cwd: root,
+        env: {
+          ...process.env, WARM_CANDIDATES: "velqu", WARM_DURATION: "1", WARM_REPETITIONS: "1",
+          WARM_CONCURRENCY: "1", WARM_RUN_ID: "qpack-attest", WARM_SEED: "42",
+          WARM_SUBJECT_SHA: "", WARM_WARMUP_REQUESTS: "2", WARM_BUILD_ATTESTATION: attestationFile,
+        },
+        stdout: "pipe", stderr: "pipe",
+      });
+      const timeout = setTimeout(() => proc.kill("SIGKILL"), 25_000);
+      const [exit, , stderr] = await Promise.all([
+        proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+      ]);
+      clearTimeout(timeout);
+      return { exit, stderr };
+    };
+    const manifestPath = join(root, "benchmarks/raw/warm/evidence-manifest.json");
+
+    // Correct executable + stale pack: must fail closed before any cell,
+    // never labelled build-attested.
+    writeFileSync(
+      join(root, "attestation-stale-pack.json"),
+      JSON.stringify({
+        subjectSha: head,
+        artifacts: { velqu: { artifactSha256: artifactSha, packSha256: sha256Hex("qpack-bundle-v1") } },
+      }),
+    );
+    const stale = await runVelqu("attestation-stale-pack.json");
+    expect(stale.exit).not.toBe(0);
+    expect(stale.stderr).toContain("build attestation pack mismatch");
+    expect(existsSync(manifestPath)).toBe(false);
+
+    // Bare binary digest for a pack candidate is likewise insufficient.
+    writeFileSync(
+      join(root, "attestation-binary-only.json"),
+      JSON.stringify({ subjectSha: head, artifacts: { velqu: artifactSha } }),
+    );
+    const binaryOnly = await runVelqu("attestation-binary-only.json");
+    expect(binaryOnly.exit).not.toBe(0);
+    expect(binaryOnly.stderr).toContain("build attestation pack mismatch");
+    expect(existsSync(manifestPath)).toBe(false);
+
+    // Both digests bound: build-attested, pack identity recorded.
+    writeFileSync(
+      join(root, "attestation.json"),
+      JSON.stringify({
+        subjectSha: head,
+        artifacts: { velqu: { artifactSha256: artifactSha, packSha256: packSha } },
+      }),
+    );
+    const ok = await runVelqu("attestation.json");
+    expect(ok).toMatchObject({ exit: 0, stderr: "" });
+    const chain = readManifestChain(manifestPath);
+    expect(chain).toHaveLength(1);
+    expect(chain[0]).toMatchObject({ subjectProvenance: "build-attested", label: "run:qpack-attest" });
+    const summary = JSON.parse(readFileSync(join(root, "benchmarks/raw/warm/summary.json"), "utf8"));
+    expect(summary.candidates[0]).toMatchObject({
+      id: "velqu",
+      artifactSha256: artifactSha,
+      pack: "examples/proof/dist/app.qpack",
+      packSha256: packSha,
+    });
+    verifyEntryArtifacts(chain[0], root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("route validators reject wrong-but-wellformed payloads on every route", () => {
   const enc = new TextEncoder();

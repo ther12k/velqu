@@ -220,6 +220,63 @@ export function currentEntries(chain: readonly EvidenceEntry[]): EvidenceEntry[]
   return chain.filter((e) => !superseded.has(e.entryDigest));
 }
 
+const PROVENANCE_RANK: Record<SubjectProvenance, number> = {
+  "declared-ref-only": 0,
+  "build-attested": 1,
+};
+
+/**
+ * Whether an entry records a complete run: every planned cell completed,
+ * none failed, not stopped early. Entries written before the cell counts
+ * were recorded fall back to the partial/stoppedEarly flags alone.
+ */
+export function entryIsComplete(entry: EvidenceEntry): boolean {
+  const cfg = entry.buildConfig;
+  if (cfg.partial !== "false" || cfg.stoppedEarly !== "false") return false;
+  if (cfg.completedCells !== undefined || cfg.plannedCells !== undefined || cfg.failedCells !== undefined)
+    return cfg.completedCells === cfg.plannedCells && cfg.failedCells === "0";
+  return true;
+}
+
+/**
+ * Measurement-identity key for supersede comparability: methodology,
+ * fixture, candidate set/build modes, and protocol flags. The seed is
+ * randomization, not protocol, so it is excluded; subject/harness SHAs are
+ * what a correction may legitimately change, so they are excluded too.
+ */
+export function comparableKeyOf(parts: {
+  methodologyVersion: string;
+  fixtureDigest: string;
+  buildConfig: Record<string, string>;
+  runtimeFlags: string[];
+}): string {
+  return canonicalJson({
+    methodologyVersion: parts.methodologyVersion,
+    fixtureDigest: parts.fixtureDigest,
+    candidates: parts.buildConfig.candidates ?? null,
+    buildModes: parts.buildConfig.buildModes ?? null,
+    runtimeFlags: parts.runtimeFlags.filter((f) => !f.startsWith("seed=")).sort(),
+  });
+}
+
+/**
+ * A rerun may supersede the current entry for its run only when it is
+ * itself complete, comparable (same measurement identity), and no weaker
+ * in subject provenance. Anything else — partial/stopped-early, different
+ * protocol, or a provenance downgrade such as build-attested →
+ * declared-ref-only — is recorded as an independent attempt and must not
+ * displace the complete evidence from the current view.
+ */
+export function shouldSupersede(
+  prior: EvidenceEntry,
+  next: EvidenceEntryInput,
+  nextComplete: boolean,
+): boolean {
+  if (!nextComplete) return false;
+  if (PROVENANCE_RANK[next.subjectProvenance] < PROVENANCE_RANK[prior.subjectProvenance]) return false;
+  return comparableKeyOf(prior) === comparableKeyOf(next);
+}
+
 /**
  * Atomic file write: write to a unique sibling temp file, fsync, rename over
  * the target, fsync the directory. A crash leaves either the old file or the

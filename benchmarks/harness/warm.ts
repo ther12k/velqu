@@ -13,11 +13,14 @@ import {
   appendManifestEntry,
   artifactDigestOf,
   canonicalJson,
+  currentEntries,
   pruneCheckpointGenerations,
   readManifestChain,
   sha256Hex,
+  shouldSupersede,
   writeCheckpoint,
   writeImmutableFile,
+  type EvidenceEntryInput,
   type SubjectProvenance,
 } from "./evidence";
 import { measureWarmLoad, WARM_METHODOLOGY_VERSION, type WarmMeasureResult } from "./warm-measure";
@@ -273,13 +276,19 @@ function candidateMetadata(cand: Candidate) {
 /**
  * Build→artifact attestation (WARM_BUILD_ATTESTATION=<path>): a JSON record
  * `{ subjectSha, artifacts: { <candidateId>: <artifactSha256> } }` produced
- * by the build step. It is the only thing that upgrades subject provenance
+ * by the build step. A candidate that also loads a pack (Velqu executes the
+ * QPack bundle, not just the runtime binary) must instead attest both
+ * digests: `{ <candidateId>: { artifactSha256, packSha256 } }` — a bare
+ * binary digest would leave the measured TypeScript bundle unbound, so it
+ * is rejected for pack candidates rather than labelled build-attested.
+ * The attestation is the only thing that upgrades subject provenance
  * from "declared-ref-only" (the ref resolves; a leftover binary built from
  * another revision would still pass) to "build-attested". When the variable
  * is set the attestation must bind the declared subject revision AND every
- * selected candidate's actual artifact digest on disk — a mismatch fails
- * closed before any cell runs, instead of silently downgrading or, worse,
- * asserting exact provenance the evidence does not support.
+ * selected candidate's actual artifact (and pack) digest on disk — a
+ * mismatch fails closed before any cell runs, instead of silently
+ * downgrading or, worse, asserting exact provenance the evidence does not
+ * support.
  */
 function verifyBuildAttestation(
   declaredSubjectSha: string | null,
@@ -310,12 +319,38 @@ function verifyBuildAttestation(
     );
   const artifacts = att.artifacts as Record<string, unknown>;
   for (const cand of candidates) {
-    const actual = candidateMeta.get(cand.id)?.artifactSha256 ?? null;
-    if (!actual || artifacts[cand.id] !== actual)
+    const meta = candidateMeta.get(cand.id);
+    const bound = artifacts[cand.id];
+    // Normalize both attestation shapes: a bare digest string binds only the
+    // executable; the object shape binds executable + loaded pack.
+    const boundArtifact =
+      typeof bound === "string"
+        ? bound
+        : bound && typeof bound === "object" && !Array.isArray(bound)
+          ? (bound as { artifactSha256?: unknown }).artifactSha256
+          : undefined;
+    const boundPack =
+      bound && typeof bound === "object" && !Array.isArray(bound)
+        ? (bound as { packSha256?: unknown }).packSha256
+        : undefined;
+    const actual = meta?.artifactSha256 ?? null;
+    if (!actual || boundArtifact !== actual)
       throw new Error(
-        `build attestation artifact mismatch for ${cand.id}: attestation binds ${String(artifacts[cand.id] ?? "nothing")}, ` +
+        `build attestation artifact mismatch for ${cand.id}: attestation binds ${String(boundArtifact ?? "nothing")}, ` +
           `artifact on disk hashes ${actual ?? "missing"}; refusing exact subject claim for a possibly leftover binary`,
       );
+    if (cand.pack) {
+      const actualPack = meta?.packSha256 ?? null;
+      if (!actualPack || boundPack !== actualPack)
+        throw new Error(
+          `build attestation pack mismatch for ${cand.id}: attestation binds ${String(boundPack ?? "nothing")}, ` +
+            `pack ${cand.pack} on disk hashes ${actualPack ?? "missing"}; refusing exact subject claim for a possibly stale bundle`,
+        );
+    } else if (boundPack !== undefined && boundPack !== null) {
+      throw new Error(
+        `build attestation pack mismatch for ${cand.id}: candidate loads no pack but attestation binds packSha256 ${String(boundPack)}`,
+      );
+    }
   }
   return { subjectProvenance: "build-attested", buildAttestationDigest: sha256Hex(bytes) };
 }
@@ -453,7 +488,11 @@ async function main() {
 
   // Append this run to the persisted evidence manifest, hashing the actual
   // final raw+summary bytes on disk. A rerun with the same runId supersedes
-  // its earlier entry; history is never overwritten. Without both revision
+  // the current entry only when it is complete, comparable, and no weaker
+  // in provenance (see shouldSupersede); a partial/stopped-early or
+  // downgraded rerun is recorded as an independent attempt
+  // (`run:<id>:attempt`) so it can never displace complete evidence from
+  // the current view. History is never overwritten. Without both revision
   // identities no entry is appended and that absence is reported, not
   // papered over with invented SHAs.
   const finalizeEvidence = () => {
@@ -466,7 +505,10 @@ async function main() {
       return;
     }
     const label = `run:${runId}`;
-    const prior = readManifestChain(manifestPath).filter((entry) => entry.label === label);
+    const chain = readManifestChain(manifestPath);
+    const incumbent = currentEntries(chain).filter((entry) => entry.label === label).at(-1) ?? null;
+    const complete =
+      !stoppedEarly && results.length === plannedCells && results.every((row) => row.valid === true);
     // Immutable per-run summary for the manifest, separate from the mutable
     // summary.json checkpoint pointer: a later run (or its first partial
     // checkpoint) overwrites summary.json, and this entry must still verify
@@ -476,7 +518,7 @@ async function main() {
     const immutableSummaryFile = `${runId}.summary.${sha256Hex(summaryBytes).slice(0, 16)}.json`;
     const immutableSummaryRelative = `benchmarks/raw/warm/${immutableSummaryFile}`;
     writeImmutableFile(`${outDir}/${immutableSummaryFile}`, summaryBytes);
-    const entry = appendManifestEntry(manifestPath, {
+    const input: EvidenceEntryInput = {
       subjectSha: revision.candidateRevision!,
       subjectProvenance: provenance.subjectProvenance,
       buildAttestationDigest: provenance.buildAttestationDigest,
@@ -497,6 +539,10 @@ async function main() {
         buildModes: candidates.map((cand) => `${cand.id}:${cand.buildMode}`).join(","),
         partial: String(results.length < plannedCells),
         stoppedEarly: String(stoppedEarly),
+        completedCells: String(results.length),
+        plannedCells: String(plannedCells),
+        failedCells: String(results.filter((row) => row.valid !== true).length),
+        complete: String(complete),
       },
       runtimeFlags: [
         `durationSec=${durationSec}`,
@@ -511,10 +557,24 @@ async function main() {
         artifactDigestOf(immutableSummaryRelative, readFileSync(`${outDir}/${immutableSummaryFile}`)),
       ],
       capturedAt: new Date().toISOString(),
-      supersedes: prior.length ? prior[prior.length - 1].entryDigest : null,
+      supersedes: null,
       label,
-    });
-    console.log(`evidence manifest ${manifestRelative}: appended ${entry.entryDigest} (tip anchor)`);
+    };
+    // Only a complete, comparable, non-downgraded rerun supersedes the
+    // incumbent; anything else is an independent attempt and the incumbent
+    // (if any) stays in the current view.
+    if (incumbent && shouldSupersede(incumbent, input, complete)) {
+      input.supersedes = incumbent.entryDigest;
+    } else if (!complete || incumbent) {
+      input.label = `${label}:attempt`;
+    }
+    const entry = appendManifestEntry(manifestPath, input);
+    console.log(
+      `evidence manifest ${manifestRelative}: appended ${entry.entryDigest} (tip anchor)` +
+        (entry.label?.endsWith(":attempt")
+          ? ` as attempt (complete=${complete}; incumbent ${incumbent ? "retained" : "none"})`
+          : ""),
+    );
   };
 
   for (let repetition = 1; repetition <= repetitions && !stoppedEarly; repetition++) {
