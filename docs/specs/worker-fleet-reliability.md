@@ -830,8 +830,11 @@ Unknown capacity: a Ready worker with unconfigured capacity (0) still
 admits, but its live units are `slots_live_eligible_unknown_capacity`,
 never subtracted from known capacity. Reported admission headroom is
 known-capacity headroom only; `admission_capacity_unknown` flags that
-true headroom exceeds it by an unknown amount, so a mixed or
-all-unknown fleet never falsely reports zero total headroom.
+true headroom may exceed it by an unknown amount, so a mixed or
+all-unknown fleet never falsely reports zero total headroom. The flag
+is false when the hard physical bound (or draining/latch) already caps
+true headroom at exactly the known figure — unknown capacity cannot
+create headroom past the bound.
 
 Nominal capacity is never presented as admission-available capacity.
 Readiness: `fleet_ready` per B1 formula; body reports healthy/eligible/
@@ -841,7 +844,9 @@ health. Liveness stays process/listener only.
 Implementation status (Phase 5): `AdmissionCoordinator::metrics_snapshot`
 samples the fleet under ONE coordinator lock acquisition (time sampled
 inside that lock; the observation never prunes restart-attempt
-retention) after syncing saturation hysteresis from committed load
+retention, but saturation hysteresis sync is a decision point and may
+apply Ready<->Saturated transitions, counted in
+`saturation_transitions`) after syncing saturation hysteresis from committed load
 (per-slot capacities configured by the runtime; heterogeneous
 capacities supported; capacity 0 = unconfigured, saturation undriven,
 capacity unknown, never guessed). Worker counts, slot capacities, and
@@ -852,8 +857,9 @@ committed units and footprint report separately
 numerators or admission denominators. Known admission headroom =
 `min(capacity_eligible - live_eligible_known_capacity, aggregate
 physical headroom)`, zero while draining/latched, with
-`admission_capacity_unknown` when an eligible worker's capacity is
-unknown. Committed load is maintained as incremental per-generation
+`admission_capacity_unknown` only when an eligible worker's capacity
+is unknown AND true headroom may exceed the known figure (physical
+bound not full, not draining/latched). Committed load is maintained as incremental per-generation
 counters updated at reservation/start/physical-ack (entries removed at
 zero), so admission/gates/metrics are O(workers + generations with
 outstanding work) under the coordinator mutex — no per-request record

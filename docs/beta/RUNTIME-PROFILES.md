@@ -51,7 +51,9 @@ names the actual cause (shared-integrity latch, draining, engine
 quarantine, or no healthy workers) with structured worker counts.
 Admission headroom reporting is known-capacity only: a worker without
 configured slot capacity still admits, and `admissionCapacityUnknown`
-flags that true headroom exceeds the reported known figure.
+flags that true headroom may exceed the reported known figure. The flag
+is false when the hard physical bound (or draining/latch) already caps
+true headroom at exactly the known figure.
 
 ## Fail-closed grammar
 

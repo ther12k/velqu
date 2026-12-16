@@ -821,9 +821,13 @@ pub struct WorkerMetricsSnapshot {
 /// therefore KNOWN-capacity headroom only (eligible known
 /// capacity minus eligible known-capacity live, bounded by
 /// aggregate physical headroom); when
-/// `admission_capacity_unknown` is true the true headroom is
-/// that figure plus an unknown amount, so a zero there never
-/// claims a mixed/all-unknown fleet has no headroom. Nominal
+/// `admission_capacity_unknown` is true the true headroom may
+/// exceed that figure by an unknown amount, so a zero there
+/// never claims a mixed/all-unknown fleet has no headroom.
+/// The flag is false when the hard physical bound (or
+/// drain/latch) already caps true headroom at exactly the
+/// known figure — unknown capacity cannot create headroom
+/// past the bound. Nominal
 /// capacity is never presented as admission-available. Zero
 /// denominators are plain zeros here; ratio rendering (null,
 /// never NaN/inf) is the caller's.
@@ -862,9 +866,11 @@ pub struct FleetMetricsSnapshot {
     /// Eligible live on workers whose capacity is unknown.
     pub slots_live_eligible_unknown_capacity: u64,
     pub workers_eligible_unknown_capacity: usize,
-    /// True when an eligible worker's capacity is unknown:
-    /// `slots_available_for_admission` is then a lower bound
-    /// (known headroom), not total headroom.
+    /// True only when an eligible worker's capacity is
+    /// unknown AND true headroom may exceed
+    /// `slots_available_for_admission` (physical bound not
+    /// full, not draining/latched): the known figure is then
+    /// a lower bound, not total headroom.
     pub admission_capacity_unknown: bool,
     /// Known-capacity eligible headroom (see struct docs).
     pub slots_available_for_admission: u64,
@@ -2254,8 +2260,12 @@ impl AdmissionCoordinator {
     /// acquisition (Dot P3 — time is sampled inside the
     /// deciding lock, never in a prior acquisition), saturation
     /// synced first, every count partitioned by the states
-    /// sampled in that acquisition. The read does not mutate
-    /// restart-attempt retention.
+    /// sampled in that acquisition. The observation never
+    /// prunes restart-attempt retention; it is NOT fully
+    /// read-only — saturation hysteresis sync is a decision
+    /// point and may apply Ready<->Saturated transitions
+    /// (counted in `saturation_transitions`) exactly as
+    /// admission/gates do (Dot P3).
     pub fn metrics_snapshot(&self) -> FleetMetricsSnapshot {
         let mut g = self.inner.lock().unwrap();
         let now_ms = g.now_ms();
@@ -2263,10 +2273,10 @@ impl AdmissionCoordinator {
     }
 
     /// `metrics_snapshot` on an injectable clock (restart
-    /// budget windows). Still one lock acquisition and a
-    /// non-mutating observation: a far-future `now_ms` counts
-    /// attempts out of window for THIS snapshot only and
-    /// destroys no retention.
+    /// budget windows). Still one lock acquisition; a
+    /// far-future `now_ms` counts attempts out of window for
+    /// THIS snapshot only and destroys no retention (saturation
+    /// hysteresis sync side effect as documented there).
     pub fn metrics_snapshot_at(&self, now_ms: u64) -> FleetMetricsSnapshot {
         let mut g = self.inner.lock().unwrap();
         self.metrics_snapshot_locked(&mut g, now_ms)
@@ -2390,11 +2400,17 @@ impl AdmissionCoordinator {
         }
         // Retired generations: counter entries whose identity is
         // no longer current. Reported separately, never in the
-        // current numerator/denominator pair (Dot P2). Bounded
-        // by generations with outstanding work.
-        let current: Vec<WorkerIdentity> = g.slots.iter().map(|slot| slot.identity()).collect();
+        // current numerator/denominator pair (Dot P2). O(1)
+        // current check per counter entry via the identity's
+        // own slot index — no identities Vec, no linear scan
+        // (Dot P2: scrape stays O(workers + outstanding
+        // generations) under the admission lock).
         for (identity, load) in &g.generation_load {
-            if !current.contains(identity) {
+            let is_current = g
+                .slots
+                .get(identity.worker_index)
+                .is_some_and(|slot| slot.identity() == *identity);
+            if !is_current {
                 snap.slots_live_retired += load.slots_live;
                 snap.queue_pending_retired += load.queue_pending;
             }
@@ -2412,7 +2428,6 @@ impl AdmissionCoordinator {
         }
         snap.aggregate_physical_headroom =
             snap.ledger.bound.saturating_sub(snap.ledger.committed());
-        snap.admission_capacity_unknown = snap.workers_eligible_unknown_capacity > 0;
         // Known-capacity headroom only: unknown-capacity live
         // does not consume it, and unknown headroom is flagged,
         // never silently reported as zero total headroom.
@@ -2423,6 +2438,18 @@ impl AdmissionCoordinator {
         if draining || latched {
             snap.slots_available_for_admission = 0;
         }
+        // The unknown flag means true headroom may EXCEED the
+        // known figure (Dot P2): it is set only when an
+        // eligible unknown-capacity worker exists AND the hard
+        // physical bound leaves room beyond the known figure
+        // AND admission is not shut by drain/latch. At a full
+        // physical bound (or draining/latched) true available
+        // headroom is exactly the known figure — flagging
+        // unknown there would overstate it.
+        snap.admission_capacity_unknown = snap.workers_eligible_unknown_capacity > 0
+            && !draining
+            && !latched
+            && snap.aggregate_physical_headroom > snap.slots_available_for_admission;
         let gates = fleet_gates(g.states(), draining, latched);
         snap.fleet_ready = gates.fleet_ready;
         snap.admission_allowed = gates.admission_allowed;
@@ -7252,6 +7279,32 @@ mod tests {
         assert!(m.admission_allowed && m.fleet_ready);
         assert!(c.admit(99).is_ok(), "unknown capacity still admits");
         drop(held);
+
+        // Dot P2: at a FULL hard physical bound the unknown
+        // flag must not overstate headroom — true available is
+        // exactly the known figure (zero), admission refuses
+        // PhysicalCapacity.
+        let c = AdmissionCoordinator::new(1, 1);
+        let held = c.admit(0).unwrap();
+        let m = c.metrics_snapshot();
+        assert_eq!(m.workers_eligible_unknown_capacity, 1);
+        assert_eq!(m.aggregate_physical_headroom, 0);
+        assert_eq!(m.slots_available_for_admission, 0);
+        assert!(
+            !m.admission_capacity_unknown,
+            "bound full: no headroom beyond the known figure"
+        );
+        assert_eq!(c.admit(1).err(), Some(AdmissionRejection::PhysicalCapacity));
+        drop(held);
+
+        // Draining view: admission shut, flag false even with
+        // unknown capacity and physical room.
+        let c = AdmissionCoordinator::new(1, 100);
+        c.begin_drain();
+        let m = c.metrics_snapshot();
+        assert!(m.draining);
+        assert_eq!(m.slots_available_for_admission, 0);
+        assert!(!m.admission_capacity_unknown);
     }
 
     #[test]

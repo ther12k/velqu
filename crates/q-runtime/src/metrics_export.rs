@@ -236,7 +236,7 @@ fn render_slot_and_fleet_gauges(
         "velqu_slots_available_for_admission_known {}",
         fleet.slots_available_for_admission
     );
-    out.push_str("# HELP velqu_admission_capacity_unknown Whether an eligible worker has unknown capacity (1 = true headroom exceeds the known gauge by an unknown amount).\n");
+    out.push_str("# HELP velqu_admission_capacity_unknown Whether true headroom may exceed the known gauge by an unknown amount (eligible unknown-capacity worker and physical bound not full, not draining/latched).\n");
     out.push_str("# TYPE velqu_admission_capacity_unknown gauge\n");
     let _ = writeln!(
         out,
