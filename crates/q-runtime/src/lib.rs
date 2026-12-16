@@ -124,9 +124,440 @@ pub fn print_fingerprint(source: &PackSource) -> i32 {
     }
 }
 
+/// Operator-facing process exit contract (spec B3):
+///
+/// - `0` — graceful shutdown complete: logical settlement
+///   (`logical_pending == 0`), engine worker exit, AND connection
+///   cleanup all finished. Code `0` attests the shutdown facts
+///   only; it does NOT guarantee the `shutdown.complete` report
+///   reached stdout — reporting is best-effort within
+///   [`SHUTDOWN_REPORT_GRACE`] (see [`emit_shutdown_report`]), so
+///   with a blocked stdout the report may be truncated or absent
+///   while the exit code still truthfully reports a complete
+///   shutdown.
+/// - `2` — startup rejected before serving (pack/config/profile).
+/// - `3` — bundle load failed at startup.
+/// - `4` ([`EXIT_SHUTDOWN_INCOMPLETE`]) — shutdown was bounded but
+///   INCOMPLETE: logical settlement, an engine worker exit, and/or
+///   connection cleanup did not finish by its deadline. The
+///   process exits forcibly instead of unwinding into unbounded
+///   joins (engine Drop, Tokio runtime drop waiting on a blocked
+///   connection-cleanup worker). A supervisor must not read `4` as
+///   graceful success.
+pub const EXIT_SHUTDOWN_INCOMPLETE: i32 = 4;
+
+/// Shutdown completeness across the separate facts of spec B3.
+/// Every fact is part of the exit-0 predicate directly — none is
+/// inferred from another, and an inconsistent snapshot (e.g.
+/// cleanup claimed complete with unfinished tasks) fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownOutcome {
+    /// Invocations not yet terminally settled logically. Exit `0`
+    /// requires this to be exactly zero; a nonzero value is
+    /// incomplete shutdown even if every engine exited and every
+    /// connection task was joined.
+    pub logical_pending: u64,
+    /// Every engine worker thread actually exited by the teardown
+    /// deadline (not merely logically settled).
+    pub engine_complete: bool,
+    /// Every aborted connection task was joined — its cleanup drops
+    /// ran to completion — before the HTTP reap cap.
+    pub connection_cleanup_complete: bool,
+    /// Connection tasks still unjoined at the reap cap (snapshot).
+    pub connection_cleanup_unfinished: usize,
+    /// Connection tasks whose cleanup failed abnormally (panicked)
+    /// instead of completing; surfaced separately from unfinished.
+    pub connection_cleanup_failed: usize,
+}
+
+impl ShutdownOutcome {
+    pub fn complete(&self) -> bool {
+        self.logical_pending == 0
+            && self.engine_complete
+            && self.connection_cleanup_complete
+            && self.connection_cleanup_unfinished == 0
+            && self.connection_cleanup_failed == 0
+    }
+
+    /// Exit code per the contract above: `0` only when complete.
+    pub fn exit_code(&self) -> i32 {
+        if self.complete() {
+            0
+        } else {
+            EXIT_SHUTDOWN_INCOMPLETE
+        }
+    }
+}
+
+/// Independent deadline for the `shutdown.complete` report to
+/// reach stdout, for BOTH complete and incomplete outcomes.
+/// Bounded shutdown must not depend on a supervisor reading
+/// stdout: a full pipe (or a supervisor that stopped reading)
+/// would otherwise block the report write before the process can
+/// exit — on the complete path just as much as the forced path.
+pub const SHUTDOWN_REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Arm the single forced-exit watchdog: one timer from one
+/// absolute `deadline`, exiting with the outcome's code
+/// independent of stdout. Returns `false` if the watchdog could
+/// not be spawned — callers then exit immediately without
+/// attempting blocking output (fail closed, still bounded).
+pub fn arm_forced_exit_watchdog_at(outcome: ShutdownOutcome, deadline: Instant) -> bool {
+    std::thread::Builder::new()
+        .name("velqu-forced-exit-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            std::process::exit(outcome.exit_code());
+        })
+        .is_ok()
+}
+
+/// Total cleanup budget AFTER the plan force instant, covering
+/// every bounded stage that follows it: HTTP reap cap (1s,
+/// `q_http::FORCE_REAP_BUDGET`) + fetch-pool drain (5s) + engine
+/// teardown (2s) + shutdown report grace (2s) + bounded runtime
+/// shutdown (2s) + 1s scheduling slack. The pre-armed watchdog
+/// below fires at `force_at + SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE`
+/// only if the process has not already exited through the normal
+/// bounded path — by then shutdown is definitionally incomplete.
+pub const SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE: std::time::Duration =
+    std::time::Duration::from_secs(13);
+
+/// Absolute deadline of the pre-armed shutdown watchdog for
+/// `plan`: one instant derived from the plan's single start.
+pub fn shutdown_watchdog_deadline(plan: q_capabilities::ShutdownPlan) -> Instant {
+    plan.force_at() + SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE
+}
+
+/// Pre-arm the process watchdog at SIGNAL time (Astra P2): an OS
+/// thread, independent of the Tokio runtime, that exits with
+/// [`EXIT_SHUTDOWN_INCOMPLETE`] if shutdown has not completed by
+/// [`shutdown_watchdog_deadline`]. Without it, every Tokio
+/// worker stuck before the force boundary (synchronous cleanup
+/// drops occupying the runtime) means the host abort timer is
+/// never processed, the reap cap thread is never created (it is
+/// spawned after the abort), and no watchdog exists yet — the
+/// process hangs past every stated bound. Arming here, before
+/// the plan is published to the host, makes the bound hold under
+/// runtime starvation. A shutdown completing normally exits the
+/// process before the deadline and the watchdog never fires.
+/// Returns `false` if the thread could not spawn; the caller
+/// must then fail closed (see [`enforce_shutdown_watchdog`]) —
+/// proceeding best-effort would silently drop the only bound
+/// that holds under runtime starvation / coordinator-lock
+/// contention, exactly when thread quota exhaustion makes
+/// spawn failure plausible.
+pub fn arm_shutdown_watchdog(plan: q_capabilities::ShutdownPlan) -> bool {
+    arm_forced_exit_watchdog_at(
+        ShutdownOutcome {
+            logical_pending: 1,
+            engine_complete: false,
+            connection_cleanup_complete: false,
+            connection_cleanup_unfinished: 0,
+            connection_cleanup_failed: 0,
+        },
+        shutdown_watchdog_deadline(plan),
+    )
+}
+
+/// Fail closed when the signal-time watchdog could not arm
+/// (Astra P2): without it there is no shutdown bound under
+/// Tokio starvation or a contended coordinator mutex, so the
+/// process exits [`EXIT_SHUTDOWN_INCOMPLETE`] immediately
+/// rather than hang unbounded. `exit` is injected for tests;
+/// production passes `std::process::exit`.
+pub fn enforce_shutdown_watchdog(armed: bool, exit: impl FnOnce(i32)) {
+    if !armed {
+        exit(EXIT_SHUTDOWN_INCOMPLETE);
+    }
+}
+
+/// Write `report` to stdout on a dedicated writer thread, waiting
+/// on the caller only until `deadline`. Returns `true` iff the
+/// write+flush completed by the deadline. On expiry (blocked
+/// stdout) or spawn failure the report is best-effort/truncated
+/// and `false` is returned at the deadline — the caller never
+/// blocks inside the write itself. A writer left blocked holds
+/// the stdout lock; callers must not print again afterwards
+/// (the shutdown path exits the process next).
+fn write_shutdown_report_bounded(report: &str, deadline: Instant) -> bool {
+    let report = report.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("velqu-shutdown-report-writer".into())
+        .spawn(move || {
+            use std::io::Write as _;
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            let _ = writeln!(lock, "{report}");
+            let _ = lock.flush();
+            let _ = tx.send(());
+        });
+    if spawned.is_err() {
+        return false;
+    }
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .is_ok()
+}
+
+/// Emit the `shutdown.complete` report boundedly for every
+/// outcome, from one absolute report deadline
+/// (`now + SHUTDOWN_REPORT_GRACE`):
+///
+/// - Complete: the write runs on a writer thread with that
+///   deadline; on expiry this returns anyway (report truncated /
+///   best-effort — exit `0` attests shutdown completeness, not
+///   report delivery) and the caller proceeds to its bounded
+///   runtime shutdown.
+/// - Incomplete: the single forced-exit watchdog is armed for
+///   the same absolute deadline BEFORE the write starts, the
+///   write is bounded by it, and the process then exits with
+///   [`EXIT_SHUTDOWN_INCOMPLETE`] without unwinding and without
+///   arming a second watchdog. Blocked stdout cannot delay the
+///   exit past the deadline.
+pub fn emit_shutdown_report(report: &str, outcome: ShutdownOutcome) {
+    let deadline = Instant::now() + SHUTDOWN_REPORT_GRACE;
+    if outcome.complete() {
+        let _ = write_shutdown_report_bounded(report, deadline);
+        return;
+    }
+    if !arm_forced_exit_watchdog_at(outcome, deadline) {
+        // No watchdog: do not risk blocking on stdout at all.
+        std::process::exit(outcome.exit_code());
+    }
+    let _ = write_shutdown_report_bounded(report, deadline);
+    std::process::exit(outcome.exit_code());
+}
+
+/// Forced exit for an incomplete outcome when no report emit
+/// precedes it: arm the single watchdog for one absolute
+/// deadline, best-effort flush stdout within it, and exit with
+/// the outcome's code WITHOUT unwinding — unwinding would drop
+/// the Tokio runtime and engine handles, either of which can
+/// wait without bound on the very cleanup/worker that already
+/// missed its deadline. Callers invoke this only for an
+/// incomplete outcome; after [`emit_shutdown_report`] it is
+/// unreachable (that path already exited under its watchdog).
+pub fn exit_for_incomplete_shutdown(outcome: ShutdownOutcome) -> ! {
+    debug_assert!(!outcome.complete());
+    let deadline = Instant::now() + SHUTDOWN_REPORT_GRACE;
+    if arm_forced_exit_watchdog_at(outcome, deadline) {
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+    }
+    std::process::exit(outcome.exit_code());
+}
+
+/// Best-effort structured log on a detached writer thread. The
+/// shutdown driver must never block inside `println!` — a full
+/// stdout pipe would otherwise stall it before the interrupt
+/// boundary and async cancellation would never be requested
+/// (pre-armed interrupt reaches only synchronous JS). The same
+/// applies to the startup `ready` line, which is emitted after
+/// the signal thread is registered: a blocking write there would
+/// stall the main future before it ever reaches `serve`, so the
+/// published shutdown plan would never be acted on and no
+/// watchdog would exist yet. Spawn failure drops the line;
+/// logging never gates startup or shutdown.
+pub fn log_json_detached(value: serde_json::Value) {
+    spawn_detached(move || println!("{value}"));
+}
+
+/// Run `f` on a detached thread; returns immediately whether or
+/// not the spawn succeeded. A blocked `f` (e.g. stdout write to
+/// an undrained pipe) cannot stall the caller.
+fn spawn_detached<F>(f: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("velqu-detached-log".into())
+        .spawn(f)
+        .is_ok()
+}
+
+/// Block SIGTERM/SIGINT in the calling thread. `run` calls this
+/// before creating the Tokio runtime or any worker, so every
+/// thread spawned afterwards inherits the blocked mask and the
+/// signals can only be consumed by the dedicated `sigwait`
+/// thread below — never by a Tokio task (a starved pool would
+/// never schedule it, and the watchdog would never arm) and
+/// never by the default disposition (undrained kill). A signal
+/// arriving during startup stays pending and is consumed as
+/// soon as the signal thread waits.
+#[cfg(unix)]
+pub fn block_shutdown_signals() {
+    // SAFETY: sigset_t is plain data; pthread_sigmask with a
+    // valid set and null oldset is thread-safe.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        assert_eq!(rc, 0, "pthread_sigmask(SIG_BLOCK) failed: {rc}");
+    }
+}
+
+/// Spawn the dedicated OS signal thread: `sigwait` for
+/// SIGTERM/SIGINT (blocked everywhere by
+/// [`block_shutdown_signals`]), then run `on_signal` on that
+/// thread. Independent of the Tokio pool by construction — a
+/// fully starved runtime cannot delay signal handling or the
+/// watchdog arming `on_signal` performs first. Returns `false`
+/// if the thread could not spawn; the caller must fail startup
+/// rather than serve with no bounded-shutdown path.
+#[cfg(unix)]
+pub fn spawn_shutdown_signal_thread<F>(on_signal: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("velqu-signal".into())
+        .spawn(move || {
+            // SAFETY: same sigset construction as
+            // block_shutdown_signals; sigwait on blocked signals
+            // is the documented synchronous consumption path.
+            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::sigaddset(&mut set, libc::SIGINT);
+            }
+            let mut sig: libc::c_int = 0;
+            let rc = unsafe { libc::sigwait(&set, &mut sig) };
+            if rc == 0 {
+                on_signal();
+            }
+        })
+        .is_ok()
+}
+
+/// Startup rejection when the signal thread could not spawn
+/// (Astra/Dot P2): SIGTERM/SIGINT are already blocked and no
+/// consumer or watchdog exists, so this path must reach exit
+/// `2` without ever blocking. It therefore performs NO stderr
+/// I/O at all: a synchronous write can stall permanently on a
+/// full undrained pipe, and `O_NONBLOCK` does not make writes
+/// to a regular file (e.g. a log on stalled network-backed
+/// storage) nonblocking — nor is mutating fd 2's flags safe,
+/// since they live on the shared open-file description. No
+/// detached writer either: thread spawn is exactly what just
+/// failed. Exit `2` is the only signal; the supervisor logs
+/// the rejection.
+#[cfg(unix)]
+pub fn reject_startup_without_signal_thread() -> i32 {
+    2
+}
+
 /// Run the server to completion; returns the process exit code.
 #[allow(clippy::needless_return)]
 pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
+    // Block shutdown signals before ANY thread (Tokio workers,
+    // engine workers) exists, so they all inherit the mask and
+    // only the dedicated sigwait thread consumes SIGTERM/SIGINT.
+    #[cfg(unix)]
+    block_shutdown_signals();
+    // Spawn that sigwait thread NOW, before pack load / bundle
+    // load / listen (Astra P2): blocking the signals first but
+    // only creating the consumer after startup stages meant a
+    // startup that hung in those stages neither responded to
+    // SIGTERM nor had a watchdog — the signal stayed pending
+    // forever. The handler therefore runs against shared slots
+    // filled in as startup progresses: it always arms the
+    // watchdog first, flips the lock-free drain gate, and
+    // publishes the plan + host force deadline; the health
+    // slot (coordinator fence/interrupt/begin_drain) is applied
+    // by whichever side observes the other — the handler if
+    // health already exists, startup itself when it creates
+    // health after an early signal. Both paths are idempotent
+    // for the same plan, so a race applying it twice is safe.
+    // A signal during startup thus bounds the process at
+    // force + cleanup budget even if startup never completes;
+    // if startup does complete, serve starts already draining
+    // under the published plan.
+    let drain_config = q_capabilities::DrainConfig::default();
+    let (plan_tx, plan_rx) = tokio::sync::watch::channel(None::<q_capabilities::ShutdownPlan>);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None::<Instant>);
+    let drain_gate = Arc::new(q_capabilities::DrainGate::new());
+    let early_plan: Arc<std::sync::OnceLock<q_capabilities::ShutdownPlan>> =
+        Arc::new(std::sync::OnceLock::new());
+    let health_slot: Arc<std::sync::Mutex<Option<Arc<serve::MultiEngineHealth>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let on_signal = {
+        let sig_plan_tx = plan_tx.clone();
+        let sig_tx = shutdown_tx.clone();
+        let sig_drain_gate = Arc::clone(&drain_gate);
+        let sig_early_plan = Arc::clone(&early_plan);
+        let sig_health_slot = Arc::clone(&health_slot);
+        move || {
+            let plan = q_capabilities::ShutdownPlan::start_now(drain_config);
+            // Arm the process watchdog FIRST, before any lock:
+            // begin_drain takes the coordinator mutex, which a
+            // stuck cleanup path may hold — the watchdog must
+            // already exist before this thread can block on it.
+            // If every Tokio worker then sticks before the force
+            // boundary, the host abort timer and reap cap never
+            // run, but this OS thread still exits the process
+            // incomplete at the total cleanup bound. Normal
+            // completion exits first. Fail closed if the
+            // watchdog could not spawn: no watchdog, no bounded
+            // shutdown — exit incomplete now instead of hanging
+            // past every stated bound.
+            enforce_shutdown_watchdog(arm_shutdown_watchdog(plan), |code| std::process::exit(code));
+            // Record the plan before reading the health slot:
+            // startup stores health first and only then checks
+            // this slot, so one of the two sides always applies
+            // the plan to health (both applying is idempotent).
+            let _ = sig_early_plan.set(plan);
+            let health = sig_health_slot.lock().unwrap().clone();
+            if let Some(health) = &health {
+                // Publish the plan into the coordinator fence
+                // (lock-free) BEFORE the gate flip and host
+                // publication: a latch/settle winning the
+                // coordinator mutex after the force deadline,
+                // before begin_drain below linearizes, must
+                // still force-settle at this plan's deadlines.
+                health.publish_shutdown_plan(plan);
+            }
+            // Flip the lock-free drain gate: admission refuses
+            // new work from this instant without taking any
+            // mutex. Then publish the plan + host force
+            // deadline BEFORE `begin_drain` takes the
+            // coordinator mutex: a contended coordinator lock
+            // must not delay the host cutoff.
+            sig_drain_gate.begin();
+            if let Some(health) = &health {
+                // Pre-arm the worker interrupt deadline NOW:
+                // synchronous JS is interrupted at T+drain even
+                // if the shutdown driver task is not scheduled
+                // until after the force boundary.
+                health.request_worker_interrupt(plan.interrupt_at());
+            }
+            let _ = sig_plan_tx.send(Some(plan));
+            let _ = sig_tx.send(Some(plan.force_at()));
+            if let Some(health) = &health {
+                // Linearize coordinator drain from the same plan
+                // instant. This may wait on the coordinator
+                // mutex; the watchdog, gate, interrupt, and
+                // host deadline above already bound the process
+                // meanwhile.
+                health.begin_drain(plan);
+            }
+            // Health absent (signal during startup): startup
+            // applies fence/interrupt/begin_drain from
+            // `early_plan` when it creates health, and serve
+            // starts under the already-published plan; the
+            // watchdog bounds the process if startup hangs.
+        }
+    };
+    #[cfg(unix)]
+    if !spawn_shutdown_signal_thread(on_signal) {
+        // Exit 2 with no stderr I/O (Astra/Dot P2): signals
+        // are blocked with no consumer/watchdog, so any write
+        // here could stall startup forever.
+        return reject_startup_without_signal_thread();
+    }
     let t0 = Instant::now();
     let mut stages: Vec<(String, f64)> = Vec::new();
 
@@ -227,7 +658,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         .build()
         .expect("tokio runtime");
 
-    rt.block_on(async move {
+    let code = rt.block_on(async move {
         // ---- stage: engine.spawn + bundle.load (one QuickJS worker)
         let t = Instant::now();
         let mapper = source_map::mapper_for(&pack);
@@ -421,24 +852,33 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         stages.push(("listen".into(), t.elapsed().as_secs_f64() * 1000.0));
 
         let host = HttpHost::new(limits);
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-
-        // SIGTERM/SIGINT → graceful shutdown (RUN-008)
-        let sig_tx = shutdown_tx.clone();
-        tokio::spawn(async move {
-            #[cfg(unix)]
-            {
-                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("SIGTERM handler");
-                let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                    .expect("SIGINT handler");
-                tokio::select! {
-                    _ = term.recv() => {}
-                    _ = int.recv() => {}
-                }
-            }
-            let _ = sig_tx.send(true);
-        });
+        // Spec B3: ONE trusted shutdown plan, captured by the
+        // signal thread spawned at the top of `run()` (before
+        // pack/bundle load) and published through the shared
+        // slots above; coordinator deadlines, the T+drain
+        // interrupt, the host hard abort deadline, and the
+        // final drain poll all derive from that one instant.
+        let health = Arc::new(serve::MultiEngineHealth::with_drain_config(
+            engines.iter().map(|e| e.health()).collect(),
+            // Aggregate physical bound: per-engine slot capacity x fleet.
+            (limits.max_queue.max(1) as u64).saturating_mul(startup_workers.max(1) as u64),
+            drain_config,
+        ));
+        // Publish health to the signal handler, THEN check for
+        // a plan captured during startup (the handler records
+        // the plan before reading the slot, so one side always
+        // applies it; both applying is idempotent). An early
+        // signal means serve starts already draining: fence +
+        // interrupt + coordinator drain linearize here, before
+        // the ready line and before any admission.
+        *health_slot.lock().unwrap() = Some(Arc::clone(&health));
+        if let Some(plan) = early_plan.get() {
+            health.publish_shutdown_plan(*plan);
+            health.request_worker_interrupt(plan.interrupt_at());
+            health.begin_drain(*plan);
+        }
+        #[cfg(not(unix))]
+        tokio::spawn(async move { on_signal() });
 
         let mode = match source {
             PackSource::Path(_) => "shared",
@@ -470,13 +910,13 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 .collect::<Vec<_>>(),
             "bundleEvalMs": load_stats.eval_ms,
         });
-        println!("{startup_line}");
+        // Detached, never a blocking println!: the signal thread is
+        // already registered above, so an undrained stdout pipe
+        // must not stall this future before it reaches serve() —
+        // the shutdown plan would be published but never acted
+        // on, with no watchdog armed yet.
+        log_json_detached(startup_line);
 
-        let health = serve::MultiEngineHealth::new(
-            engines.iter().map(|e| e.health()).collect(),
-            // Aggregate physical bound: per-engine slot capacity x fleet.
-            (limits.max_queue.max(1) as u64).saturating_mul(startup_workers.max(1) as u64),
-        );
         // Dense schema vector indexed by SchemaId (verification guarantees the
         // manifest is dense and complete whenever the pack carries schemas)
         let schema_vector: Vec<q_schema_runtime::SchemaIr> =
@@ -552,8 +992,8 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // M3-007-A + #1423: fleet size passed to invocation ownership
             // so each invocation binds to its owning worker index.
             ownership: q_capabilities::InvocationOwnership::with_workers(startup_workers, 65_536),
-            // M3-007-B: starts Serving; flipped once by the signal task below.
-            drain_gate: q_capabilities::DrainGate::new(),
+            // M3-007-B: starts Serving; flipped once by the signal thread below.
+            drain_gate,
             // M3-008-C: per-reason load-shed counters, rendered in the
             // shutdown report.
             load_shed: q_capabilities::LoadShedCounters::new(),
@@ -569,64 +1009,226 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 .unwrap_or(serve::MetricsMode::Off),
         });
         let handler = serve::make_handler(Arc::clone(&state));
-        // M3-007-B: the drain gate flips the INSTANT the shutdown signal
-        // fires — new admissions are refused from that moment (the accept
-        // loop also stops, but established keep-alive connections keep
-        // being served, and every request they carry re-checks the gate).
-        let mut drain_rx = shutdown_rx.clone();
+        // Spec B3 shutdown driver: the single task that walks the
+        // trusted plan's boundaries. At T (signal) the signal
+        // thread flips the DrainGate and publishes the plan/host
+        // deadline before taking the coordinator mutex, then
+        // latches coordinator drain from the plan instant; a
+        // request sampling `draining` in between refuses via the
+        // drain-signalled flag and cannot start the coordinator
+        // clock itself. New admissions are refused from the gate
+        // flip (the accept loop also stops, but
+        // established keep-alive connections keep being served, and
+        // every request they carry re-checks the gate). At
+        // T+drain (default T+10s) it arms the coordinator interrupt
+        // phase under the coordinator mutex, requests worker
+        // interruption lock-free (synchronous JS), and cancels
+        // async-pending invocations through ownership. At
+        // T+drain+interrupt (default T+12s) it force-settles
+        // logically under the coordinator mutex; the host hard-
+        // aborts straggler connections at the same instant.
+        // Physical units stay charged until worker terminal ack —
+        // the driver never acknowledges on a worker's behalf.
+        let mut drain_plan_rx = plan_rx.clone();
         let drain_state = Arc::clone(&state);
         tokio::spawn(async move {
-            let _ = drain_rx.changed().await;
-            if *drain_rx.borrow() && drain_state.drain_gate.begin() {
-                // Packet 2 Phase 2 (Astra P1): latch draining into
-                // the admission coordinator at the same instant, so
-                // admit/start revalidation and fleet readiness
-                // observe the drain immediately.
-                drain_state.health.begin_drain();
+            let plan = loop {
+                if let Some(plan) = *drain_plan_rx.borrow() {
+                    break plan;
+                }
+                if drain_plan_rx.changed().await.is_err() {
+                    return;
+                }
+            };
+            // Idempotent: the signal thread already linearized
+            // drain before notifying the host; this driver only
+            // walks the plan boundaries and logs drain.begin once.
+            drain_state.health.begin_drain(plan);
+            {
+                drain_state.drain_gate.begin();
                 let ownership = drain_state.ownership.stats();
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "level": "info",
-                        "event": "drain.begin",
-                        "pending": ownership.pending,
-                    })
-                );
+                log_json_detached(serde_json::json!({
+                    "level": "info",
+                    "event": "drain.begin",
+                    "pending": ownership.pending,
+                }));
                 // BETA-006-B: bounded worker operations status at drain
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "level": "info",
-                        "event": "ops.worker.status",
-                        "status": serve::worker_ops_status(&drain_state),
-                    })
-                );
+                log_json_detached(serde_json::json!({
+                    "level": "info",
+                    "event": "ops.worker.status",
+                    "status": serve::worker_ops_status(&drain_state),
+                }));
             }
+            // Interrupt boundary (default T+10s).
+            tokio::time::sleep_until(tokio::time::Instant::from_std(plan.interrupt_at())).await;
+            // Arm + mark under the coordinator mutex first, so a
+            // settlement racing the interrupt request counts
+            // aborted, never completed.
+            let armed = drain_state.health.poll_drain();
+            if armed.logical_pending == 0 && drain_state.ownership.snapshot().is_empty() {
+                // Everything settled inside the drain window and no
+                // ownership binding is still live: no interruption
+                // to request, nothing to force. Logical settlement
+                // alone is not enough to skip: a driver scheduled
+                // late (past the force boundary) can observe
+                // logical_pending == 0 from force-settlement while
+                // physical work is still stuck under a live
+                // ownership binding — that work still gets its
+                // interrupt/cancel below. (Completed work merely
+                // awaiting its physical ack has no live binding and
+                // is not interrupted.)
+                return;
+            }
+            // Synchronous JS: lock-free atomic interrupt deadline,
+            // reaches a stuck handler the message queue cannot.
+            drain_state
+                .health
+                .request_worker_interrupt(plan.interrupt_at());
+            // Async-pending work: cancel through ownership. Never
+            // block on an engine mutex — try_lock, retrying missed
+            // cancels until the force boundary. Delivery is claimed
+            // exactly once per invocation (ownership claim gate
+            // shared with the connection-drop guard and the
+            // outer-timeout notify): claim only once the engine
+            // lock is held, so a missed lock never consumes the
+            // claim, and an already-claimed invocation is not
+            // re-cancelled when its guard later drops.
+            let mut missed: Vec<(u64, usize)> = Vec::new();
+            let mut cancel_requested: u64 = 0;
+            for (id, worker) in drain_state.ownership.snapshot() {
+                match drain_state.engines.get(worker) {
+                    Some(engine) => match engine.try_lock() {
+                        Ok(mut eng) => {
+                            // Claim+publish indivisible (Dot P2):
+                            // no claimed-but-unpublished window.
+                            if drain_state
+                                .ownership
+                                .claim_cancel_on_and_publish(id, worker, || eng.cancel(id))
+                            {
+                                cancel_requested += 1;
+                            }
+                        }
+                        Err(_) => missed.push((id, worker)),
+                    },
+                    None => missed.push((id, worker)),
+                }
+            }
+            while !missed.is_empty() && Instant::now() < plan.force_at() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                missed.retain(|(id, worker)| {
+                    match drain_state
+                        .engines
+                        .get(*worker)
+                        .and_then(|engine| engine.try_lock().ok())
+                    {
+                        Some(mut eng) => {
+                            if drain_state.ownership.claim_cancel_on_and_publish(
+                                *id,
+                                *worker,
+                                || eng.cancel(*id),
+                            ) {
+                                cancel_requested += 1;
+                            }
+                            false
+                        }
+                        None => true,
+                    }
+                });
+            }
+            log_json_detached(serde_json::json!({
+                "level": "info",
+                "event": "drain.interrupt",
+                "phase": armed.phase.as_str(),
+                "logicalPending": armed.logical_pending,
+                "stuckGenerations": armed.stuck_generations,
+                "cancelRequested": cancel_requested,
+                "cancelMissed": missed.len(),
+            }));
+            // Force boundary (default T+12s): expiry under the
+            // coordinator mutex; host aborts connections at the
+            // same instant from the same plan.
+            tokio::time::sleep_until(tokio::time::Instant::from_std(plan.force_at())).await;
+            let forced = drain_state.health.poll_drain();
+            log_json_detached(serde_json::json!({
+                "level": "info",
+                "event": "drain.force",
+                "phase": forced.phase.as_str(),
+                "logicalPending": forced.logical_pending,
+                "physicalLive": forced.physical_live,
+                "aborted": forced.aborted,
+            }));
         });
-        // M3-007-C: in-flight connections are ALLOWED to complete — the
-        // host awaits them, bounded by the same ADR-0031 shutdown budget
-        // used for every other quiescence step.
+        // M3-007-C + Packet 2 Phase 3 (spec B3): in-flight
+        // connections are ALLOWED to complete within the bounded
+        // drain window (default 10s) + interrupt budget
+        // (default 2s); stragglers are then hard-aborted at the
+        // plan's force instant and force-settled logically in the
+        // coordinator. Operators must keep drain + interrupt +
+        // cleanup inside the external supervisor's termination
+        // grace. The fetch-pool quiescence below keeps its own
+        // 5s bound.
         let serve_drain = host
             .serve(
                 listener,
                 handler,
                 shutdown_rx,
-                std::time::Duration::from_millis(q_capabilities::SHUTDOWN_BUDGET_MS),
+                std::time::Duration::from_millis(drain_config.total_ms()),
             )
             .await;
-        let (drain_completed, drain_reaped, mut drain_aborted) = match serve_drain {
-            Ok(d) => (d.completed, d.reaped_while_serving, d.aborted),
-            Err(_) => (0, 0, 0),
+        // Connection cleanup is its own fact: a reap-cap timeout
+        // leaves detached cleanup on this Tokio runtime even when
+        // every engine exits cleanly, so it must reach the shutdown
+        // outcome below. A serve error means cleanup state is
+        // unknown — fail closed as incomplete, never as complete.
+        let (
+            drain_completed,
+            drain_reaped,
+            drain_aborted,
+            connection_cleanup_complete,
+            connection_cleanup_unfinished,
+            connection_cleanup_failed,
+        ) = match serve_drain {
+            Ok(d) => (
+                d.completed,
+                d.reaped_while_serving,
+                d.aborted,
+                d.reap_complete,
+                d.reap_unfinished,
+                d.reap_failed,
+            ),
+            Err(_) => (0, 0, 0, false, 0, 0),
         };
         // M3-007-D: defensive ownership sweep. Every aborted connection's
         // CancelOnDrop guard already settled its binding during the
         // abort; anything still live here would be a leaked cancel path.
-        // Settle it and count it as a forced abort — the report never
-        // hides an invocation and never shows a phantom orphan.
+        // Settle it and count it SEPARATELY as swept invocations:
+        // `drain.aborted` counts aborted CONNECTIONS, and adding
+        // invocation bindings into it mixes units and can
+        // double-count one straggler (connection + its invocation).
+        // The report never hides an invocation and never shows a
+        // phantom orphan.
+        let mut swept_invocations: u64 = 0;
         for (id, _worker) in state.ownership.snapshot() {
             state.ownership.settle(id);
-            drain_aborted += 1;
+            swept_invocations += 1;
         }
+        // Phase 3: final coordinator poll. If work is still
+        // logically pending (stuck handler whose connection is
+        // gone but whose worker has not acked), wait until the
+        // plan's force instant before polling — the final poll
+        // can never run before the coordinator deadline, because
+        // both derive from the one trusted plan instant. Settled
+        // drains do not wait. Physical units stay charged until
+        // their worker ack.
+        if state.health.drain_snapshot().logical_pending > 0 {
+            if let Some(plan) = *plan_rx.borrow() {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(plan.force_at())).await;
+            }
+        }
+        // Force-settle at the plan boundary before teardown; the
+        // REPORTED drain facts are re-polled after teardown (see
+        // snapshotBoundary), so this snapshot is not emitted.
+        let _pre_teardown_drain = state.health.poll_drain();
 
         // M28-009-C: quiescence includes the outbound pool. Drain the
         // shared fetch pool within the shutdown budget (ADR-0031
@@ -638,19 +1240,68 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             .await
             .is_ok();
 
-        // deterministic engine teardown after connections drain
+        // Engine teardown after connections drain — BOUNDED
+        // independently of logical settlement (spec B3): taking
+        // each engine mutex and joining its worker used to wait
+        // without any deadline, so a worker stuck in
+        // non-cooperative host work kept the process and the
+        // shutdown report waiting indefinitely even though serve()
+        // returned and logical settlement finished. Now the whole
+        // teardown (mutex acquisition + worker join, fleet-wide)
+        // shares one deadline; a worker not exited by then is
+        // reported explicitly as incomplete teardown below, its
+        // thread is detached (never re-joined by Drop), and its
+        // physical charge is NOT released early. Logical timeout
+        // is never equated with worker exit.
         {
+            const ENGINE_TEARDOWN_BUDGET: std::time::Duration =
+                std::time::Duration::from_secs(2);
+            let teardown_deadline = Instant::now() + ENGINE_TEARDOWN_BUDGET;
+            let mut incomplete_workers: Vec<usize> = Vec::new();
             let mut combined_stats = q_engine::EngineStats::default();
-            for eng in &state.engines {
-                let mut e = eng.lock().unwrap();
-                e.shutdown();
+            for (worker_idx, eng) in state.engines.iter().enumerate() {
+                // Bounded mutex acquisition: try_lock until the
+                // shared teardown deadline, never lock() unbounded.
+                let mut guard = None;
+                loop {
+                    match eng.try_lock() {
+                        Ok(g) => {
+                            guard = Some(g);
+                            break;
+                        }
+                        Err(std::sync::TryLockError::Poisoned(p)) => {
+                            guard = Some(p.into_inner());
+                            break;
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            if Instant::now() >= teardown_deadline {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }
+                }
+                let Some(mut e) = guard else {
+                    // Mutex still contended at the deadline: this
+                    // worker's teardown is incomplete. Its stats
+                    // are not snapshotted (no happens-before edge);
+                    // the report says so via incompleteWorkers.
+                    incomplete_workers.push(worker_idx);
+                    continue;
+                };
+                if !e.shutdown_bounded(teardown_deadline) {
+                    incomplete_workers.push(worker_idx);
+                }
                 // #1423 review hardening: stats are snapshotted AFTER
                 // shutdown — WorkerShared counters are plain atomics
-                // (readable without the worker thread), and the join in
-                // shutdown() gives the happens-before edge, so the report
+                // (readable without the worker thread), and the join
+                // gives the happens-before edge, so the report
                 // includes the shutdown-induced updates (cancellations,
                 // task aborts, defers dropped at shutdown) that a
-                // pre-shutdown snapshot would miss.
+                // pre-shutdown snapshot would miss. For an incomplete
+                // (detached) worker there is no join edge: its
+                // snapshot is best-effort atomics at the deadline,
+                // and engineTeardown.incompleteWorkers says so.
                 let s = e.stats();
                 combined_stats.invocations += s.invocations;
                 combined_stats.policy_calls += s.policy_calls;
@@ -692,8 +1343,34 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // (no orphan invocation); registered/settled expose whether
             // every admission reached a terminal transition.
             let ownership = state.ownership.stats();
+            let teardown_complete = incomplete_workers.is_empty();
+            // Sampling boundary for the coordinator drain facts in
+            // the report below: re-poll AFTER engine teardown, so
+            // physicalLive / stuckGenerations / logicalPending
+            // reflect worker acks that landed during teardown
+            // instead of the pre-teardown snapshot. The report
+            // names this boundary explicitly
+            // (`drain.snapshotBoundary`); `shutdown.complete`
+            // never presents pre-teardown numbers as final.
+            let report_drain = state.health.poll_drain();
+            let integrity_latch = state.health.integrity_latch();
+            // Bounded shutdown covers EVERY incomplete kind:
+            // logical settlement, engine teardown, and connection
+            // cleanup are separate facts, and any one unfinished
+            // forces the bounded exit below (runtime drop could
+            // otherwise wait on a blocked cleanup worker even with
+            // every engine exited). Logical pending is part of the
+            // exit-0 predicate directly, not inferred from the
+            // other facts.
+            let outcome = ShutdownOutcome {
+                logical_pending: report_drain.logical_pending,
+                engine_complete: teardown_complete,
+                connection_cleanup_complete,
+                connection_cleanup_unfinished,
+                connection_cleanup_failed,
+            };
             let done = serde_json::json!({
-                "level": "info",
+                "level": if outcome.complete() { "info" } else { "warn" },
                 "event": "shutdown.complete",
                 "stats": combined_stats,
                 "stageMetrics": state.metrics.snapshot(),
@@ -715,18 +1392,90 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                     "completed": drain_completed,
                     "aborted": drain_aborted,
                     "reapedWhileServing": drain_reaped,
+                    // Invocation bindings settled by the defensive
+                    // sweep — a different unit from aborted
+                    // connections above, never added into it.
+                    "sweptInvocations": swept_invocations,
+                    // Packet 2 Phase 3 coordinator accounting:
+                    // logical settlement vs physical charge are
+                    // separate facts (spec B3).
+                    "snapshotBoundary": "after-engine-teardown",
+                    "coordinatorPhase": report_drain.phase.as_str(),
+                    "logicalPending": report_drain.logical_pending,
+                    "physicalLive": report_drain.physical_live,
+                    "coordinatorCompleted": report_drain.completed,
+                    "coordinatorAborted": report_drain.aborted,
+                    "stuckGenerations": report_drain.stuck_generations,
                 },
+                "sharedIntegrity": integrity_latch.as_ref().map(|latch| serde_json::json!({
+                    "epoch": latch.epoch,
+                    "causes": latch.causes.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                    "causeGenerations": latch.cause_generations.iter().map(|c| serde_json::json!({
+                        "scope": c.scope.as_str(),
+                        "generation": c.generation,
+                    })).collect::<Vec<_>>(),
+                    "evidence": latch.evidence,
+                    "affectedUnpublished": latch.affected_unpublished,
+                    "queuedSettled": latch.queued_settled,
+                })),
                 // M3-008-C: refusals by their closed-set load-shed kind.
                 "loadShed": state.load_shed.snapshot(),
                 "fetchPool": {
                     "initialized": fetch_pool.is_initialized(),
                     "drained": fetch_pool_drained,
                 },
+                // Spec B3 bounded teardown: complete only if every
+                // worker thread actually exited by the teardown
+                // deadline. incompleteWorkers lists workers still
+                // running (detached) or whose engine mutex stayed
+                // contended — explicit incomplete state, never
+                // silently equated with logical settlement, and
+                // their physical charge stays on the books above.
+                "engineTeardown": {
+                    "complete": teardown_complete,
+                    "incompleteWorkers": incomplete_workers,
+                },
+                // Connection cleanup, separate from logical
+                // settlement and engine exit: complete only when
+                // every aborted connection task was joined before
+                // the HTTP reap cap.
+                "connectionCleanup": {
+                    "complete": connection_cleanup_complete,
+                    "unfinished": connection_cleanup_unfinished,
+                    "failed": connection_cleanup_failed,
+                },
+                // Operator exit contract: exitCode 0 only when
+                // shutdown is complete; EXIT_SHUTDOWN_INCOMPLETE
+                // (4) when bounded-but-incomplete, so a supervisor
+                // never reads a forced exit as graceful success.
+                "shutdownOutcome": {
+                    "complete": outcome.complete(),
+                    "logicalPending": outcome.logical_pending,
+                    "exitCode": outcome.exit_code(),
+                },
             });
-            println!("{done}");
+            // Bounded emit for every outcome from one absolute
+            // report deadline: blocked stdout cannot delay exit.
+            // For ANY incomplete kind (logical pending, detached
+            // engine worker / contended engine mutex whose Drop
+            // would join unbounded, connection cleanup blocked on
+            // a Tokio worker) emit arms the single forced-exit
+            // watchdog before writing and exits with
+            // EXIT_SHUTDOWN_INCOMPLETE instead of unwinding into
+            // runtime/engine Drop — it never returns here. Only a
+            // complete outcome returns, to the bounded runtime
+            // shutdown below.
+            emit_shutdown_report(&done.to_string(), outcome);
         }
         0
-    })
+    });
+    // Bounded runtime shutdown even on the complete path: leftover
+    // spawned tasks (signal/drain drivers) get a short grace, then
+    // the runtime is dropped forcibly — process exit never waits
+    // without bound on runtime teardown. (The incomplete path
+    // never reaches here; it exits forcibly after its report.)
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    code
 }
 
 /// ADR-0045: derive a route's context construction plan from compiled
@@ -771,5 +1520,61 @@ fn context_plan_for(
         q_engine::ContextPlan::ValidatedParamsOnly
     } else {
         q_engine::ContextPlan::ValidatedFields
+    }
+}
+
+#[cfg(test)]
+mod detached_log_tests {
+    use super::spawn_detached;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn blocked_detached_log_does_not_stall_caller() {
+        // Shutdown driver logging: a writer blocked on an
+        // undrained stdout pipe must not delay the caller past
+        // the interrupt boundary.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let t0 = Instant::now();
+        assert!(spawn_detached(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn shutdown_watchdog_deadline_is_force_plus_cleanup_budget() {
+        // The pre-armed watchdog must cover every bounded stage
+        // after the force instant (reap 1s + fetch drain 5s +
+        // teardown 2s + report 2s + runtime shutdown 2s + slack)
+        // and no more: firing earlier could kill a shutdown that
+        // would still complete legitimately.
+        let config = q_capabilities::DrainConfig::new(10_000, 2_000);
+        let plan = q_capabilities::ShutdownPlan::new(Instant::now(), config);
+        assert_eq!(
+            super::shutdown_watchdog_deadline(plan),
+            plan.force_at() + super::SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE
+        );
+        assert_eq!(
+            super::SHUTDOWN_CLEANUP_BUDGET_AFTER_FORCE,
+            Duration::from_secs(13)
+        );
+    }
+
+    #[test]
+    fn unarmed_shutdown_watchdog_exits_incomplete_immediately() {
+        // Astra P2: spawn failure (thread quota exhausted) must
+        // fail closed with exit 4, never proceed best-effort
+        // without the only starvation-proof shutdown bound.
+        let mut exited = None;
+        super::enforce_shutdown_watchdog(false, |code| exited = Some(code));
+        assert_eq!(exited, Some(super::EXIT_SHUTDOWN_INCOMPLETE));
+        let mut exited = None;
+        super::enforce_shutdown_watchdog(true, |code| exited = Some(code));
+        assert_eq!(exited, None, "armed watchdog proceeds with drain");
     }
 }

@@ -1749,6 +1749,42 @@ async fn cancellation_before_completion() {
 }
 
 #[tokio::test]
+async fn cancel_before_invoke_refuses_dispatch_at_worker() {
+    // Dot P2 deterministic ordering: Cancel is enqueued (and
+    // processed) before the Invoke for the same id — the exact
+    // admission->enqueue window the shutdown driver can hit.
+    // The worker must remember the cancellation and refuse the
+    // later Invoke instead of running it un-cancellable.
+    let mut eng = engine();
+    load_default(&mut eng).unwrap();
+    let before = eng.stats();
+    eng.cancel(77);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    eng.invoke(spec(77, "js.text", &[200], 10_000), tx);
+    // Refused: reply dropped (host channel-closed signal), no
+    // handler execution.
+    let closed = tokio::time::timeout(Duration::from_secs(5), rx).await;
+    assert!(
+        matches!(closed, Ok(Err(_))),
+        "pre-cancelled invoke must be refused, got {closed:?}"
+    );
+    let after = eng.stats();
+    assert_eq!(
+        after.handler_calls, before.handler_calls,
+        "handler must not run for a pre-cancelled invocation"
+    );
+    assert_eq!(
+        after.cancelled_invocations,
+        before.cancelled_invocations + 1,
+        "refusal counts as the cancelled invocation"
+    );
+    // A fresh id still dispatches normally afterwards.
+    let out = run(&mut eng, spec(78, "js.text", &[200], 10_000)).await;
+    assert!(matches!(out, Outcome::Response { .. }), "got {out:?}");
+    eng.shutdown();
+}
+
+#[tokio::test]
 async fn deadline_timeout_interrupts_and_replies() {
     let mut eng = engine();
     load_default(&mut eng).unwrap();
@@ -1762,6 +1798,115 @@ async fn deadline_timeout_interrupts_and_replies() {
     let out = run(&mut eng, spec(11, "js.text", &[200], 1000)).await;
     assert!(matches!(out, Outcome::Response { .. }));
     eng.shutdown();
+}
+
+#[tokio::test]
+async fn external_interrupt_request_kills_stuck_sync_handler() {
+    // Bounded shutdown (spec B3): at the drain-window boundary the
+    // runtime requests worker interruption lock-free. A handler
+    // stuck in synchronous JS with a far-away invocation deadline
+    // (60s) must be interrupted by that request — the worker
+    // message queue cannot reach it — and reply Timeout promptly.
+    let mut eng = engine();
+    load_default(&mut eng).unwrap();
+    let health = eng.health();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    eng.invoke(spec(900, "loop.infinite", &[200], 60_000), tx);
+    // Let the handler enter the loop, then request interruption
+    // (the shutdown driver's T+drain action).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let requested_at = Instant::now();
+    health.request_interrupt(requested_at);
+    let out = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("interrupt request must settle the stuck handler")
+        .expect("reply channel open");
+    assert!(
+        matches!(out, Outcome::Timeout),
+        "externally interrupted loop must reply Timeout, got {out:?}"
+    );
+    assert!(
+        requested_at.elapsed() < Duration::from_secs(5),
+        "interruption must be prompt, not the 60s invocation deadline"
+    );
+    eng.shutdown();
+}
+
+#[tokio::test]
+async fn prearmed_future_interrupt_fires_at_deadline_not_before() {
+    // Bounded shutdown pre-arms the interrupt deadline at signal
+    // time (T+drain) so a late-scheduled driver cannot miss it.
+    // The future deadline must not kill in-flight synchronous JS
+    // early, and must still fire at the boundary.
+    let mut eng = engine();
+    load_default(&mut eng).unwrap();
+    let health = eng.health();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    eng.invoke(spec(901, "loop.infinite", &[200], 60_000), tx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let armed_at = Instant::now();
+    health.request_interrupt(armed_at + Duration::from_millis(400));
+    let out = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("pre-armed interrupt must settle the stuck handler")
+        .expect("reply channel open");
+    assert!(
+        matches!(out, Outcome::Timeout),
+        "pre-armed interrupted loop must reply Timeout, got {out:?}"
+    );
+    // Bound to the actual armed deadline (400ms), with only
+    // timer-granularity slack: an interrupt firing materially
+    // early must fail this test, not pass under a loose bound.
+    assert!(
+        armed_at.elapsed() >= Duration::from_millis(390),
+        "future interrupt deadline must not fire early: {:?}",
+        armed_at.elapsed()
+    );
+    eng.shutdown();
+}
+
+/// Spec B3 bounded teardown: a worker stuck in non-cooperative
+/// synchronous JS (no interrupt armed) must not make teardown wait
+/// without bound. shutdown_bounded returns false at its deadline,
+/// stays false on a later call (a detach never upgrades to
+/// success), and Drop afterwards does not re-join. A healthy
+/// engine reports true.
+#[tokio::test]
+async fn shutdown_bounded_detaches_stuck_worker_and_reports_incomplete() {
+    // Healthy engine: bounded teardown completes.
+    let mut healthy = engine();
+    load_default(&mut healthy).unwrap();
+    assert!(
+        healthy.shutdown_bounded(Instant::now() + Duration::from_secs(5)),
+        "healthy worker exits within the teardown deadline"
+    );
+
+    let mut eng = engine();
+    load_default(&mut eng).unwrap();
+    let health = eng.health();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    eng.invoke(spec(902, "loop.infinite", &[200], 60_000), tx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let started = Instant::now();
+    let complete = eng.shutdown_bounded(started + Duration::from_millis(300));
+    let elapsed = started.elapsed();
+    assert!(!complete, "stuck worker teardown is incomplete");
+    assert!(
+        elapsed >= Duration::from_millis(290) && elapsed < Duration::from_secs(2),
+        "bounded teardown returns at its deadline, not unbounded: {elapsed:?}"
+    );
+    assert!(
+        !eng.shutdown_bounded(Instant::now() + Duration::from_secs(5)),
+        "a detached teardown never upgrades to success"
+    );
+
+    // Clean up the detached worker so the test process does not
+    // keep a spinning thread: arm the interrupt now; the worker
+    // unwinds, processes the queued Shutdown, and exits detached.
+    health.request_interrupt(Instant::now());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(eng); // must not hang: handle was detached, not re-joined
 }
 
 #[tokio::test]

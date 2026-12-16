@@ -104,4 +104,15 @@ pub trait Engine: Send {
 
     /// Stop the worker and release the engine. Idempotent.
     fn shutdown(&mut self);
+
+    /// Bounded teardown (spec B3): request shutdown and wait for the
+    /// worker thread to exit only until `deadline`. Returns `true`
+    /// iff the worker actually exited (joined) by the deadline.
+    /// `false` means teardown is INCOMPLETE: the worker may still be
+    /// stuck in non-cooperative host work, its thread is detached
+    /// (never joined later by `Drop`), and physical accounting for
+    /// its work must NOT be released early — logical settlement is
+    /// not worker exit. Idempotent; after a `false` return the
+    /// engine must not be reused.
+    fn shutdown_bounded(&mut self, deadline: Instant) -> bool;
 }

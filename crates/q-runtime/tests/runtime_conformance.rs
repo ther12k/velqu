@@ -1964,6 +1964,164 @@ fn graceful_shutdown_exits_zero() {
     );
 }
 
+/// Packet 2 Phase 3 (Dot P3): production ready -> signal ->
+/// bounded exit with stdout BLOCKED, through the real binary —
+/// not the emit/log helpers alone. The child's stdout pipe is
+/// shrunk and pre-filled before spawn, so every stdout write
+/// (ready line, drain events, shutdown report) blocks. Serving
+/// must still come up (ready emit is detached, signal handlers
+/// registered before ready is published), and SIGTERM must
+/// produce a bounded exit 0 — never a signal kill (registration
+/// after ready) and never a hang on the undrained pipe.
+#[cfg(target_os = "linux")]
+#[test]
+fn ready_signal_bounded_exit_with_blocked_stdout() {
+    use std::os::unix::io::FromRawFd;
+
+    let dir = temp_dir("blocked-stdout");
+    let pack_path = write_pack(&dir);
+    let port = free_port();
+
+    // Pre-filled, undrained stdout pipe. Owned descriptors and
+    // checked fcntl throughout (Dot P3): a failed nonblocking
+    // setup must fail the test explicitly, never block the fill.
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+    // SAFETY: pipe() just created both descriptors; each File
+    // takes sole ownership of one end.
+    let read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    {
+        use std::os::unix::io::AsRawFd;
+        let write_fd = write_end.as_raw_fd();
+        let set_flags = |flags: i32| {
+            assert_ne!(
+                unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags) },
+                -1,
+                "F_SETFL {flags:#x}: {}",
+                std::io::Error::last_os_error()
+            );
+        };
+        let get_flags = || {
+            let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+            assert_ne!(flags, -1, "F_GETFL: {}", std::io::Error::last_os_error());
+            flags
+        };
+        assert_ne!(
+            unsafe { libc::fcntl(write_fd, libc::F_SETPIPE_SZ, 4096) },
+            -1,
+            "F_SETPIPE_SZ: {}",
+            std::io::Error::last_os_error()
+        );
+        set_flags(get_flags() | libc::O_NONBLOCK);
+        let filler = [b'x'; 8192];
+        loop {
+            let n = unsafe {
+                libc::write(
+                    write_fd,
+                    filler.as_ptr() as *const libc::c_void,
+                    filler.len(),
+                )
+            };
+            if n <= 0 {
+                // EAGAIN is the only acceptable stop: pipe full.
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EAGAIN),
+                    "pipe fill must stop on EAGAIN, not another error"
+                );
+                break;
+            }
+        }
+        // Child inherits a blocking write end (its stdout).
+        set_flags(get_flags() & !libc::O_NONBLOCK);
+    }
+    let stdout = write_end;
+    let child = Command::new(env!("CARGO_BIN_EXE_velqu-runtime"))
+        .arg("--pack")
+        .arg(&pack_path)
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--log")
+        .arg("off")
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn velqu-runtime");
+    // Kill/reap on any failure path below (Dot P3): a failed
+    // health assertion must not leak the child process.
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut child_guard = ChildGuard(Some(child));
+    let child = child_guard.0.as_mut().unwrap();
+
+    // Serving comes up despite the blocked ready line.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut healthy = false;
+    while Instant::now() < deadline {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            if stream
+                .write_all(b"GET /health/live HTTP/1.1\r\nhost: t\r\nconnection: close\r\n\r\n")
+                .is_ok()
+            {
+                let mut buf = Vec::new();
+                let _ = stream.read_to_end(&mut buf);
+                if String::from_utf8_lossy(&buf).contains(" 200") {
+                    healthy = true;
+                    break;
+                }
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("runtime exited before serving: {status:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(healthy, "serving must come up with stdout blocked");
+
+    // Signal immediately (no settle sleep): handlers were
+    // registered before ready, so this drains instead of
+    // default-killing, and exit is bounded even though the
+    // shutdown report cannot be written.
+    let signaled = Instant::now();
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let bound = Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => break status,
+            None => {
+                if signaled.elapsed() > bound {
+                    let _ = child.kill();
+                    panic!("blocked-stdout shutdown exceeded {bound:?}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "graceful bounded exit 0, not a signal kill: {status:?}"
+    );
+    assert!(
+        signaled.elapsed() < bound,
+        "exit bounded despite blocked stdout: {:?}",
+        signaled.elapsed()
+    );
+    drop(read_end);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn graceful_drain_flips_gate_and_reports_before_exit() {
     // M3-007-B/C + #1422: the instant the shutdown signal fires, the drain
@@ -2176,12 +2334,11 @@ fn drain_lets_in_flight_request_complete() {
 
 #[test]
 fn drain_waits_bounded_then_detaches_straggler_connection() {
-    // M3-007-C: an ACTIVE straggler — a connection stuck mid-headers
-    // (its 10s header-read timeout outlives the 5s drain budget) — must
-    // NOT extend shutdown unbounded. The drain waits within the budget,
-    // then detaches the straggler honestly (counted in the report) and
-    // still exits 0. No invocation was ever admitted (headers were
-    // incomplete), so ownership stays at zero.
+    // Spec B3 stuck-handler acceptance over the real HTTP/runtime
+    // path: a dispatched handler that outlives the drain window
+    // must NOT extend shutdown unbounded. The one trusted shutdown
+    // plan drives interruption at T+10s and the hard force
+    // boundary at T+12s; the process still exits 0.
     let dir = temp_dir("drain-straggler");
     let pack_path = write_pack(&dir);
     let port = free_port();
@@ -2190,8 +2347,12 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
 
     // A DISPATCHED request whose handler runs 20s (30s route deadline):
     // it is genuinely in flight, owns an invocation, and outlives the
-    // 5s drain budget. (Mid-header connections are closed instantly by
-    // hyper's graceful shutdown — only dispatched work holds the drain.)
+    // 10s drain window. Spec B3: at T+10s the shutdown driver arms
+    // the interrupt phase and requests worker interruption (cancel
+    // through ownership for this async-pending handler); the hard
+    // force boundary is T+12s. (Mid-header connections are closed
+    // instantly by hyper's graceful shutdown — only dispatched work
+    // holds the drain.)
     let mut straggler = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     straggler
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -2207,8 +2368,10 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
     }
 
     let mut complete: Option<String> = None;
-    for _ in 0..200 {
+    let mut all_logs: Vec<String> = Vec::new();
+    for _ in 0..250 {
         let logs = server.drain_logs();
+        all_logs.extend(logs.iter().cloned());
         if let Some(line) = logs
             .iter()
             .find(|l| l.contains("\"event\":\"shutdown.complete\""))
@@ -2218,6 +2381,12 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(
+        all_logs
+            .iter()
+            .any(|l| l.contains("\"event\":\"drain.interrupt\"")),
+        "interrupt boundary must be driven at T+drain: {all_logs:?}"
+    );
     let elapsed = t0.elapsed();
     let complete = complete.unwrap_or_else(|| panic!("shutdown.complete event missing"));
     // #1422: parsed drain assertions — the report also carries
@@ -2227,18 +2396,65 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
         straggler_report["drain"]["refused"], 0,
         "no refusals: {complete}"
     );
+    // The connection itself completes once the interrupted handler
+    // settles and its error response is delivered inside the
+    // interrupt budget; the coordinator counts the work aborted
+    // (interrupt-requested), never completed.
     assert_eq!(
-        straggler_report["drain"]["completed"], 0,
-        "the straggler never completed: {complete}"
+        straggler_report["drain"]["coordinatorCompleted"], 0,
+        "interrupted work is not completed work: {complete}"
     );
     assert_eq!(
-        straggler_report["drain"]["aborted"], 1,
-        "the active straggler is force-aborted at the budget: {complete}"
+        straggler_report["drain"]["coordinatorAborted"], 1,
+        "the straggler is counted aborted at the interrupt boundary: {complete}"
     );
-    // M3-007-D: the abort is THROUGH ownership — the dropped handler
-    // future's CancelOnDrop guard settled the binding and cancelled the
-    // invocation exactly once, so the report pins pending:0
-    // deterministically (no scheduling race, no orphan).
+    assert_eq!(
+        straggler_report["drain"]["coordinatorPhase"], "logical-settled",
+        "logical settlement reached: {complete}"
+    );
+    assert_eq!(
+        straggler_report["drain"]["logicalPending"], 0,
+        "nothing logically pending: {complete}"
+    );
+    assert_eq!(
+        straggler_report["drain"]["physicalLive"], 0,
+        "worker ack released the physical unit: {complete}"
+    );
+    // Bounded teardown (spec B3): the interrupted worker actually
+    // exited, so teardown reports complete with no incomplete
+    // workers — logical settlement and worker exit are separate
+    // facts, both reported.
+    assert_eq!(
+        straggler_report["engineTeardown"]["complete"], true,
+        "engine teardown complete: {complete}"
+    );
+    assert_eq!(
+        straggler_report["engineTeardown"]["incompleteWorkers"],
+        serde_json::json!([]),
+        "no incomplete workers: {complete}"
+    );
+    // Connection cleanup is reported separately from engine exit;
+    // this cooperative straggler joins before the reap cap, so the
+    // shutdown outcome is complete and the exit contract is 0.
+    assert_eq!(
+        straggler_report["connectionCleanup"]["complete"], true,
+        "connection cleanup complete: {complete}"
+    );
+    assert_eq!(
+        straggler_report["connectionCleanup"]["unfinished"], 0,
+        "no unfinished cleanup: {complete}"
+    );
+    assert_eq!(
+        straggler_report["shutdownOutcome"]["complete"], true,
+        "shutdown outcome complete: {complete}"
+    );
+    assert_eq!(
+        straggler_report["shutdownOutcome"]["exitCode"], 0,
+        "complete shutdown exits 0: {complete}"
+    );
+    // M3-007-D: interruption is THROUGH ownership — the driver
+    // cancels the exact owning invocation exactly once, so the
+    // report pins pending:0 deterministically (no orphan).
     let report: Value = serde_json::from_str(&complete).unwrap();
     assert_eq!(report["invocations"]["pending"], 0, "no orphan: {complete}");
     assert_eq!(
@@ -2259,12 +2475,12 @@ fn drain_waits_bounded_then_detaches_straggler_connection() {
         "bounded drain expiry must still exit 0, got {status:?}"
     );
     assert!(
-        elapsed >= Duration::from_secs(5),
-        "the drain budget was actually honored (not skipped): {elapsed:?}"
+        elapsed >= Duration::from_secs(9),
+        "the 10s drain window was actually honored (not skipped): {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(10),
-        "shutdown stayed within the budget window: {elapsed:?}"
+        elapsed < Duration::from_secs(15),
+        "shutdown bounded by drain + interrupt + cleanup: {elapsed:?}"
     );
     drop(straggler);
 }
@@ -4704,6 +4920,14 @@ fn service_profile_drains_gracefully_and_reports_fleet_stats() {
         "{complete}"
     );
     assert_eq!(report["drain"]["aborted"], 0, "{complete}");
+    // Swept invocation bindings are their own unit, never folded
+    // into aborted connections; coordinator drain facts name
+    // their sampling boundary.
+    assert_eq!(report["drain"]["sweptInvocations"], 0, "{complete}");
+    assert_eq!(
+        report["drain"]["snapshotBoundary"], "after-engine-teardown",
+        "{complete}"
+    );
 
     // Ownership: every admission reached a terminal transition.
     assert_eq!(report["invocations"]["pending"], 0, "{complete}");

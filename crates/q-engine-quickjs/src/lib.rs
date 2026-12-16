@@ -54,6 +54,12 @@ use worker::{WorkerMsg, WorkerShared};
 pub struct EngineHealth {
     shared: Arc<WorkerShared>,
     bridge: Arc<BridgeCounters>,
+    /// Lock-free cancel channel (clone of the engine's worker
+    /// sender): cancellation from a Drop guard must never wait on
+    /// the engine mutex, which a contended holder could delay past
+    /// the bounded-shutdown force deadline. std mpsc send is
+    /// non-blocking (unbounded).
+    tx: std::sync::mpsc::Sender<WorkerMsg>,
 }
 
 impl EngineHealth {
@@ -67,6 +73,47 @@ impl EngineHealth {
     #[inline]
     pub fn is_ready(&self) -> bool {
         !self.is_quarantined()
+    }
+
+    /// Bounded shutdown (spec B3): request interruption of
+    /// synchronous JS on this worker at/after `at`, regardless of
+    /// the running invocation's own deadline. Lock-free (atomic);
+    /// the QuickJS interrupt handler observes it without taking any
+    /// lock, so it reaches a handler stuck in a synchronous loop
+    /// that the worker message queue cannot. One-way for this
+    /// worker generation (cleared by worker shutdown cleanup).
+    /// Async-pending work is interrupted via `Engine::cancel`.
+    pub fn request_interrupt(&self, at: std::time::Instant) {
+        self.shared.request_interrupt(at);
+    }
+
+    /// Arm the recoverable shared-integrity latch interrupt
+    /// (spec B5) for coordinator latch `epoch`: synchronous JS
+    /// in-flight at the latch is interrupted at `at`, but —
+    /// unlike the one-way shutdown deadline — a valid reopen
+    /// lets fresh work clear exactly this episode (Dot P2).
+    pub fn request_latch_interrupt(&self, at: std::time::Instant, epoch: u64) {
+        self.shared.request_latch_interrupt(at, epoch);
+    }
+
+    /// Enqueue the epoch-fenced latch-interrupt clear on the
+    /// worker FIFO. The host sends this immediately before a
+    /// fresh dispatch on the same channel, so it applies only
+    /// after older queued cancels/invokes and only to episodes
+    /// at or before `through_epoch`.
+    pub fn clear_latch_interrupt(&self, through_epoch: u64) {
+        let _ = self
+            .tx
+            .send(WorkerMsg::ClearLatchInterrupt { through_epoch });
+    }
+
+    /// Deliver cancellation for one invocation without taking the
+    /// engine mutex (see `tx`): safe on connection-drop / force-
+    /// abort cleanup paths where synchronous lock waits would break
+    /// the hard shutdown bound. Exactly-once is the caller's
+    /// ownership-settlement gate, as with `Engine::cancel`.
+    pub fn cancel(&self, invocation_id: u64) {
+        let _ = self.tx.send(WorkerMsg::Cancel { id: invocation_id });
     }
 
     /// M8-002: cumulative worker quarantine/poison events. Lock-free atomic
@@ -265,6 +312,9 @@ pub struct QuickJsEngine {
     bridge_counters: Arc<BridgeCounters>,
     /// M3-004-B: owner-thread label for diagnostics (e.g. "svc-0").
     worker_label: Option<String>,
+    /// Set when a bounded teardown detached a still-running worker:
+    /// later bounded calls keep reporting incomplete, never success.
+    teardown_detached: bool,
 }
 
 impl QuickJsEngine {
@@ -320,6 +370,7 @@ impl QuickJsEngine {
             last_error,
             bridge_counters,
             worker_label: Some(thread_name),
+            teardown_detached: false,
         }
     }
 
@@ -397,6 +448,7 @@ impl QuickJsEngine {
         EngineHealth {
             shared: Arc::clone(&self.shared),
             bridge: Arc::clone(&self.bridge_counters),
+            tx: self.tx.clone(),
         }
     }
 
@@ -469,6 +521,64 @@ impl Engine for QuickJsEngine {
             let _ = h.join();
         }
     }
+
+    fn shutdown_bounded(&mut self, deadline: std::time::Instant) -> bool {
+        let _ = self.tx.send(WorkerMsg::Shutdown);
+        let Some(handle) = self.handle.take() else {
+            // Already joined, or already detached by an earlier
+            // bounded attempt — a detach stays incomplete forever;
+            // it never upgrades to success on a later call.
+            return !self.teardown_detached;
+        };
+        // The join itself runs on a SEPARATE thread: `is_finished()`
+        // can report true while thread-local destructors still run,
+        // and a `join()` on this caller could then block past the
+        // teardown deadline if a destructor is held. The caller
+        // only waits on a channel until `deadline`; on expiry the
+        // joiner (and worker) detach and teardown reports
+        // incomplete — `Drop` cannot re-join (handle is gone), so
+        // process teardown stays bounded and physical accounting
+        // must not be released early.
+        if join_bounded(handle, deadline) {
+            true
+        } else {
+            self.teardown_detached = true;
+            false
+        }
+    }
+}
+
+/// Join `handle` on a dedicated joiner thread, waiting on the
+/// caller only until `deadline`. Returns `true` iff the join
+/// provably completed by the deadline: the joiner carries the
+/// completion timestamp taken immediately after `join()` returns,
+/// and a timestamp after `deadline` fails closed — including the
+/// already-expired-deadline case, where a ready channel alone
+/// proves nothing about when the join finished. On expiry (or
+/// joiner spawn failure) the worker detaches and `false` is
+/// returned at/before the deadline — the caller never blocks in
+/// `join()` itself, so a held thread-local destructor cannot
+/// stretch teardown.
+fn join_bounded(handle: JoinHandle<()>, deadline: std::time::Instant) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<std::time::Instant>();
+    let spawned = std::thread::Builder::new()
+        .name("velqu-engine-joiner".into())
+        .spawn(move || {
+            let _ = handle.join();
+            let _ = tx.send(std::time::Instant::now());
+        });
+    if spawned.is_err() {
+        // Fail closed: without a joiner we cannot prove exit by
+        // the deadline. The failed spawn drops the closure and
+        // its handle, detaching the worker; report incomplete.
+        return false;
+    }
+    let completed_at =
+        match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(at) => at,
+            Err(_) => return false,
+        };
+    completed_at <= deadline
 }
 
 impl Drop for QuickJsEngine {
@@ -503,5 +613,59 @@ mod state_ownership_tests {
         // owner thread through channels, never through runtime pointers.
         // (WorkerMsg must be Send for it to be Send at all.)
         assert_send_sync::<QuickJsEngine>();
+    }
+
+    #[test]
+    fn join_bounded_returns_at_deadline_for_held_thread() {
+        // Simulates a worker whose exit is held (e.g. a blocked
+        // thread-local destructor after the closure returned):
+        // the caller must return false at the deadline, never
+        // block inside join() itself.
+        let handle = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+        let started = std::time::Instant::now();
+        let joined = join_bounded(handle, started + std::time::Duration::from_millis(300));
+        assert!(!joined, "held thread is not joined by the deadline");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(290)
+                && started.elapsed() < std::time::Duration::from_secs(2),
+            "caller returns at the deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn join_bounded_reports_true_for_exited_thread() {
+        let handle = std::thread::spawn(|| {});
+        assert!(join_bounded(
+            handle,
+            std::time::Instant::now() + std::time::Duration::from_secs(5)
+        ));
+    }
+
+    #[test]
+    fn join_bounded_expired_deadline_fails_closed() {
+        // Already-expired deadline: even a thread that exits
+        // immediately cannot prove its join completed BY the
+        // deadline (completion timestamp is after it), so the
+        // result is incomplete — never upgraded by a ready
+        // channel. A held thread likewise returns false at once.
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let exited = std::thread::spawn(|| {});
+        assert!(
+            !join_bounded(exited, past),
+            "expired deadline fails closed for an exited thread"
+        );
+        let started = std::time::Instant::now();
+        let held = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+        assert!(!join_bounded(held, past));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "expired deadline returns immediately: {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -73,6 +73,20 @@ pub enum SettleError {
 struct OwnershipRecord {
     owner: InvocationOwner,
     settlement: TerminalSettlement,
+    /// Cancel delivery claimed exactly once across every path
+    /// that can request it (shutdown driver, connection-drop
+    /// guard, outer-timeout notify): the first claim wins and
+    /// delivers; later paths observe the claim and must not
+    /// re-deliver cancel to the engine.
+    cancel_claimed: bool,
+    /// Dispatch gate (Dot P2): set exactly once when the host
+    /// commits to enqueueing the invocation to the engine,
+    /// under the engine lock. A cancel claimed before dispatch
+    /// is durable in this record: `begin_dispatch` then refuses
+    /// forever, so the invocation is never enqueued after its
+    /// single cancel delivery was already spent on a worker
+    /// that had no pending record for it.
+    dispatched: bool,
 }
 
 struct OwnershipInner {
@@ -180,6 +194,8 @@ impl InvocationOwnership {
             OwnershipRecord {
                 owner,
                 settlement: TerminalSettlement::new(),
+                cancel_claimed: false,
+                dispatched: false,
             },
         );
         g.registered = g.registered.saturating_add(1);
@@ -259,6 +275,138 @@ impl InvocationOwnership {
         let _ = record.settlement.try_settle(TerminalOutcome::Failure);
         g.settled = g.settled.saturating_add(1);
         Some(record.owner.identity.worker_index)
+    }
+
+    /// Claim the single cancel delivery for `id`: `Some(worker)`
+    /// for the first claim on a live binding, `None` if cancel
+    /// was already claimed or the binding is settled/unknown.
+    /// Callers deliver cancel only on `Some` — this is the
+    /// exactly-once gate shared by the shutdown driver, the
+    /// connection-drop guard, and the outer-timeout notify, so
+    /// no interleaving delivers cancel twice. A claim consumed
+    /// by a path that then loses the terminal settlement race
+    /// is harmless: the outcome already linearized and no
+    /// cancel is owed.
+    pub fn claim_cancel(&self, id: u64) -> Option<usize> {
+        let mut g = self.inner.lock().unwrap();
+        let record = g.owners.get_mut(&id)?;
+        if record.cancel_claimed {
+            return None;
+        }
+        record.cancel_claimed = true;
+        Some(record.owner.identity.worker_index)
+    }
+
+    /// `claim_cancel` fenced to the expected owning worker: a
+    /// snapshot taken before an id was settled and re-tracked to
+    /// a different worker must not consume the new binding's
+    /// claim. Mismatch returns `None` and leaves the claim live.
+    pub fn claim_cancel_on(&self, id: u64, worker: usize) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.owners.get_mut(&id) {
+            Some(record)
+                if record.owner.identity.worker_index == worker && !record.cancel_claimed =>
+            {
+                record.cancel_claimed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Generation-fenced `claim_cancel`: only the recorded owner
+    /// may claim; a stale generation gets `None` and the live
+    /// binding's claim survives for its real owner.
+    pub fn claim_cancel_as(&self, owner: InvocationOwner) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.owners.get_mut(&owner.invocation_id) {
+            Some(record) if record.owner == owner && !record.cancel_claimed => {
+                record.cancel_claimed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Claim + publish as ONE linearization (Dot P2): the
+    /// winning claim invokes `publish` while still holding the
+    /// registry lock, so no other claimant — in particular the
+    /// shared-integrity latch sweep, which must not skip a
+    /// claimed-but-unpublished cancel and then let a reopen +
+    /// fresh clear/invoke overtake it in the worker FIFO — can
+    /// observe the claim before the cancel is enqueued. A
+    /// claimant that claims first and publishes later (after
+    /// coordinator settlement, say) leaves exactly that window:
+    /// the sweep sees the claim consumed, skips delivery, and
+    /// the delayed cancel queues behind fresh work whose clear
+    /// already erased the latch interrupt while the old async
+    /// work was still alive. `publish` must be bounded and
+    /// non-blocking (an unbounded-channel send) and must not
+    /// re-enter this registry; it runs only when the claim
+    /// wins. Worker-fenced like `claim_cancel_on`.
+    pub fn claim_cancel_on_and_publish(
+        &self,
+        id: u64,
+        worker: usize,
+        publish: impl FnOnce(),
+    ) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.owners.get_mut(&id) {
+            Some(record)
+                if record.owner.identity.worker_index == worker && !record.cancel_claimed =>
+            {
+                record.cancel_claimed = true;
+                publish();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `claim_cancel_on_and_publish` fenced to the recorded
+    /// owner (connection-drop guard / outer-timeout notify):
+    /// claim and cancel enqueue are indivisible, so a latch
+    /// sweep racing this claimant either wins both or observes
+    /// the cancel already in the worker FIFO ahead of any
+    /// post-reopen clear. Same `publish` contract.
+    pub fn claim_cancel_as_and_publish(
+        &self,
+        owner: InvocationOwner,
+        publish: impl FnOnce(),
+    ) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.owners.get_mut(&owner.invocation_id) {
+            Some(record) if record.owner == owner && !record.cancel_claimed => {
+                record.cancel_claimed = true;
+                publish();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Commit to dispatching `owner`'s invocation to the engine.
+    /// The caller must hold the owning engine's lock and enqueue
+    /// the invocation before releasing it: the shutdown driver
+    /// claims cancel only under that same lock, so claim and
+    /// dispatch linearize — either the claim landed first and
+    /// this returns `false` (the invocation must NOT be
+    /// enqueued; its cancel was already delivered to a worker
+    /// with no pending record), or dispatch commits first and
+    /// a later claim delivers cancel to a worker that will
+    /// observe the queued invocation ahead of it. Double
+    /// dispatch and stale-owner dispatch also return `false`.
+    pub fn begin_dispatch(&self, owner: InvocationOwner) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.owners.get_mut(&owner.invocation_id) {
+            Some(record)
+                if record.owner == owner && !record.cancel_claimed && !record.dispatched =>
+            {
+                record.dispatched = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Live (tracked, unsettled) invocations.
@@ -480,6 +628,145 @@ mod tests {
         assert_eq!(results.iter().find_map(|r| *r), Some(1));
         assert_eq!(reg.stats().settled, 1);
         assert_eq!(reg.pending(), 0);
+    }
+
+    #[test]
+    fn cancel_claim_is_exactly_once_across_paths() {
+        // Driver claims first: the drop guard's later claim must
+        // not re-deliver. Settlement removes the binding, so a
+        // post-settle claim also fails; a re-tracked id (new
+        // admission) starts with a fresh claim.
+        let reg = InvocationOwnership::new(2);
+        reg.track(7, 1).unwrap();
+        assert_eq!(reg.claim_cancel(7), Some(1), "first claim wins");
+        assert_eq!(reg.claim_cancel(7), None, "second claim refused");
+        assert_eq!(reg.settle(7), Some(1));
+        assert_eq!(reg.claim_cancel(7), None, "settled binding unclaimable");
+        reg.track(7, 0).unwrap();
+        assert_eq!(reg.claim_cancel(7), Some(0), "new admission, fresh claim");
+        assert_eq!(reg.claim_cancel(99), None, "unknown id unclaimable");
+        // Worker-fenced claim: mismatch leaves the claim live.
+        reg.track(8, 1).unwrap();
+        assert!(!reg.claim_cancel_on(8, 0), "wrong worker cannot claim");
+        assert!(reg.claim_cancel_on(8, 1), "recorded worker claims");
+        assert!(!reg.claim_cancel_on(8, 1), "claim is exactly once");
+    }
+
+    #[test]
+    fn cancel_claimed_before_dispatch_refuses_dispatch_forever() {
+        // Dot P2: the driver can claim cancel in the window
+        // between admission start and engine enqueue. That claim
+        // must be durable: dispatch afterwards is refused, so
+        // the invocation never reaches a worker whose single
+        // cancel delivery was already dropped as unknown.
+        let reg = InvocationOwnership::new(2);
+        let owner = |id, worker| InvocationOwner {
+            identity: WorkerIdentity {
+                worker_index: worker,
+                generation: 0,
+            },
+            invocation_id: id,
+        };
+        reg.track_owned(owner(7, 1)).unwrap();
+        assert!(reg.claim_cancel_on(7, 1), "driver claims pre-dispatch");
+        assert!(
+            !reg.begin_dispatch(owner(7, 1)),
+            "claimed-before-dispatch invocation must not enqueue"
+        );
+        assert!(
+            !reg.begin_dispatch(owner(7, 1)),
+            "refusal is durable, not one-shot"
+        );
+        // Dispatch-first ordering: claim afterwards still works
+        // (cancel queues behind the invocation at the worker).
+        reg.track_owned(owner(8, 0)).unwrap();
+        assert!(reg.begin_dispatch(owner(8, 0)), "first dispatch commits");
+        assert!(!reg.begin_dispatch(owner(8, 0)), "double dispatch refused");
+        assert!(reg.claim_cancel_on(8, 0), "post-dispatch claim delivers");
+        // Stale owner cannot dispatch another generation's work.
+        reg.track_owned(owner(9, 1)).unwrap();
+        let stale = InvocationOwner {
+            identity: WorkerIdentity {
+                worker_index: 1,
+                generation: 3,
+            },
+            invocation_id: 9,
+        };
+        assert!(!reg.begin_dispatch(stale), "stale generation refused");
+        assert!(reg.begin_dispatch(owner(9, 1)), "recorded owner dispatches");
+    }
+
+    #[test]
+    fn claim_and_publish_is_indivisible_against_other_claimants() {
+        // Dot P2: a prior claimant (drop guard) held at a
+        // barrier after claiming but before enqueueing let the
+        // latch sweep observe the consumed claim, skip delivery,
+        // and a reopen + fresh clear/invoke overtake the delayed
+        // cancel. Claim+publish must be one linearization: while
+        // the winner's publish is barrier-held, a second claimant
+        // cannot even observe the claim, let alone complete.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reg = Arc::new(InvocationOwnership::new(1));
+        let owner = InvocationOwner {
+            identity: WorkerIdentity {
+                worker_index: 0,
+                generation: 0,
+            },
+            invocation_id: 7,
+        };
+        reg.track_owned(owner).unwrap();
+        let published = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let claimant = {
+            let (reg, published, barrier) = (reg.clone(), published.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                reg.claim_cancel_as_and_publish(owner, || {
+                    // Held between claim and enqueue: the exact
+                    // window Dot flagged. The registry lock is
+                    // held throughout, so the sweep below cannot
+                    // linearize inside it.
+                    let _ = entered_tx.send(());
+                    barrier.wait();
+                    published.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("prior claimant inside publish");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let sweep = {
+            let reg = reg.clone();
+            std::thread::spawn(move || {
+                let claimed = reg.claim_cancel_on_and_publish(7, 0, || {
+                    panic!("losing claimant must never publish")
+                });
+                let _ = done_tx.send(claimed);
+            })
+        };
+        // Give the sweep every chance to (incorrectly) complete
+        // inside the window; it must still be blocked.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "sweep observed the claim before publication completed"
+        );
+        assert_eq!(published.load(Ordering::SeqCst), 0);
+        barrier.wait(); // release the prior claimant's publish
+        assert!(claimant.join().unwrap(), "prior claimant wins");
+        assert_eq!(
+            published.load(Ordering::SeqCst),
+            1,
+            "published exactly once"
+        );
+        assert!(
+            !done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("sweep completes after publication"),
+            "sweep claim refused after prior publication"
+        );
+        sweep.join().unwrap();
     }
 
     #[test]

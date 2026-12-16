@@ -108,6 +108,11 @@ Admission is one logically atomic operation. It must linearize against
 worker state, slot + queue capacity reservation, and invocation
 ownership bind. No global mutex is mandated; any synchronization is
 acceptable if the invariant is provable by the race tests below.
+The drain gate is re-read live under the coordinator lock at
+admit/start (never a caller-sampled boolean): a request that
+sampled `false` before the flip but acquires the lock after it
+refuses; a flip after the re-read linearizes after that decision
+(in-flight work the drain waits on).
 
 - Selection considers only eligible workers; round-robin cursor advances
   over the eligible set, never blindly over all workers.
@@ -227,6 +232,204 @@ Three distinct guarantees; never conflate them:
    exits. Resources still used by a live generation are never
    reclaimed, freed, or reused.
 
+Runtime teardown is bounded separately from all three: after the
+host drain, engine mutex acquisition and worker join share one
+teardown deadline (2s fleet-wide). A worker not exited by then is
+reported explicitly as incomplete teardown
+(`engineTeardown.incompleteWorkers` in `shutdown.complete`), its
+thread is detached and never re-joined, the process exits without
+unwinding into unbounded joins, and its physical charge stays on
+the books — logical settlement is never equated with worker exit,
+and physical accounting is never released early. The worker join
+itself runs on a separate joiner thread with a bounded channel
+wait: `is_finished()` can precede thread-local destructor
+completion, so joining on the teardown caller could still block
+past the deadline; on expiry the joiner and worker detach and
+teardown reports incomplete.
+
+Connection cleanup is a fourth separate fact: aborting straggler
+connections at the force boundary runs their cleanup drops on
+Tokio worker tasks, and the host reap wait is capped by an
+absolute reap deadline (force deadline + `FORCE_REAP_BUDGET`,
+fixed before the abort). Only joins proven at or before that
+deadline are accounted, on EVERY join path — the serving loop's
+join arm at the serving→drain transition (the serving select is
+biased so the shutdown signal wins reliably when signal and join
+are both ready, and a transition join is rechecked against the
+published cutoff), the drain select arm, the deadline
+`try_join_next` sweep, and the post-abort reaper share one
+classification: cleanup finishing late, or the
+serve/reap futures only resuming after the deadline (result and
+timer both already ready), can never retroactively complete the
+reap, and an empty connection set after such a late observation
+proves nothing. An abnormal cleanup failure actually observed
+is preserved as failed on either side of the cutoff. The cutoff
+classifies PROOF, not the task's true finish time and not the
+serve future's wake/return time: under runtime starvation a
+task that finished before the deadline but was first observed
+after it is reported unfinished, and a return delayed past the
+deadline never upgrades the outcome. Cleanup still unfinished at
+the deadline is reported explicitly
+(`connectionCleanup.complete=false` + `unfinished` count in
+`shutdown.complete`, propagated from
+`ServeDrain.reap_complete`/`reap_unfinished`) — it is never
+silently detached. Cleanup that fails abnormally (a panicked
+cleanup drop) is accounted separately (`reap_failed` /
+`connectionCleanup.failed`) across BOTH the serving phase and
+drain — a failure reaped while serving reaches the final
+outcome and blocks exit `0`: expected cancellation counts as
+joined, a finished reap task never upgrades unaccounted or
+failed cleanup, and completeness is derived from accounted
+joins alone. Startup/shutdown logging likewise never blocks
+the path to exit: the `ready` line (emitted after signal
+registration) and drain logs go through a detached writer, so
+an undrained stdout cannot stall the main future before
+`serve()` or the shutdown driver before its boundaries. Any incomplete kind (logical pending, engine
+teardown, or connection cleanup) triggers the same bounded
+forced exit, because normal Tokio runtime drop can wait on a
+blocked cleanup worker even when every engine exited cleanly; a
+complete shutdown instead shuts the runtime down with a bounded
+timeout. Operator exit contract: `0` only when logical
+settlement (`logical_pending == 0`, part of the predicate
+directly), engine exit, and connection cleanup all complete;
+`2` startup rejected; `3` bundle-load failure; `4`
+bounded-but-incomplete shutdown — a supervisor must not read `4`
+as graceful success. Reporting never blocks exit for either
+outcome: the `shutdown.complete` write runs on a writer thread
+under one absolute report deadline; for an incomplete outcome a
+single forced-exit watchdog is armed for that same deadline
+before the write starts. The report is best-effort within the
+deadline — exit `0` attests shutdown completeness, not report
+delivery, so a blocked stdout may truncate the report while the
+exit code stays truthful. The bounded worker join likewise
+carries its completion timestamp and fails closed when it cannot
+prove completion by the teardown deadline (including an
+already-expired deadline). Coordinator drain classification runs
+on a nanosecond clock derived from the plan's single start
+instant, so flooring the plan start to whole milliseconds can
+never arm interrupt marking before the precise interrupt
+`Instant` the worker/HTTP paths use (snapshot fields report ms).
+The worker interrupt deadline is stored at nanosecond precision,
+matching coordinator classification: flooring it to whole
+milliseconds could interrupt synchronous JS almost 1ms before the
+plan's precise interrupt instant, and that early kill would be
+counted a completion. Dispatch likewise linearizes against
+coordinator terminal state: the engine enqueue runs under the
+coordinator mutex only while the admission is still logically
+live (expiry observed by the dispatch call itself force-settles
+first), so work force-settled while its pipeline waited on a
+contended engine lock — where the driver could not claim cancel
+— never executes after the force boundary. The same dispatch
+linearization covers the shared-integrity latch (B5): work
+started before the latch but not yet dispatched settles typed
+`SharedIntegrityFailure` at the dispatch gate and never
+executes on the untrusted fleet. The gate fences on the
+record's durable disposition stamped at latch time, not only on
+the latch still being set: a clearable latch validly
+revalidated before that admission's first dispatch does not
+resurrect it (result suppression alone would not prevent
+handler side effects), while fresh admissions bound after
+reopen dispatch normally. Only `Unpublished` delivery may
+dispatch: a record abandoned before the latch keeps `Abandoned`
+delivery across it, so the latch additionally stamps a durable
+integrity taint on every unsettled record, and tainted work
+refuses typed `SharedIntegrityFailure` forever. The dispatch
+outcome is typed, so an integrity refusal is labelled
+`503 shared-integrity`, never misreported as draining. Finally, shutdown signals are consumed by a dedicated OS
+thread (`sigwait`; SIGTERM/SIGINT are blocked in `run()` before
+any worker thread exists, so all threads inherit the mask, and
+the sigwait thread itself is spawned at the top of `run()`,
+before pack/bundle load and listen — a startup hung in those
+stages still arms the watchdog and is bounded, instead of the
+signal staying pending with no consumer),
+never by a Tokio task: a pool starved before SIGTERM cannot
+delay signal handling. A signal captured before health exists
+is recorded in a shared slot; startup applies
+fence/interrupt/begin-drain from it when health is created, so
+serve starts already draining under the published plan. That thread arms a process watchdog
+FIRST — if the watchdog thread cannot spawn, the process exits
+incomplete (`4`) immediately rather than proceed without the
+only starvation-proof bound — then flips the lock-free drain
+gate and publishes the plan and host force deadline BEFORE
+taking the coordinator drain lock, so a contended coordinator
+mutex cannot delay the host cutoff or leave host joins
+classified with no deadline published. Before the gate flip it
+also stores the plan in the coordinator's lock-free
+published-plan fence: every expiry-sensitive coordinator
+mutation (latch, settle, publish, admit/start, dispatch)
+installs the drain record from that fence under the
+coordinator mutex before deciding, so contention carrying
+past the force deadline cannot let a latch that wins the mutex
+before either `begin_drain` caller settle queued work as
+shared-integrity instead of forced-cancelled. The same
+deadline preflight (install from the fence, advance expiry to
+now) runs on EVERY external terminal-entry path — admission
+Drop, start refusal, detach, delivery abandon, and both
+terminal-ack entry points — before any of them writes a
+terminal outcome: a late Drop/ack/refusal that wins the mutex
+after the force deadline observes the forced settlement
+(`drain_forced`, aborted counted exactly once) instead of
+settling directly with `pending_at_drain` still false and
+undercounting aborted work in the shutdown report. Only the
+internal force-settlement loop and the latch's queued
+settlement write terminal outcomes without the preflight, and
+both already advanced expiry in the same lock acquisition.
+First fence publication wins: a later `begin_drain_plan`
+anchors at the winner's start instant, never its own. A racing
+admit/start sampling the drain signal in that window refuses
+without starting the coordinator drain clock; deadlines anchor
+only at the plan. The watchdog exits incomplete at `force_at + 13s`
+(reap cap + fetch-pool drain + engine teardown + report grace
++ bounded runtime shutdown + slack) if the process has not
+already exited: every Tokio worker stuck before the force
+boundary can starve the host abort timer and the reap cap
+(spawned after the abort), and a contended coordinator lock can
+stall the signal thread after arming, but neither can starve
+the watchdog. The guarantee is scoped to a watchdog that
+successfully armed; failure to spawn the signal thread rejects
+startup with exit `2` and NO stderr I/O (signals are already
+blocked with no consumer or watchdog, so a write must never
+stall the rejection: a full pipe blocks a blocking write, and
+`O_NONBLOCK` does not make regular-file writes nonblocking;
+exit `2` is the only signal and the supervisor logs it), and a
+shutdown completing normally exits first so the
+watchdog never fires. A watchdog exit may carry no
+`shutdown.complete` report (a report may already have been
+emitted before a later teardown stall) — exit `4` is the
+authoritative bounded-but-incomplete signal either way, never
+graceful success.
+Cancel delivery is claimed exactly once per invocation through
+the ownership registry — shutdown driver, connection-drop guard,
+and outer-timeout notify share one claim gate, so no
+interleaving delivers cancel twice. Claim and publication are
+one linearization: the winning claimant enqueues the cancel
+(bounded, non-blocking channel send) while still holding the
+registry lock, before any coordinator settlement. No claimant
+may claim first and publish later — a claimed-but-unpublished
+cancel could be skipped by the shared-integrity latch sweep and
+then overtaken in the worker FIFO by a post-reopen fresh
+clear/invoke, erasing the latch interrupt while the old async
+work was still alive. A claim landing before
+dispatch (admission started, invocation not yet enqueued to the
+engine) is durable, never spent: dispatch commits through the
+registry under the engine lock — the same lock the shutdown
+driver claims under — so a pre-dispatch claim refuses the
+enqueue and the invocation settles cancelled without running;
+the worker independently tombstones a Cancel that arrives
+before its Invoke (bounded set, monotonic ids) and refuses the
+later Invoke. Either ordering yields exactly one effective
+cancellation: refused before execution, or delivered to a
+worker that observes the invocation ahead of the cancel. Report units stay separate:
+`drain.aborted` counts aborted connections, defensive-sweep
+invocation bindings are reported as `drain.sweptInvocations`
+(never folded into the connection count), and coordinator drain
+facts in `shutdown.complete` are sampled after engine teardown
+(`drain.snapshotBoundary: "after-engine-teardown"`), so worker
+acks landing during teardown are reflected instead of a stale
+pre-teardown snapshot. Detector/operator wiring for the
+shared-integrity latch remains unimplemented; no
+production-readiness claim follows from this contract.
+
 Physical resource accounting (R2), tracked separately per generation:
 
 ```text
@@ -336,8 +539,68 @@ as aborted).
 
 ## Shared-integrity fault containment (B5)
 
-On latch: new admission rejected (`shared-integrity`); queued
-invocations settle typed failure; in-flight aborted/interrupted per B3;
+On latch: evidence conversion runs before the coordinator mutex
+(caller code may read the coordinator); the precise nanosecond
+clock is sampled only after conversion, under the mutation lock.
+Drain expiry then linearizes first — a latch whose conversion or
+lock wait crosses the logical deadline is first observed after it
+and does
+not rewrite already-due force-settlement (queued work settles
+forced `Cancelled`, counted aborted, exactly as a poll at that
+instant would have done). Then: new admission rejected
+(`shared-integrity`); remaining queued invocations settle typed
+failure; in-flight aborted/interrupted per B3 — the runtime
+latch entry point arms the recoverable, epoch-fenced latch
+interrupt at the latch instant on every worker and delivers
+exactly one cancel per in-flight invocation through the
+ownership claim gate, the in-flight set captured under the
+same coordinator lock as the latch mutation and the whole
+arm + cancel-enqueue sweep completed before that lock is
+released (a separate snapshot could interleave a valid reopen
+and sweep fresh work, and a sweep deferred past lock release
+could lose to a reopen + fresh dispatch whose clear refuses
+the delayed arm and whose invoke queues ahead of the latch
+cancel, leaving a tainted continuation free to enter a
+synchronous loop nothing can reach; suppression alone does
+not stop execution; physical units stay charged until worker
+terminal ack). Reopen, admission, start, and dispatch
+therefore cannot linearize between latch mutation and sweep
+completion: every latch cancel precedes any fresh clear/invoke
+in the worker FIFO, and the armed interrupt stays live until
+that clear is processed. The same FIFO order holds against a
+prior non-latch claimant (drop guard / outer timeout): its
+claim+publish is indivisible, so either its cancel is already
+enqueued ahead of the fresh clear or the sweep wins both —
+"claimed" always means "enqueued". The latch
+interrupt is NOT the one-way shutdown deadline: it is fenced
+to the latch epoch, and a fresh (post-reopen, untainted)
+dispatch clears exactly the episodes linearized before it
+through the worker FIFO immediately ahead of its invoke, so
+retained workers run fresh work after a valid reopen while a
+later episode is never disarmed by an earlier clear. The
+clear durably advances a per-worker cleared-through watermark
+even when no deadline is armed yet, and arm/clear transitions
+are serialized, as defense in depth behind the sweep
+serialization above: any delayed arm of an episode a fresh
+dispatch already cleared is refused by the watermark and never
+interrupts fresh work, while a later episode above the
+watermark still arms. The shutdown interrupt stays
+independent of the latch interrupt throughout. A
+latch-sweep cancel claim consumed before dispatch refuses at
+the dispatch gate typed `shared-integrity` /
+`SharedIntegrityFailure` — the consumed claim never degrades
+the refusal to draining/Cancelled. Both refusal branches
+(dispatch observing non-live/tainted state, and prior-claim)
+classify through one authoritative classifier that mirrors a
+committed terminal outcome: force-`Cancelled` plus latch, in
+either order, refuses draining/not-live on both branches, and
+committed `SharedIntegrityFailure` refuses shared-integrity on
+both — classification never depends on who claimed cancel
+first. A latch interrupting in-flight work inside the drain
+window counts that work aborted in drain accounting, never
+completed, even when it settles through the normal outcome
+path before the drain interrupt boundary; work settled before
+the latch keeps its completed count;
 results whose publication has not linearized before the latch are
 suppressed as untrusted (R1: committed terminal outcome unchanged,
 delivery recorded `suppressed_untrusted`, never resurrected by

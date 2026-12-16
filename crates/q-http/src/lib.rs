@@ -26,11 +26,54 @@ use tokio::net::TcpListener;
 /// serving, BEFORE the shutdown signal — finished connections no longer
 /// linger in the task set until drain. Every admitted connection is
 /// accounted exactly once across the three counters.
+/// Second bound after the force deadline: aborting stragglers runs
+/// their handler-future drops (cancel guards) on the connection
+/// tasks, and a contended/blocked cleanup could otherwise make the
+/// reap join wait without bound past the force instant. The reap
+/// deadline is ABSOLUTE — force deadline + this budget, fixed
+/// before the abort — and only joins proven at or before it are
+/// accounted: a cleanup that finishes after the deadline (or a
+/// serve/reap task that only resumes after it) can never upgrade
+/// the outcome to complete. Cleanup still unfinished at the
+/// deadline is simply no longer awaited: there is no background
+/// reaper, the aborted tasks finish (or not) on their own
+/// threads, detached from `serve`. Logical settlement was
+/// already forced by the coordinator; physical units stay
+/// charged until worker ack.
+pub const FORCE_REAP_BUDGET: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ServeDrain {
     pub completed: usize,
     pub aborted: usize,
     pub reaped_while_serving: u64,
+    /// Connection-cleanup outcome, reported separately from logical
+    /// settlement and engine exit: `true` only when every connection
+    /// task's join was actually OBSERVED (its cleanup drops ran to
+    /// completion) at or before the absolute reap deadline, on any
+    /// join path — serving→drain transition, drain select,
+    /// deadline sweep, or post-abort reaper. A clean join first
+    /// observed after that deadline is
+    /// not proof of cleanup by the deadline, however early the task
+    /// actually finished. `false` means cleanup was unfinished or
+    /// unproven when `serve` stopped waiting — a detached task may
+    /// still belong to the caller's Tokio runtime, so the caller
+    /// must apply a bounded runtime-shutdown / forced-exit policy
+    /// instead of dropping the runtime and waiting on it.
+    /// The `Default` is fail-closed (`false`).
+    pub reap_complete: bool,
+    /// Connection tasks not proven joined by the reap deadline:
+    /// still unaccounted when the reap cap fired, or first observed
+    /// joined only after the deadline (0 when `reap_complete`).
+    pub reap_unfinished: usize,
+    /// Aborted connection tasks whose cleanup FAILED abnormally
+    /// (panicked in a cleanup drop) rather than completing.
+    /// Expected cancellation (`JoinError::is_cancelled`) is
+    /// accounted as joined, never as failed. Any nonzero value
+    /// makes `reap_complete` false and is surfaced to the caller
+    /// separately from `reap_unfinished`, so a failed cleanup can
+    /// never hide inside a complete-looking count.
+    pub reap_failed: usize,
 }
 
 /// Admission/body limits (RUN-005). Defaults per docs/specs/pack-format-v1.md.
@@ -318,10 +361,12 @@ impl HttpHost {
     ///
     /// M3-007-C: connection tasks are tracked; after the accept loop
     /// stops, in-flight work is ALLOWED to complete — the drain wait is
-    /// bounded by `drain_budget` (ADR-0031 posture). Connections that
-    /// finish are counted; on budget expiry the stragglers are force-
-    /// aborted and counted (M3-007-D), so the caller can report both
-    /// honestly.
+    /// bounded by the absolute force deadline carried on the shutdown
+    /// channel (spec B3: the one trusted shutdown plan's T+drain+
+    /// interrupt instant, NOT a budget re-derived from when this loop
+    /// happens to wake). Connections that finish are counted; at the
+    /// deadline the stragglers are force-aborted and counted
+    /// (M3-007-D), so the caller can report both honestly.
     ///
     /// #1422: completed connection tasks are reaped (joined) WHILE
     /// SERVING, not only after shutdown. Tokio's `JoinSet` retains a task
@@ -336,7 +381,10 @@ impl HttpHost {
         self,
         listener: TcpListener,
         handler: H,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        mut shutdown: tokio::sync::watch::Receiver<Option<Instant>>,
+        // Fallback bound only if the channel closes without ever
+        // carrying a deadline; production always sends the plan's
+        // absolute force instant.
         drain_budget: std::time::Duration,
     ) -> std::io::Result<ServeDrain>
     where
@@ -349,14 +397,101 @@ impl HttpHost {
         // cumulative across serve() calls on a cloned host, so drain
         // accounting tracks this call's reaps locally.
         let mut reaped_while_serving: u64 = 0;
+        // Connection tasks whose cleanup FAILED abnormally while
+        // still serving (panicked handler/cleanup drop reaped by
+        // the serving loop). This must reach the final outcome:
+        // accounting that only starts at drain would report a
+        // clean exit 0 for a cleanup failure already observed.
+        let mut cleanup_failed_while_serving: usize = 0;
+        // Clean joins consumed by the serving loop AFTER a
+        // shutdown force deadline was already published and its
+        // reap cutoff had passed (serve future parked in the
+        // serving select, resuming late with signal and join both
+        // ready). Unproven like any late drain join: carried
+        // into drain accounting as unfinished, never silently
+        // reaped-while-serving into a false-clean outcome.
+        let mut late_unproven_while_serving: usize = 0;
         // M3-007-C: hyper's graceful-shutdown watcher. When triggered it
         // closes IDLE keep-alive connections immediately and lets
         // IN-FLIGHT requests finish before their connection closes.
         let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-        loop {
+        // The shutdown deadline may already be published before this
+        // loop starts (signal raced startup): `changed()` would not
+        // fire for a value this receiver was cloned after, so check
+        // the current value first and on every wake.
+        let force_deadline = loop {
+            if let Some(deadline) = *shutdown.borrow() {
+                break deadline;
+            }
+            // Biased, signal first: the shutdown signal wins
+            // reliably when it and a connection join (or accept)
+            // are ready at the same wake — an unbiased select
+            // could consume the join first at the serving→drain
+            // transition and bypass the reap-deadline proof rule
+            // below. Join before accept so sustained accept load
+            // cannot starve reaping (#1422 accumulation).
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() { break; }
+                biased;
+                changed = shutdown.changed() => {
+                    match changed {
+                        Ok(()) => {
+                            if let Some(deadline) = *shutdown.borrow() { break deadline; }
+                        }
+                        // Sender closed. If it published a deadline
+                        // first, honor it; otherwise this is the
+                        // stated fallback: drain bounded by
+                        // `drain_budget` from closure. Ignoring the
+                        // Err would leave this branch immediately
+                        // ready forever with `None` and never drain.
+                        Err(_) => {
+                            if let Some(deadline) = *shutdown.borrow() {
+                                break deadline;
+                            }
+                            break Instant::now() + drain_budget;
+                        }
+                    }
+                }
+                // #1422: reap finished connection tasks during serving so
+                // completed entries cannot accumulate until shutdown. The
+                // branch is disabled while the set is empty; join_next is
+                // cancel-safe, and serving-phase reaps go to the gauge.
+                // Only a late-unproven or failed transition join carries
+                // into drain accounting (below).
+                joined = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(joined) = joined {
+                        self.shared.connections_reaped.fetch_add(1, Ordering::Relaxed);
+                        // Recheck the published plan even though
+                        // the biased select prefers the signal:
+                        // a join consumed around the
+                        // serving→drain transition is classified
+                        // by the same deadline/proof rule as
+                        // every drain join path. A clean join
+                        // first observed after the reap cutoff
+                        // is unproven (unfinished), never a
+                        // serving reap into a false-clean exit;
+                        // an observed abnormal failure is sticky
+                        // either way. Expected cancellation
+                        // counts as joined.
+                        match classify_transition_join(
+                            matches!(&joined, Err(e) if !e.is_cancelled()),
+                            *shutdown.borrow(),
+                            Instant::now(),
+                            drain_budget,
+                        ) {
+                            DrainJoinClass::Completed => {
+                                reaped_while_serving += 1;
+                            }
+                            DrainJoinClass::Failed => {
+                                // Observed failure: still a serving
+                                // reap, and sticky in the outcome.
+                                reaped_while_serving += 1;
+                                cleanup_failed_while_serving += 1;
+                            }
+                            DrainJoinClass::LateUnproven => {
+                                late_unproven_while_serving += 1;
+                            }
+                        }
+                    }
                 }
                 accepted = listener.accept() => {
                     let (stream, peer_addr) = match accepted {
@@ -388,25 +523,38 @@ impl HttpHost {
                         }
                     });
                 }
-                // #1422: reap finished connection tasks during serving so
-                // completed entries cannot accumulate until shutdown. The
-                // branch is disabled while the set is empty; join_next is
-                // cancel-safe, and serving-phase reaps go to the gauge,
-                // never into drain accounting.
-                joined = connections.join_next(), if !connections.is_empty() => {
-                    if joined.is_some() {
-                        self.shared.connections_reaped.fetch_add(1, Ordering::Relaxed);
-                        reaped_while_serving += 1;
-                    }
-                }
             }
-        }
+        };
         // M3-007-C/D: allow bounded in-flight completion. Idle
         // keep-alive connections close at once; every in-flight request
         // is allowed to finish; stragglers that outlive the drain
         // budget are force-aborted (M3-007-D).
         let mut completed: usize = 0;
-        let deadline = tokio::time::Instant::now() + drain_budget;
+        // Clean joins first OBSERVED after the absolute reap
+        // deadline (runtime starvation: the serve future only
+        // resumed then, with the result and the deadline timer
+        // both ready). Not proof of cleanup by the deadline:
+        // counted unfinished, never completed, on every join
+        // path — including any already consumed at the
+        // serving→drain transition above.
+        let mut late_unproven: usize = late_unproven_while_serving;
+        // Connection tasks whose cleanup panicked — while serving
+        // (above) or during drain: accounted as failed, never as
+        // completed, and they make the cleanup outcome incomplete
+        // below. One accumulator across both phases.
+        let mut cleanup_failed: usize = cleanup_failed_while_serving;
+        // Hard abort at the plan's absolute force instant (T+12s by
+        // default), however late this loop woke. `drain_budget` is
+        // only a fallback ceiling if that instant is somehow beyond
+        // it from signal receipt — it never extends the deadline.
+        let deadline_std = force_deadline.min(Instant::now() + drain_budget);
+        let deadline = tokio::time::Instant::from_std(deadline_std);
+        // Absolute reap deadline, fixed BEFORE any abort: force
+        // deadline + FORCE_REAP_BUDGET. Reap accounting below only
+        // accepts joins proven at or before this instant, so a
+        // cleanup finishing late — or this future resuming late —
+        // cannot retroactively complete the reap.
+        let reap_deadline = deadline_std + FORCE_REAP_BUDGET;
         let graceful_wait = graceful.shutdown();
         tokio::pin!(graceful_wait);
         let mut graceful_done = false;
@@ -424,8 +572,21 @@ impl HttpHost {
                     graceful_done = true;
                 }
                 joined = connections.join_next() => {
-                    if joined.is_some() {
-                        completed += 1;
+                    // Same deadline/proof rule as the post-abort
+                    // reaper: if this future only resumed after
+                    // the reap deadline, a ready clean result is
+                    // unproven, not completed. An observed
+                    // abnormal failure is preserved either way.
+                    if let Some(joined) = joined {
+                        match classify_drain_join(
+                            matches!(&joined, Err(e) if !e.is_cancelled()),
+                            Instant::now(),
+                            reap_deadline,
+                        ) {
+                            DrainJoinClass::Completed => completed += 1,
+                            DrainJoinClass::Failed => cleanup_failed += 1,
+                            DrainJoinClass::LateUnproven => late_unproven += 1,
+                        }
                     }
                 }
                 _ = tokio::time::sleep_until(deadline) => {
@@ -435,9 +596,21 @@ impl HttpHost {
         };
         if timed_out {
             // Collect any results that became ready at the deadline
-            // before classifying the remainder as stragglers.
-            while connections.try_join_next().is_some() {
-                completed += 1;
+            // before classifying the remainder as stragglers — under
+            // the same deadline/proof rule: a clean result first
+            // observed after the reap deadline (this future resumed
+            // late, timer and result both ready) is unproven, not
+            // completed; observed abnormal failures are preserved.
+            while let Some(joined) = connections.try_join_next() {
+                match classify_drain_join(
+                    matches!(&joined, Err(e) if !e.is_cancelled()),
+                    Instant::now(),
+                    reap_deadline,
+                ) {
+                    DrainJoinClass::Completed => completed += 1,
+                    DrainJoinClass::Failed => cleanup_failed += 1,
+                    DrainJoinClass::LateUnproven => late_unproven += 1,
+                }
             }
             if !connections.is_empty() {
                 // M3-007-D: the budget fired with ACTIVE stragglers
@@ -446,17 +619,130 @@ impl HttpHost {
                 // handler future and runs its `CancelOnDrop` guard — the
                 // ownership binding settles and `Engine::cancel` is
                 // delivered exactly once; pending native ops are aborted
-                // by the worker's settlement owner. Reaping is bounded
-                // host-side work (guard drops only; no JS executes).
+                // by the worker's settlement owner. Guard drops are
+                // lock-free by construction, and the reap below is
+                // additionally capped (FORCE_REAP_BUDGET) so even a
+                // blocked cleanup cannot extend the force bound.
                 let aborted = connections.len();
                 connections.abort_all();
                 // Reap without counting: aborted stragglers are reported
-                // as aborted, never as completed.
-                while connections.join_next().await.is_some() {}
+                // as aborted, never as completed. Bounded second
+                // wait until the absolute reap deadline (force
+                // deadline + FORCE_REAP_BUDGET, fixed above): a
+                // blocked cleanup drop must not extend serve()
+                // past that deadline, and a late-resuming serve
+                // future cannot count joins proven after it. The
+                // cap timer
+                // runs on its own OS thread, NOT the tokio timer:
+                // a synchronous blocked drop can occupy the runtime
+                // worker that would otherwise service the timer, so
+                // an async timeout alone does not bound this wait
+                // (observed: reap returned only after the 3s blocked
+                // cleanup finished). At the cap, unfinished cleanup
+                // is simply no longer awaited — the reap task is
+                // detached (dropping its JoinHandle), there is no
+                // background reaper, and the aborted tasks finish
+                // on their own threads.
+                // Account every join so the cap outcome is
+                // explicit: the caller learns whether connection
+                // cleanup actually finished, failed abnormally, or
+                // was left unfinished on its runtime. A cancelled
+                // task is the expected abort outcome (its cleanup
+                // drops ran) and counts as joined; a panicked
+                // cleanup counts as failed, never as finished.
+                // One packed atomic (joined in the high half,
+                // failed in the low half) so the cap snapshot is
+                // a single load: two separate counters could be
+                // read across a detached reaper update and report
+                // complete with a failure landing between reads.
+                let accounted = Arc::new(AtomicU64::new(0));
+                let accounted_reap = Arc::clone(&accounted);
+                let reap_task = tokio::spawn(async move {
+                    while let Some(result) = connections.join_next().await {
+                        // Deadline-bound accounting, same rule as
+                        // the pre-reaper join paths: only a clean
+                        // join proven at or before the absolute
+                        // reap deadline counts. A clean join
+                        // observed after it — cleanup finished
+                        // late, or this reap task / the serve
+                        // future only resumed after the cap —
+                        // stays unaccounted (unfinished), never
+                        // complete. An observed abnormal failure
+                        // is preserved as failed either way; it
+                        // can never upgrade completeness.
+                        match classify_drain_join(
+                            matches!(&result, Err(e) if !e.is_cancelled()),
+                            Instant::now(),
+                            reap_deadline,
+                        ) {
+                            DrainJoinClass::Completed => {
+                                accounted_reap.fetch_add(1 << 32, Ordering::SeqCst);
+                            }
+                            DrainJoinClass::Failed => {
+                                accounted_reap.fetch_add(1, Ordering::SeqCst);
+                            }
+                            DrainJoinClass::LateUnproven => {}
+                        }
+                    }
+                });
+                let (cap_tx, cap_rx) = tokio::sync::oneshot::channel::<()>();
+                // Builder::spawn, never thread::spawn: resource
+                // exhaustion must not panic past abort_all and
+                // skip the bounded/incomplete exit path. On
+                // spawn failure the closure (and cap sender) is
+                // dropped, cap_rx resolves Err immediately, and
+                // the reap is reported unfinished/incomplete.
+                let _ = std::thread::Builder::new()
+                    .name("velqu-reap-cap".into())
+                    .spawn(move || {
+                        // Sleep until the ABSOLUTE reap deadline,
+                        // not a relative budget from spawn: a late
+                        // force branch does not push the cap out.
+                        std::thread::sleep(reap_deadline.saturating_duration_since(Instant::now()));
+                        let _ = cap_tx.send(());
+                    });
+                // The reap task's own outcome is checked, never
+                // assumed: a panicked reaper is not a finished
+                // reap. Cap expiry is distinguished from the
+                // reaper ending, because only the latter can be
+                // abnormal.
+                enum ReapWait {
+                    ReaperEnded(bool),
+                    CapFired,
+                }
+                let reap_wait = tokio::select! {
+                    result = reap_task => ReapWait::ReaperEnded(result.is_ok()),
+                    _ = cap_rx => {
+                        // Cap reached: reap_task's JoinHandle drops
+                        // here, detaching it; serve() returns now and
+                        // reports the unfinished cleanup below.
+                        ReapWait::CapFired
+                    }
+                };
+                let (reap_joined, reap_failed_count) =
+                    unpack_reap_accounted(accounted.load(Ordering::SeqCst));
+                let reap_failed = cleanup_failed + reap_failed_count;
+                // Plus any clean join already consumed pre-reaper
+                // but first observed after the reap deadline.
+                let reap_unfinished =
+                    aborted.saturating_sub(reap_joined + reap_failed_count) + late_unproven;
+                // Completeness comes from accounted joins: every
+                // aborted task joined (cancelled counts, cleanup
+                // ran), none failed, none unaccounted. A finished
+                // reap task never upgrades unaccounted/failed
+                // cleanup; cap expiry after every task was
+                // already accounted does not downgrade it; a
+                // reaper that ended abnormally never completes.
+                let reap_complete = reap_unfinished == 0
+                    && reap_failed == 0
+                    && !matches!(reap_wait, ReapWait::ReaperEnded(false));
                 return Ok(ServeDrain {
                     completed,
                     aborted,
                     reaped_while_serving,
+                    reap_complete,
+                    reap_unfinished,
+                    reap_failed,
                 });
             }
         }
@@ -464,11 +750,102 @@ impl HttpHost {
             completed,
             aborted: 0,
             reaped_while_serving,
+            // Every connection task was joined above, but cleanup
+            // is complete only if none of those joins failed
+            // abnormally AND every clean join was observed at or
+            // before the reap deadline. An empty set here proves
+            // nothing by itself: under runtime starvation this
+            // future may have consumed an already-ready clean
+            // result only after the deadline.
+            reap_complete: cleanup_failed == 0 && late_unproven == 0,
+            reap_unfinished: late_unproven,
+            reap_failed: cleanup_failed,
         })
     }
 
     pub fn active_requests(&self) -> usize {
         self.shared.queue.available_permits()
+    }
+}
+
+/// Decode the packed reap counter: joined in the high 32 bits,
+/// failed in the low 32 bits. One atomic load gives one
+/// consistent snapshot even while a detached reaper still runs.
+fn unpack_reap_accounted(packed: u64) -> (usize, usize) {
+    ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize)
+}
+
+/// A reap join counts only when proven at or before the absolute
+/// reap deadline. Observation after the deadline — however the
+/// delay arose — is not proof of cleanup by the deadline and
+/// fails closed as unfinished.
+fn reap_join_within_deadline(observed_at: Instant, reap_deadline: Instant) -> bool {
+    observed_at <= reap_deadline
+}
+
+/// Classification of one connection join, shared by every join
+/// path (serving→drain transition, drain select arm, deadline
+/// `try_join_next` sweep, post-abort reaper) so no path can
+/// bypass the proof rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainJoinClass {
+    /// Clean (or expected-cancellation) join observed at or before
+    /// the reap deadline: cleanup proven by the cutoff.
+    Completed,
+    /// Abnormal failure (panicked cleanup) actually observed.
+    /// Preserved whenever observed, before or after the cutoff:
+    /// it is a fact about cleanup, and it never upgrades
+    /// completeness.
+    Failed,
+    /// Clean join first observed after the reap deadline. The
+    /// task may well have finished earlier, but nothing proved
+    /// it by the cutoff — unfinished, never completed.
+    LateUnproven,
+}
+
+fn classify_drain_join(
+    abnormal_failure: bool,
+    observed_at: Instant,
+    reap_deadline: Instant,
+) -> DrainJoinClass {
+    if abnormal_failure {
+        DrainJoinClass::Failed
+    } else if reap_join_within_deadline(observed_at, reap_deadline) {
+        DrainJoinClass::Completed
+    } else {
+        DrainJoinClass::LateUnproven
+    }
+}
+
+/// Classification of a join consumed by the SERVING loop around
+/// the serving→drain transition. With no shutdown deadline
+/// published yet there is no cutoff: clean is completed, an
+/// observed abnormal failure is failed. Once a force deadline
+/// IS published, the same proof rule as drain applies, with the
+/// reap cutoff derived exactly as the drain phase derives it
+/// (force deadline capped by the drain budget from observation,
+/// plus `FORCE_REAP_BUDGET`): a clean join first observed after
+/// that cutoff is unproven, however ready it was when the serve
+/// future resumed; an abnormal failure stays failed.
+fn classify_transition_join(
+    abnormal_failure: bool,
+    published_force_deadline: Option<Instant>,
+    observed_at: Instant,
+    drain_budget: Duration,
+) -> DrainJoinClass {
+    match published_force_deadline {
+        None => {
+            if abnormal_failure {
+                DrainJoinClass::Failed
+            } else {
+                DrainJoinClass::Completed
+            }
+        }
+        Some(force_deadline) => classify_drain_join(
+            abnormal_failure,
+            observed_at,
+            force_deadline.min(observed_at + drain_budget) + FORCE_REAP_BUDGET,
+        ),
     }
 }
 
@@ -716,6 +1093,103 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reap_accounted_snapshot_is_consistent() {
+        // Packed single-load snapshot: joined/failed can never
+        // be read across a detached reaper update.
+        assert_eq!(unpack_reap_accounted(0), (0, 0));
+        assert_eq!(unpack_reap_accounted(3 << 32), (3, 0));
+        assert_eq!(unpack_reap_accounted((2 << 32) | 1), (2, 1));
+        assert_eq!(unpack_reap_accounted(1), (0, 1));
+    }
+
+    #[test]
+    fn reap_join_after_absolute_deadline_never_counts() {
+        let deadline = Instant::now();
+        assert!(reap_join_within_deadline(
+            deadline - Duration::from_millis(1),
+            deadline
+        ));
+        assert!(reap_join_within_deadline(deadline, deadline));
+        assert!(!reap_join_within_deadline(
+            deadline + Duration::from_millis(1),
+            deadline
+        ));
+    }
+
+    #[test]
+    fn drain_join_classification_cutoff_and_failure_preservation() {
+        let deadline = Instant::now();
+        let before = deadline - Duration::from_millis(1);
+        let after = deadline + Duration::from_millis(1);
+        // Clean joins: proven only at or before the cutoff.
+        assert_eq!(
+            classify_drain_join(false, before, deadline),
+            DrainJoinClass::Completed
+        );
+        assert_eq!(
+            classify_drain_join(false, deadline, deadline),
+            DrainJoinClass::Completed
+        );
+        assert_eq!(
+            classify_drain_join(false, after, deadline),
+            DrainJoinClass::LateUnproven
+        );
+        // Observed abnormal failures are preserved either side of
+        // the cutoff — never dropped, never completed.
+        assert_eq!(
+            classify_drain_join(true, before, deadline),
+            DrainJoinClass::Failed
+        );
+        assert_eq!(
+            classify_drain_join(true, after, deadline),
+            DrainJoinClass::Failed
+        );
+    }
+
+    #[test]
+    fn transition_join_classification_published_cutoff() {
+        // Serving→drain transition: the join arm rechecks the
+        // published plan, so signal+join both ready after the
+        // cutoff can never classify clean, whichever arm the
+        // biased select takes.
+        let force = Instant::now();
+        let budget = Duration::from_secs(10);
+        let cutoff = force + FORCE_REAP_BUDGET;
+        // No deadline published yet: no cutoff applies.
+        assert_eq!(
+            classify_transition_join(false, None, cutoff + Duration::from_secs(60), budget),
+            DrainJoinClass::Completed
+        );
+        assert_eq!(
+            classify_transition_join(true, None, force, budget),
+            DrainJoinClass::Failed
+        );
+        // Published: clean proven only at or before the cutoff.
+        assert_eq!(
+            classify_transition_join(false, Some(force), cutoff, budget),
+            DrainJoinClass::Completed
+        );
+        assert_eq!(
+            classify_transition_join(
+                false,
+                Some(force),
+                cutoff + Duration::from_millis(1),
+                budget
+            ),
+            DrainJoinClass::LateUnproven
+        );
+        // Abnormal failure sticky on both sides of the cutoff.
+        assert_eq!(
+            classify_transition_join(true, Some(force), force, budget),
+            DrainJoinClass::Failed
+        );
+        assert_eq!(
+            classify_transition_join(true, Some(force), cutoff + Duration::from_millis(1), budget),
+            DrainJoinClass::Failed
+        );
+    }
 
     #[test]
     fn forwarded_headers_are_data_not_identity() {
