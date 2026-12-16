@@ -485,19 +485,26 @@ fn startup_ready_line_detached_with_blocked_stdout() {
 }
 
 const SIGNAL_SPAWN_FAILURE_CHILD_ENV: &str = "VELQU_SIGNAL_SPAWN_FAILURE_CHILD";
+const SIGNAL_SPAWN_FAILURE_FILE_CHILD_ENV: &str = "VELQU_SIGNAL_SPAWN_FAILURE_FILE_CHILD";
 
-/// Regression (Astra P2, #1453): signal-thread spawn failure
-/// rejects startup with exit 2, but SIGTERM/SIGINT are already
-/// blocked and no consumer/watchdog exists — a synchronous
-/// `eprintln!` diagnostic to a full, undrained stderr pipe
-/// would block the process before exit 2 forever. Child: fill
-/// its stderr pipe completely (nonblocking writes until
-/// EAGAIN, flags then restored to blocking), then run the
-/// exact rejection path `run()` uses. Parent never drains
-/// stderr and asserts bounded exit 2.
+/// Regression (Astra/Dot P2, #1453): signal-thread spawn
+/// failure rejects startup with exit 2, but SIGTERM/SIGINT are
+/// already blocked and no consumer/watchdog exists — any
+/// stderr diagnostic could block before exit 2 forever: a full
+/// undrained pipe stalls a blocking write, and `O_NONBLOCK`
+/// does not make regular-file writes (stalled log storage)
+/// nonblocking. The rejection therefore does no stderr I/O.
+/// Child 1: fill its stderr pipe completely, then run the
+/// exact rejection path `run()` uses; parent never drains and
+/// asserts bounded exit 2. Child 2: stderr is a regular file;
+/// parent asserts exit 2 and the file stayed empty, proving
+/// no write was attempted on that fd type either.
 #[cfg(unix)]
 #[test]
 fn signal_thread_spawn_failure_rejects_bounded_with_full_stderr_pipe() {
+    if std::env::var_os(SIGNAL_SPAWN_FAILURE_FILE_CHILD_ENV).is_some() {
+        std::process::exit(velqu_runtime::reject_startup_without_signal_thread());
+    }
     if std::env::var_os(SIGNAL_SPAWN_FAILURE_CHILD_ENV).is_some() {
         // SAFETY: fcntl/write on fd 2 in the child only.
         unsafe {
@@ -569,6 +576,37 @@ fn signal_thread_spawn_failure_rejects_bounded_with_full_stderr_pipe() {
         started.elapsed() < bound,
         "rejection bounded despite full stderr pipe: {:?}",
         started.elapsed()
+    );
+
+    // Regular-file stderr: O_NONBLOCK would not protect a
+    // write here, so the rejection must not write at all.
+    let log_path = std::env::temp_dir().join(format!(
+        "velqu-signal-spawn-failure-{}.log",
+        std::process::id()
+    ));
+    let log = std::fs::File::create(&log_path).expect("create stderr log file");
+    let status = Command::new(&exe)
+        .args([
+            "--exact",
+            "signal_thread_spawn_failure_rejects_bounded_with_full_stderr_pipe",
+            "--nocapture",
+        ])
+        .env(SIGNAL_SPAWN_FAILURE_FILE_CHILD_ENV, "1")
+        .stdout(Stdio::null())
+        .stderr(log)
+        .status()
+        .expect("run file-stderr child");
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "spawn failure rejects startup with exit 2 (regular-file stderr)"
+    );
+    let written = std::fs::read(&log_path).expect("read stderr log file");
+    let _ = std::fs::remove_file(&log_path);
+    assert!(
+        written.is_empty(),
+        "rejection must not write to stderr at all, wrote {} bytes",
+        written.len()
     );
 }
 

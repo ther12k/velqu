@@ -434,58 +434,20 @@ where
 }
 
 /// Startup rejection when the signal thread could not spawn
-/// (Astra P2): SIGTERM/SIGINT are already blocked and no
+/// (Astra/Dot P2): SIGTERM/SIGINT are already blocked and no
 /// consumer or watchdog exists, so this path must reach exit
-/// `2` without ever blocking. A synchronous `eprintln!` to a
-/// full, undrained stderr pipe would stall the process here
-/// permanently — no signal consumer, no watchdog, no exit.
-/// The diagnostic is therefore a best-effort NONBLOCKING write
-/// to fd 2 (dropped/truncated when the pipe has no room; no
-/// detached thread either, since thread spawn is exactly what
-/// just failed), and the exit code is the authoritative signal.
+/// `2` without ever blocking. It therefore performs NO stderr
+/// I/O at all: a synchronous write can stall permanently on a
+/// full undrained pipe, and `O_NONBLOCK` does not make writes
+/// to a regular file (e.g. a log on stalled network-backed
+/// storage) nonblocking — nor is mutating fd 2's flags safe,
+/// since they live on the shared open-file description. No
+/// detached writer either: thread spawn is exactly what just
+/// failed. Exit `2` is the only signal; the supervisor logs
+/// the rejection.
 #[cfg(unix)]
 pub fn reject_startup_without_signal_thread() -> i32 {
-    let line = format!(
-        "{}\n",
-        serde_json::json!({"level":"error","event":"startup.rejected","stage":"signal.thread","error":"could not spawn shutdown signal thread"})
-    );
-    write_stderr_nonblocking(line.as_bytes());
     2
-}
-
-/// Best-effort nonblocking write of `bytes` to stderr: flips
-/// fd 2 to `O_NONBLOCK`, writes what fits, restores the
-/// original flags. Never waits on an undrained pipe. Called
-/// only from the signal-thread spawn-failure path, before any
-/// other thread exists that could observe the flag flip.
-#[cfg(unix)]
-fn write_stderr_nonblocking(bytes: &[u8]) {
-    // SAFETY: fcntl/write on fd 2 with a valid buffer; flag
-    // flip is restored on every path below.
-    unsafe {
-        let flags = libc::fcntl(libc::STDERR_FILENO, libc::F_GETFL);
-        if flags < 0 {
-            return;
-        }
-        if libc::fcntl(libc::STDERR_FILENO, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            return;
-        }
-        let mut written = 0usize;
-        while written < bytes.len() {
-            let n = libc::write(
-                libc::STDERR_FILENO,
-                bytes[written..].as_ptr().cast::<libc::c_void>(),
-                bytes.len() - written,
-            );
-            if n <= 0 {
-                // EAGAIN (pipe full) or error: diagnostic is
-                // best-effort, drop the rest and return.
-                break;
-            }
-            written += n as usize;
-        }
-        let _ = libc::fcntl(libc::STDERR_FILENO, libc::F_SETFL, flags);
-    }
 }
 
 /// Run the server to completion; returns the process exit code.
@@ -591,9 +553,9 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
     };
     #[cfg(unix)]
     if !spawn_shutdown_signal_thread(on_signal) {
-        // Nonblocking diagnostic + exit 2 (Astra P2): signals
-        // are blocked with no consumer/watchdog, so a blocking
-        // stderr write here could stall startup forever.
+        // Exit 2 with no stderr I/O (Astra/Dot P2): signals
+        // are blocked with no consumer/watchdog, so any write
+        // here could stall startup forever.
         return reject_startup_without_signal_thread();
     }
     let t0 = Instant::now();

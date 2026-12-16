@@ -387,10 +387,12 @@ boundary can starve the host abort timer and the reap cap
 stall the signal thread after arming, but neither can starve
 the watchdog. The guarantee is scoped to a watchdog that
 successfully armed; failure to spawn the signal thread rejects
-startup with exit `2` and a best-effort nonblocking stderr
-diagnostic (signals are already blocked with no consumer or
-watchdog, so a blocking write to a full pipe must never stall
-the rejection), and a shutdown completing normally exits first so the
+startup with exit `2` and NO stderr I/O (signals are already
+blocked with no consumer or watchdog, so a write must never
+stall the rejection: a full pipe blocks a blocking write, and
+`O_NONBLOCK` does not make regular-file writes nonblocking;
+exit `2` is the only signal and the supervisor logs it), and a
+shutdown completing normally exits first so the
 watchdog never fires. A watchdog exit may carry no
 `shutdown.complete` report (a report may already have been
 emitted before a later teardown stall) — exit `4` is the
