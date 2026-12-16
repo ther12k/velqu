@@ -932,7 +932,7 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
         // (Phase 4 footprint = one worker's slot capacity)
         // without ever exceeding the bound.
         let slot_capacity = limits.max_queue.max(1) as u64;
-        let health = Arc::new(serve::MultiEngineHealth::with_configs(
+        let health = Arc::new(serve::MultiEngineHealth::with_capacities(
             engines.iter().map(|e| e.health()).collect(),
             slot_capacity
                 .saturating_mul(startup_workers.max(1) as u64)
@@ -942,6 +942,9 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 replacement_footprint_units: slot_capacity,
                 ..q_capabilities::RestartConfig::default()
             },
+            // Phase 5: per-slot admission capacity drives
+            // saturation hysteresis + same-population metrics.
+            vec![slot_capacity; engines.len()],
         ));
         // Publish health to the signal handler, THEN check for
         // a plan captured during startup (the handler records

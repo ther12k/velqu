@@ -816,6 +816,42 @@ Readiness: `fleet_ready` per B1 formula; body reports healthy/eligible/
 total so degraded or saturated capacity is visible without failing
 health. Liveness stays process/listener only.
 
+Implementation status (Phase 5): `AdmissionCoordinator::metrics_snapshot`
+samples the fleet under ONE coordinator lock acquisition after syncing
+saturation hysteresis from committed load (per-slot capacities configured
+by the runtime; heterogeneous capacities supported; capacity 0 =
+unconfigured, saturation undriven, never guessed). Worker counts, slot
+capacities, and live units (reserved queued + started unacked, bound to
+the current generation) partition by the same sampled states;
+retired-generation records and footprint report separately as
+noneligible / `retired_footprint_units`, never in admission denominators.
+`slots_available_for_admission = min(capacity_eligible - live_eligible,
+aggregate physical headroom)`, zero while draining/latched. The snapshot
+also carries logical pending, the physical ledger + headroom, detached
+work, replacement builds/deferred/detached footprint, saturation
+transitions, delivery delivered/suppressed, rejections by typed reason,
+drain completed/aborted, latch state/epoch/timestamp/cause scopes, and
+per-worker queue pending + restart-budget remaining. Surfaces:
+`GET /health/ready` body (healthy/eligible/saturated/quarantined/
+recovering/total + admissionAllowed, status decided by the same
+snapshot), the drain-time `ops.worker.status` `fleet` object (with
+`slots.capacity` now fleet-summed, same population as `slots.live`), and
+native `/metrics` fleet gauges with closed label sets (still no engine
+mutex on the scrape path). Per-worker state divergence is documented in
+`docs/beta/RUNTIME-PROFILES.md`. Honest gaps: circuit-breaker state per
+route and quarantine events by severity/class are not in this snapshot
+(cumulative poison events remain in ops status);
+`physical_bound_reduction_deferred` has no bound-reduction API yet;
+stuck-generation count remains on the drain snapshot, not the fleet
+snapshot; detector/operator wiring for the integrity latch and the
+`reset_restart_budget` operator surface are still absent. Acceptance
+rows closed by this phase: `eligible_capacity_metrics`,
+`capacity_with_quarantined_live_slots`, `all_saturated_health_readiness`
+(coordinator level), `saturation_hysteresis` (load-driven), degraded
+readiness counts; earlier phases closed their rows as implemented, and
+rows without a named test in tree remain open — no production-readiness
+claim.
+
 ## Gap analysis vs PR #1436 head a7c15f45
 
 Revalidate after rebase onto current master before implementation.

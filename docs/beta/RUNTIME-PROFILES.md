@@ -31,6 +31,23 @@ The profile is part of the runtime configuration and inspect/build evidence.
 It does not change the route contract or make application code a hostile-code
 sandbox; same-process QuickJS still executes trusted application code only.
 
+## Per-worker state divergence (`service:N`)
+
+Each worker is an independent QuickJS runtime. Per-worker JS state is
+**not shared**: module-level state, in-memory caches, and counters exist
+once per worker and may diverge between workers. Requests are admitted
+round-robin over eligible workers with no affinity — consecutive requests
+from one client may land on different workers and observe different
+module-level state. Handlers must not assume cross-request consistency
+from in-process state; shared state belongs in external stores (database,
+cache service). A quarantined worker is replaced by a fresh generation
+with empty worker-local state; other workers keep serving, and fleet
+readiness (`GET /health/ready`) stays green while at least one worker is
+healthy — its body reports healthy/eligible/total counts so degraded or
+saturated capacity is visible without failing health. Saturation is
+load, not health failure: an all-saturated fleet stays ready and rejects
+admission with a typed `saturated` 503.
+
 ## Fail-closed grammar
 
 Only these values are accepted:
