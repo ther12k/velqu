@@ -413,6 +413,19 @@ impl MultiEngineHealth {
             .collect()
     }
 
+    /// Current handles WITH their generation, sampled in one
+    /// lock acquisition (Dot P2): a poison observation is bound
+    /// to the generation it was read from, so applying it after
+    /// a replacement publishes cannot quarantine the successor.
+    fn workers_snapshot_generation(&self) -> Vec<(u64, q_engine_quickjs::EngineHealth)> {
+        self.workers
+            .read()
+            .unwrap()
+            .iter()
+            .map(|slot| (slot.generation, slot.current.clone()))
+            .collect()
+    }
+
     /// Current + retired handles (fleet interrupt/latch arm,
     /// cumulative gauges): predecessor work still running on a
     /// retired generation must stay reachable.
@@ -530,13 +543,24 @@ impl MultiEngineHealth {
         self.coordinator.replacement_deferred_count()
     }
 
+    /// Replacement builds still physically unresolved (Dot P2
+    /// shutdown accounting).
+    pub fn replacement_builds_unresolved(&self) -> u64 {
+        self.coordinator.replacement_builds_unresolved()
+    }
+
+    /// Detached (unreaped) replacement footprint units charged.
+    pub fn detached_replacement_footprint_units(&self) -> u64 {
+        self.coordinator.detached_replacement_footprint_units()
+    }
+
     /// Reconcile engine-level poison into coordinator quarantine
     /// before any gate/admission decision (isolation, D3: one
     /// quarantined worker never closes admission for healthy peers).
     fn sync_quarantine(&self) {
-        for (i, w) in self.workers_snapshot().iter().enumerate() {
+        for (i, (generation, w)) in self.workers_snapshot_generation().iter().enumerate() {
             if w.is_quarantined() {
-                self.coordinator.quarantine(i);
+                self.coordinator.quarantine_generation(i, *generation);
             }
         }
     }
@@ -552,10 +576,10 @@ impl MultiEngineHealth {
     /// one-way (DrainGate never un-flips) and additionally
     /// latches directly via `begin_drain`, so a sampled-false
     /// drain cannot un-latch a coordinator already draining.
-    fn quarantine_flags(&self) -> Vec<bool> {
-        self.workers_snapshot()
+    fn quarantine_flags(&self) -> Vec<Option<u64>> {
+        self.workers_snapshot_generation()
             .iter()
-            .map(|w| w.is_quarantined())
+            .map(|(generation, w)| w.is_quarantined().then_some(*generation))
             .collect()
     }
 
@@ -1943,6 +1967,9 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                         q_capabilities::DispatchOutcome::RefusedSharedIntegrity => {
                             q_capabilities::TerminalOutcome::SharedIntegrityFailure
                         }
+                        q_capabilities::DispatchOutcome::RefusedWorkerUnavailable => {
+                            q_capabilities::TerminalOutcome::WorkerUnavailable
+                        }
                         _ => q_capabilities::TerminalOutcome::Cancelled,
                     },
                 );
@@ -1953,6 +1980,9 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 let (detail, label) = match dispatched {
                     q_capabilities::DispatchOutcome::RefusedSharedIntegrity => {
                         ("shared-integrity", "integrity.suppressed")
+                    }
+                    q_capabilities::DispatchOutcome::RefusedWorkerUnavailable => {
+                        ("worker-unavailable", "worker.unavailable")
                     }
                     _ => ("draining", "drain.aborted"),
                 };

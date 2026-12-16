@@ -1094,6 +1094,10 @@ pub enum DispatchOutcome {
     /// or integrity-tainted record); settled typed
     /// `SharedIntegrityFailure` under the coordinator lock.
     RefusedSharedIntegrity,
+    /// Refused because the owning generation is quarantined /
+    /// recovering / replaced; settled typed `WorkerUnavailable`
+    /// under the coordinator lock. Never misreported as draining.
+    RefusedWorkerUnavailable,
     /// Refused because the admission is no longer live dispatchable
     /// work (terminal, drain-forced, acked, never started, or its
     /// delivery already finalized — only `Unpublished` may dispatch).
@@ -1187,7 +1191,16 @@ struct SlotRecovery {
     /// quarantine. Drives the stability budget reset.
     healthy_since_ms: Option<u64>,
     /// The one active build for this slot, if `Recovering`.
+    /// Physical ownership: the ticket (and its footprint
+    /// reservation) stays here until the driver resolves it
+    /// joined/detached — drain only revokes publish eligibility
+    /// (`drain_abandoned`), never the charge (Dot P2).
     active: Option<ReplacementTicket>,
+    /// Drain linearized while `active` was building: install /
+    /// `complete_replacement` is refused, but the ticket remains
+    /// resolvable via fail / fail-detached so an unreaped build
+    /// stays charged and visible in shutdown accounting.
+    drain_abandoned: bool,
     /// Footprint units still charged live for completed
     /// replacements whose predecessor has not reached physical
     /// zero, keyed by predecessor generation (Dot P2): a second
@@ -1563,16 +1576,19 @@ impl CoordinatorInner {
             completed: 0,
             aborted: 0,
         });
-        // Shutdown abandons recovery (spec precedence): an
-        // in-flight build's footprint reservation is released
-        // exactly once and its ticket goes stale, so a late
-        // completion cannot resurrect a draining slot. A
-        // completed replacement's live footprint stays charged
-        // until its predecessor reaches physical zero — drain
-        // never releases physical accounting early.
+        // Shutdown abandons recovery publish eligibility (spec
+        // precedence, Dot P2): an in-flight build can no longer
+        // install/complete, but physical ownership is separate —
+        // its ticket and footprint reservation stay charged until
+        // the driver proves teardown (fail) or reports it
+        // unreaped (fail-detached). Releasing here would make a
+        // still-running build uncharged and invisible to final
+        // teardown accounting. A completed replacement's live
+        // footprint likewise stays charged until its predecessor
+        // reaches physical zero.
         for rec in &mut self.recovery {
-            if let Some(ticket) = rec.active.take() {
-                self.reserved = self.reserved.saturating_sub(ticket.footprint_units);
+            if rec.active.is_some() {
+                rec.drain_abandoned = true;
             }
         }
         for slot in &self.slots {
@@ -1691,10 +1707,10 @@ impl CoordinatorInner {
             return DispatchOutcome::RefusedNotLive;
         };
         if let Some(terminal) = record.terminal {
-            return if terminal == TerminalOutcome::SharedIntegrityFailure {
-                DispatchOutcome::RefusedSharedIntegrity
-            } else {
-                DispatchOutcome::RefusedNotLive
+            return match terminal {
+                TerminalOutcome::SharedIntegrityFailure => DispatchOutcome::RefusedSharedIntegrity,
+                TerminalOutcome::WorkerUnavailable => DispatchOutcome::RefusedWorkerUnavailable,
+                _ => DispatchOutcome::RefusedNotLive,
             };
         }
         if latched
@@ -1973,6 +1989,39 @@ impl AdmissionCoordinator {
         g.slots.get(idx).map(|s| s.state())
     }
 
+    /// Quarantine only if the slot still carries exactly
+    /// `generation` (Dot P2): a poison sample taken from a
+    /// predecessor must never quarantine its healthy successor
+    /// when the sampler resumes after RecoveryOk. The generation
+    /// check and the transition are one coordinator-lock step.
+    pub fn quarantine_generation(&self, idx: usize, generation: u64) -> Option<WorkerState> {
+        let mut g = self.inner.lock().unwrap();
+        let now = g.now_ms();
+        if g.slots.get(idx).map(|s| s.identity().generation) == Some(generation) {
+            g.quarantine_locked(idx, now);
+        }
+        g.slots.get(idx).map(|s| s.state())
+    }
+
+    /// Replacement builds still physically unresolved (ticket
+    /// active, footprint charged), including drain-abandoned
+    /// builds awaiting joined/detached resolution. Shutdown is
+    /// incomplete while this is nonzero (Dot P2).
+    pub fn replacement_builds_unresolved(&self) -> u64 {
+        let g = self.inner.lock().unwrap();
+        g.recovery.iter().filter(|r| r.active.is_some()).count() as u64
+    }
+
+    /// Footprint units charged live for detached (unreaped)
+    /// replacement builds, across all slots.
+    pub fn detached_replacement_footprint_units(&self) -> u64 {
+        let g = self.inner.lock().unwrap();
+        g.recovery
+            .iter()
+            .flat_map(|r| r.detached_footprints.iter().map(|(_, units)| *units))
+            .sum()
+    }
+
     pub fn restart_config(&self) -> RestartConfig {
         self.inner.lock().unwrap().restart_config
     }
@@ -2110,9 +2159,10 @@ impl AdmissionCoordinator {
         if active != Some(ticket) {
             return Err(ReplacementResolutionError::StaleTicket);
         }
-        if g.draining() {
-            // begin_drain already released the reservation and
-            // cleared the ticket; this is defensive only.
+        if g.draining() || g.recovery[idx].drain_abandoned {
+            // Publish eligibility revoked by drain; the ticket
+            // and its footprint charge REMAIN active until the
+            // driver resolves teardown joined/detached (Dot P2).
             return Err(ReplacementResolutionError::Draining);
         }
         if !proof.is_complete() {
@@ -2210,8 +2260,16 @@ impl AdmissionCoordinator {
                 .detached_footprints
                 .push((ticket.replacement_id, ticket.footprint_units));
         }
+        let draining = g.draining();
         let rec = &mut g.recovery[idx];
         rec.active = None;
+        rec.drain_abandoned = false;
+        if draining {
+            // Shutdown resolution, not a build failure: no
+            // failure streak / backoff is armed against a slot
+            // that is draining/stopped.
+            return;
+        }
         rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
         // 1s/2s/4s/8s/16s capped at 30s (defaults), plus bounded
         // deterministic jitter derived from the ticket id so
@@ -2258,10 +2316,10 @@ impl AdmissionCoordinator {
     pub fn replacement_snapshot_at(&self, idx: usize, now_ms: u64) -> Option<ReplacementSnapshot> {
         let mut g = self.inner.lock().unwrap();
         let cfg = g.restart_config;
+        let (identity, state) = g.slots.get(idx)?.snapshot();
         let rec = g.recovery.get_mut(idx)?;
         CoordinatorInner::prune_attempts(&mut rec.attempts, now_ms, cfg.window_ms);
         let attempts = rec.attempts.len() as u64;
-        let (identity, state) = g.slots[idx].snapshot();
         Some(ReplacementSnapshot {
             worker_index: idx,
             identity,
@@ -2849,14 +2907,21 @@ impl AdmissionCoordinator {
     /// cutoff while `begin_drain_plan` waits on this mutex. A
     /// flip after the re-read linearizes after this decision:
     /// that work is in-flight work the drain then waits on.
-    fn apply_gates_locked(g: &mut CoordinatorInner, draining: bool, quarantined: &[bool]) {
+    fn apply_gates_locked(g: &mut CoordinatorInner, draining: bool, quarantined: &[Option<u64>]) {
         // Published plan first: admission/start refuse from the
         // fence even if the gate flip has not been sampled.
         g.install_published_plan_locked();
         let now_ms = g.now_ms();
         for i in 0..g.slots.len() {
-            if quarantined.get(i).copied().unwrap_or(false) {
-                g.quarantine_locked(i, now_ms);
+            // Generation-fenced poison sample (Dot P2): Some(gen)
+            // quarantines only if the slot still carries exactly
+            // that generation under this lock; a stale predecessor
+            // sample resuming after RecoveryOk is dropped, never
+            // applied to the healthy successor.
+            if let Some(Some(generation)) = quarantined.get(i) {
+                if g.slots[i].identity().generation == *generation {
+                    g.quarantine_locked(i, now_ms);
+                }
             }
         }
         if draining {
@@ -2884,7 +2949,7 @@ impl AdmissionCoordinator {
         &self,
         invocation_id: u64,
         drain_gate: &DrainGate,
-        quarantined: &[bool],
+        quarantined: &[Option<u64>],
     ) -> Result<Admission, AdmissionRejection> {
         let mut g = self.inner.lock().unwrap();
         Self::apply_gates_locked(&mut g, drain_gate.is_draining(), quarantined);
@@ -3059,7 +3124,7 @@ impl Admission {
     pub fn start_with_gates(
         &self,
         drain_gate: &DrainGate,
-        quarantined: &[bool],
+        quarantined: &[Option<u64>],
     ) -> Result<(), AdmissionRejection> {
         // Recheck happens in start_inner under the lock; pass
         // the gate through by sampling inside the lock there.
@@ -3069,7 +3134,7 @@ impl Admission {
     fn start_inner_gate(
         &self,
         drain_gate: Option<&DrainGate>,
-        quarantined: &[bool],
+        quarantined: &[Option<u64>],
     ) -> Result<(), AdmissionRejection> {
         let mut phase = self.phase.lock().unwrap();
         if *phase != AdmissionPhase::Reserved {
@@ -3239,7 +3304,7 @@ impl Admission {
                 TerminalOutcome::WorkerUnavailable,
                 SettleKind::Aborted,
             );
-            return DispatchOutcome::RefusedNotLive;
+            return DispatchOutcome::RefusedWorkerUnavailable;
         }
         if !started
             || physical_acked
@@ -4107,20 +4172,20 @@ mod tests {
         let gate = DrainGate::new();
         let a = c.admit(1).unwrap();
         assert_eq!(
-            a.start_with_gates(&gate, &[true, false]),
+            a.start_with_gates(&gate, &[Some(0), None]),
             Err(AdmissionRejection::WorkerIneligible)
         );
         assert_eq!(c.ledger().committed(), 0, "reservation unwound");
         assert_eq!(c.worker_state(0), Some(WorkerState::Quarantined));
         let b = c.admit(2).unwrap();
         assert_eq!(b.worker_index(), 1);
-        assert_eq!(b.start_with_gates(&gate, &[true, false]), Ok(()));
+        assert_eq!(b.start_with_gates(&gate, &[Some(0), None]), Ok(()));
         b.acknowledge_terminal();
         // Drain in the snapshot latches and rejects typed.
         let d = c.admit(3).unwrap();
         gate.begin();
         assert_eq!(
-            d.start_with_gates(&gate, &[false, false]),
+            d.start_with_gates(&gate, &[None, None]),
             Err(AdmissionRejection::Draining)
         );
         assert_eq!(c.ledger().committed(), 0);
@@ -4723,7 +4788,7 @@ mod tests {
         let a = c.admit(1).unwrap();
         let _b = c.admit(2).unwrap();
         assert_eq!(
-            a.start_with_gates(&gate, &[false]),
+            a.start_with_gates(&gate, &[None]),
             Err(AdmissionRejection::Draining)
         );
         assert_eq!(c.admit(3).err(), Some(AdmissionRejection::Draining));
@@ -4757,11 +4822,11 @@ mod tests {
         // has no drain record and nobody applied drain_signalled.
         assert_eq!(c.drain_snapshot().phase, DrainPhase::Serving);
         assert_eq!(
-            a.start_with_gates(&gate, &[false]),
+            a.start_with_gates(&gate, &[None]),
             Err(AdmissionRejection::Draining)
         );
         assert_eq!(
-            c.admit_with_gates(2, &gate, &[false]).err(),
+            c.admit_with_gates(2, &gate, &[None]).err(),
             Some(AdmissionRejection::Draining)
         );
         assert_eq!(c.ledger().committed(), 0, "reservation unwound");
@@ -6084,7 +6149,7 @@ mod tests {
         let dispatched = std::cell::Cell::new(false);
         assert_eq!(
             stuck.dispatch_if_live(|_| dispatched.set(true)),
-            DispatchOutcome::RefusedNotLive
+            DispatchOutcome::RefusedWorkerUnavailable
         );
         assert!(!dispatched.get());
         assert_eq!(
@@ -6120,6 +6185,10 @@ mod tests {
 
     #[test]
     fn recovery_shutdown_dominance_abandons_build() {
+        // Dot P2: drain revokes publish eligibility only. The
+        // build ticket + footprint stay charged until the driver
+        // resolves teardown joined/detached; an unreaped build
+        // converts to a detached live charge, never uncharged.
         let c = AdmissionCoordinator::with_configs(1, 10, DrainConfig::default(), restart_cfg(2));
         c.quarantine_at(0, 0);
         let ticket = c.begin_replacement_at(0, 0).unwrap();
@@ -6127,18 +6196,91 @@ mod tests {
         c.begin_drain_at(0);
         assert_eq!(
             c.ledger().reserved,
-            0,
-            "build reservation released at drain"
+            2,
+            "build footprint stays charged at drain until teardown proven"
         );
+        assert_eq!(c.replacement_builds_unresolved(), 1);
         assert_eq!(
             c.complete_replacement_at(ticket, full_proof(), 0),
-            Err(ReplacementResolutionError::StaleTicket),
+            Err(ReplacementResolutionError::Draining),
             "late completion cannot resurrect a draining slot"
+        );
+        assert_eq!(
+            c.ledger().reserved,
+            2,
+            "refused completion keeps physical ownership charged"
         );
         assert_eq!(
             c.begin_replacement_at(0, 0),
             Err(ReplacementRejection::NotQuarantined)
         );
+        // Driver teardown timeout: detached resolution accepted
+        // after drain, footprint converts reserved -> live.
+        c.fail_replacement_detached_at(ticket, 0).unwrap();
+        assert_eq!(c.ledger().reserved, 0);
+        assert_eq!(c.ledger().live, 2, "unreaped build stays charged live");
+        assert_eq!(c.detached_replacement_footprint_units(), 2);
+        assert_eq!(c.replacement_builds_unresolved(), 0);
+        // Joined resolution after drain releases exactly once.
+        let c2 = AdmissionCoordinator::with_configs(1, 10, DrainConfig::default(), restart_cfg(2));
+        c2.quarantine_at(0, 0);
+        let t2 = c2.begin_replacement_at(0, 0).unwrap();
+        c2.begin_drain_at(0);
+        c2.fail_replacement_at(t2, 0).unwrap();
+        assert_eq!(c2.ledger().committed(), 0);
+        assert_eq!(c2.replacement_builds_unresolved(), 0);
+    }
+
+    #[test]
+    fn stale_poison_sample_cannot_quarantine_successor() {
+        // Dot P2 pause-at-snapshot / resume-after-publish: a
+        // poison sample carrying generation 0, applied after
+        // RecoveryOk published generation 1, must be dropped —
+        // the healthy successor stays Ready and no restart
+        // attempt is consumed. A current-generation sample
+        // still quarantines.
+        let c = AdmissionCoordinator::with_configs(1, 10, DrainConfig::default(), restart_cfg(1));
+        c.quarantine_at(0, 0);
+        let ticket = c.begin_replacement_at(0, 0).unwrap();
+        c.complete_replacement_at(ticket, full_proof(), 0).unwrap();
+        assert_eq!(c.worker_state(0), Some(WorkerState::Ready));
+        // Stale sample resumes now (admit + direct sync paths).
+        let gate = DrainGate::new();
+        let a = c.admit_with_gates(1, &gate, &[Some(0)]).unwrap();
+        assert_eq!(a.owner().identity.generation, 1);
+        assert_eq!(
+            c.worker_state(0),
+            Some(WorkerState::Ready),
+            "stale predecessor poison must not quarantine successor"
+        );
+        assert_eq!(c.quarantine_generation(0, 0), Some(WorkerState::Ready));
+        a.start_with_gates(&gate, &[Some(0)]).unwrap();
+        assert_eq!(c.worker_state(0), Some(WorkerState::Ready));
+        a.acknowledge_terminal();
+        drop(a);
+        // Current-generation poison still quarantines.
+        assert_eq!(
+            c.quarantine_generation(0, 1),
+            Some(WorkerState::Quarantined)
+        );
+    }
+
+    #[test]
+    fn spawn_failure_resolution_frees_next_slot() {
+        // Dot P2 driver sequence: worker-thread spawn fails for
+        // slot 0's ticket; resolving it as failed (backoff, not
+        // Recovering forever) lets the driver process slot 1.
+        let c = AdmissionCoordinator::with_configs(2, 10, DrainConfig::default(), restart_cfg(1));
+        c.quarantine_at(0, 0);
+        c.quarantine_at(1, 0);
+        let t0 = c.begin_replacement_at(0, 0).unwrap();
+        // Simulated fallible-spawn error resolution.
+        c.fail_replacement_at(t0, 0).unwrap();
+        assert_eq!(c.worker_state(0), Some(WorkerState::Quarantined));
+        assert_eq!(c.replacement_builds_unresolved(), 0);
+        let t1 = c.begin_replacement_at(1, 0).unwrap();
+        c.complete_replacement_at(t1, full_proof(), 0).unwrap();
+        assert_eq!(c.worker_state(1), Some(WorkerState::Ready));
     }
 
     #[test]
@@ -6157,7 +6299,7 @@ mod tests {
         let dispatched = std::cell::Cell::new(false);
         assert_eq!(
             old.dispatch_if_live(|_| dispatched.set(true)),
-            DispatchOutcome::RefusedNotLive
+            DispatchOutcome::RefusedWorkerUnavailable
         );
         assert!(!dispatched.get(), "enqueue closure must not run");
         assert_eq!(

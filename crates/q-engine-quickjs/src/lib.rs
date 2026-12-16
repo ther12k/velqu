@@ -329,12 +329,37 @@ pub struct QuickJsEngine {
 
 impl QuickJsEngine {
     /// Spawn a worker thread with an explicit thread name. `tokio_handle` drives native ops.
+    /// Panics on thread-spawn failure (startup path); the
+    /// replacement driver uses `try_spawn_named` so a transient
+    /// spawn error resolves its ticket instead of killing fleet
+    /// recovery (Dot P2).
     pub fn spawn_named(
         thread_name: String,
         config: QuickJsConfig,
         tokio_handle: tokio::runtime::Handle,
         mapper: Arc<dyn SourceMapper>,
     ) -> QuickJsEngine {
+        Self::try_spawn_named(thread_name, config, tokio_handle, mapper)
+            .expect("spawn quickjs worker thread")
+    }
+
+    /// Fallible `spawn_named` (Dot P2).
+    pub fn try_spawn_named(
+        thread_name: String,
+        config: QuickJsConfig,
+        tokio_handle: tokio::runtime::Handle,
+        mapper: Arc<dyn SourceMapper>,
+    ) -> std::io::Result<QuickJsEngine> {
+        Self::try_spawn_named_inner(thread_name, config, tokio_handle, mapper, None)
+    }
+
+    fn try_spawn_named_inner(
+        thread_name: String,
+        config: QuickJsConfig,
+        tokio_handle: tokio::runtime::Handle,
+        mapper: Arc<dyn SourceMapper>,
+        stack_size: Option<usize>,
+    ) -> std::io::Result<QuickJsEngine> {
         let (tx, rx) = std::sync::mpsc::channel::<WorkerMsg>();
         let worker_tx = tx.clone();
         let shared = Arc::new(WorkerShared::new());
@@ -342,38 +367,44 @@ impl QuickJsEngine {
         let bridge_counters = Arc::new(BridgeCounters::default());
         #[cfg(feature = "bench-instrumentation")]
         q_bridge::stage_timing::start_dumper("qengine");
-        let handle = std::thread::Builder::new()
-            .name(thread_name.clone())
-            .spawn({
-                let tx = worker_tx;
-                let shared = Arc::clone(&shared);
-                let last_error = Arc::clone(&last_error);
-                let bridge_counters = Arc::clone(&bridge_counters);
-                move || {
-                    let inner = worker::WorkerInner::new(
-                        config,
-                        bridge_counters,
-                        tokio_handle,
-                        mapper,
-                        shared.clone(),
-                        last_error.clone(),
-                    );
-                    match inner {
-                        Ok(w) => w.run(rx, tx),
-                        Err(e) => {
-                            *last_error.lock().unwrap() = Some(format!("engine init failed: {e}"));
-                            // drain until shutdown so senders do not block
-                            for msg in rx.iter() {
-                                if let WorkerMsg::Shutdown = msg {
-                                    break;
-                                }
+        let mut builder = std::thread::Builder::new().name(thread_name.clone());
+        if let Some(stack_size) = stack_size {
+            builder = builder.stack_size(stack_size);
+        }
+        let handle = builder.spawn({
+            let tx = worker_tx;
+            let shared = Arc::clone(&shared);
+            let last_error = Arc::clone(&last_error);
+            let bridge_counters = Arc::clone(&bridge_counters);
+            move || {
+                let inner = worker::WorkerInner::new(
+                    config,
+                    bridge_counters,
+                    tokio_handle,
+                    mapper,
+                    shared.clone(),
+                    last_error.clone(),
+                );
+                match inner {
+                    Ok(w) => w.run(rx, tx),
+                    Err(e) => {
+                        *last_error.lock().unwrap() = Some(format!("engine init failed: {e}"));
+                        // drain until shutdown so senders do not block
+                        for msg in rx.iter() {
+                            if let WorkerMsg::Shutdown = msg {
+                                break;
                             }
                         }
                     }
                 }
-            })
-            .expect("spawn quickjs worker thread");
-        QuickJsEngine {
+                // Retired-generation pruning proof (Dot P3):
+                // set on EVERY exit path of this thread.
+                shared
+                    .exited
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        })?;
+        Ok(QuickJsEngine {
             tx,
             shared,
             handle: Some(handle),
@@ -381,7 +412,7 @@ impl QuickJsEngine {
             bridge_counters,
             worker_label: Some(thread_name),
             teardown_detached: false,
-        }
+        })
     }
 
     /// Spawn the single worker thread. `tokio_handle` drives native ops.
@@ -695,6 +726,42 @@ mod state_ownership_tests {
         // owner thread through channels, never through runtime pointers.
         // (WorkerMsg must be Send for it to be Send at all.)
         assert_send_sync::<QuickJsEngine>();
+    }
+
+    #[test]
+    fn try_spawn_named_reports_spawn_failure_instead_of_panicking() {
+        // Dot P2: an impossible stack size forces the OS spawn
+        // error the replacement driver must survive by resolving
+        // its ticket, not by panicking the recovery thread.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = QuickJsEngine::try_spawn_named_inner(
+            "velqu-qjs-spawn-fail".into(),
+            QuickJsConfig::default(),
+            rt.handle().clone(),
+            Arc::new(IdentityMapper),
+            Some(usize::MAX),
+        );
+        assert!(result.is_err(), "spawn failure is a typed Err");
+    }
+
+    #[test]
+    fn worker_exited_flag_set_after_shutdown() {
+        // Dot P3: retired handles prune on is_exited; the flag
+        // must actually become true when the worker loop exits.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut engine = QuickJsEngine::try_spawn_named(
+            "velqu-qjs-exited".into(),
+            QuickJsConfig::default(),
+            rt.handle().clone(),
+            Arc::new(IdentityMapper),
+        )
+        .unwrap();
+        let health = engine.health();
+        assert!(!health.is_exited());
+        assert!(
+            engine.shutdown_bounded(std::time::Instant::now() + std::time::Duration::from_secs(5))
+        );
+        assert!(health.is_exited(), "exited flag set on worker exit");
     }
 
     #[test]

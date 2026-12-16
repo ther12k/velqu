@@ -168,6 +168,11 @@ pub struct ShutdownOutcome {
     /// Connection tasks whose cleanup failed abnormally (panicked)
     /// instead of completing; surfaced separately from unfinished.
     pub connection_cleanup_failed: usize,
+    /// Replacement builds still physically unresolved at the
+    /// report boundary (Dot P2): a drain-abandoned build whose
+    /// teardown was never proven joined/detached keeps shutdown
+    /// incomplete, never silently dropped from accounting.
+    pub replacement_builds_unresolved: u64,
 }
 
 impl ShutdownOutcome {
@@ -177,6 +182,7 @@ impl ShutdownOutcome {
             && self.connection_cleanup_complete
             && self.connection_cleanup_unfinished == 0
             && self.connection_cleanup_failed == 0
+            && self.replacement_builds_unresolved == 0
     }
 
     /// Exit code per the contract above: `0` only when complete.
@@ -255,6 +261,7 @@ pub fn arm_shutdown_watchdog(plan: q_capabilities::ShutdownPlan) -> bool {
             connection_cleanup_complete: false,
             connection_cleanup_unfinished: 0,
             connection_cleanup_failed: 0,
+            replacement_builds_unresolved: 0,
         },
         shutdown_watchdog_deadline(plan),
     )
@@ -1072,12 +1079,29 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                         };
                         built_any = true;
                         let new_generation = ticket.predecessor.generation + 1;
-                        let mut engine = QuickJsEngine::spawn_named(
+                        // Fallible spawn (Dot P2): a transient
+                        // thread/resource error resolves THIS
+                        // ticket (backoff) and the driver moves
+                        // to the next slot — it must never panic
+                        // and leave the slot Recovering forever.
+                        let mut engine = match QuickJsEngine::try_spawn_named(
                             format!("velqu-qjs-{idx}-r{new_generation}"),
                             replacement_config.clone(),
                             tokio_handle.clone(),
                             Arc::clone(&replacement_mapper),
-                        );
+                        ) {
+                            Ok(engine) => engine,
+                            Err(e) => {
+                                log_json_detached(serde_json::json!({
+                                    "level": "warn",
+                                    "event": "worker.replacement_spawn_failed",
+                                    "worker": idx,
+                                    "error": e.to_string(),
+                                }));
+                                let _ = driver_state.health.fail_replacement(ticket);
+                                continue;
+                            }
+                        };
                         // Bounded build (Dot P2): a hung loader
                         // must not hold this single recovery
                         // thread (and its reservation) forever,
@@ -1186,9 +1210,23 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                                     "worker": idx,
                                     "error": e.to_string(),
                                 }));
-                                fresh.shutdown_bounded(
+                                // Drain revoked publish eligibility
+                                // but physical ownership stayed with
+                                // the ticket (Dot P2): resolve it by
+                                // proven teardown — joined releases
+                                // the charge, unreaped converts it
+                                // to a detached live charge visible
+                                // in shutdown accounting.
+                                let reaped = fresh.shutdown_bounded(
                                     Instant::now() + std::time::Duration::from_secs(2),
                                 );
+                                if reaped {
+                                    let _ = driver_state.health.fail_replacement(ticket);
+                                } else {
+                                    let _ = driver_state
+                                        .health
+                                        .fail_replacement_detached(ticket);
+                                }
                             }
                         }
                     }
@@ -1522,12 +1560,15 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // every engine exited). Logical pending is part of the
             // exit-0 predicate directly, not inferred from the
             // other facts.
+            let replacement_builds_unresolved =
+                state.health.replacement_builds_unresolved();
             let outcome = ShutdownOutcome {
                 logical_pending: report_drain.logical_pending,
                 engine_complete: teardown_complete,
                 connection_cleanup_complete,
                 connection_cleanup_unfinished,
                 connection_cleanup_failed,
+                replacement_builds_unresolved,
             };
             let done = serde_json::json!({
                 "level": if outcome.complete() { "info" } else { "warn" },
@@ -1594,6 +1635,13 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 "engineTeardown": {
                     "complete": teardown_complete,
                     "incompleteWorkers": incomplete_workers,
+                },
+                // Replacement-build physical accounting (Dot P2):
+                // unresolved builds keep shutdown incomplete;
+                // detached units are unreaped builds still charged.
+                "replacementBuilds": {
+                    "unresolved": replacement_builds_unresolved,
+                    "detachedFootprintUnits": state.health.detached_replacement_footprint_units(),
                 },
                 // Connection cleanup, separate from logical
                 // settlement and engine exit: complete only when

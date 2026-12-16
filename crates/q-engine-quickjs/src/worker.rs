@@ -979,16 +979,27 @@ impl WorkerInner {
                     // invoke, await its promise via the job
                     // queue, then unregister. A broken handler
                     // binding fails here, not on first traffic.
-                    let trivial_ok = self.ctx.with(|ctx| {
+                    // Preserve any previous self-check globals /
+                    // handler-table entry and restore them on
+                    // EVERY outcome (Dot P3): the probe must leave
+                    // worker state exactly as it found it.
+                    let setup_ok = self.ctx.with(|ctx| {
                         ctx.eval::<(), _>(
-                            "globalThis.__velquSelfCheckResult = 0; \
+                            "globalThis.__velquSelfCheckPrev = { \
+                               hadResult: '__velquSelfCheckResult' in globalThis, \
+                               result: globalThis.__velquSelfCheckResult, \
+                               hadHandler: '__velqu.selfcheck' in __velquHandlers, \
+                               handler: __velquHandlers['__velqu.selfcheck'], \
+                             }; \
+                             globalThis.__velquSelfCheckResult = 0; \
                              __velquRegister('__velqu.selfcheck', async () => 42); \
                              __velquHandlers['__velqu.selfcheck']({}).then((v) => { \
                                globalThis.__velquSelfCheckResult = v; \
                              });",
                         )
                         .is_ok()
-                    }) && {
+                    });
+                    let drained = setup_ok && {
                         // Drain the promise job(s) bounded.
                         let mut drained = false;
                         for _ in 0..100 {
@@ -1002,15 +1013,34 @@ impl WorkerInner {
                             }
                         }
                         drained
-                    } && self.ctx.with(|ctx| {
-                        let value = ctx
-                            .eval::<i32, _>(
-                                "delete __velquHandlers['__velqu.selfcheck']; \
-                                 globalThis.__velquSelfCheckResult",
-                            )
-                            .unwrap_or(0);
-                        value == 42
+                    };
+                    // Cleanup/restore runs even when setup or the
+                    // drain failed; the captured value is read
+                    // before restoration.
+                    let value = self.ctx.with(|ctx| {
+                        ctx.eval::<i32, _>(
+                            "(() => { \
+                               const v = globalThis.__velquSelfCheckResult; \
+                               const prev = globalThis.__velquSelfCheckPrev; \
+                               if (prev) { \
+                                 if (prev.hadHandler) { \
+                                   __velquHandlers['__velqu.selfcheck'] = prev.handler; \
+                                 } else { \
+                                   delete __velquHandlers['__velqu.selfcheck']; \
+                                 } \
+                                 if (prev.hadResult) { \
+                                   globalThis.__velquSelfCheckResult = prev.result; \
+                                 } else { \
+                                   delete globalThis.__velquSelfCheckResult; \
+                                 } \
+                                 delete globalThis.__velquSelfCheckPrev; \
+                               } \
+                               return typeof v === 'number' ? v : 0; \
+                             })()",
+                        )
+                        .unwrap_or(0)
                     });
+                    let trivial_ok = drained && value == 42;
                     let report = SelfCheckReport {
                         artifact_identity_verified: self.loaded_fingerprint.as_deref()
                             == Some(expected_fingerprint.as_str()),

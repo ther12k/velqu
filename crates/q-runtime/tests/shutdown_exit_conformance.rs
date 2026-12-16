@@ -35,6 +35,7 @@ fn exit_contract_mapping() {
         connection_cleanup_complete: true,
         connection_cleanup_unfinished: 0,
         connection_cleanup_failed: 0,
+        replacement_builds_unresolved: 0,
     };
     assert!(complete.complete());
     assert_eq!(complete.exit_code(), 0, "only complete shutdown exits 0");
@@ -46,6 +47,7 @@ fn exit_contract_mapping() {
             connection_cleanup_complete: true,
             connection_cleanup_unfinished: 0,
             connection_cleanup_failed: 0,
+            replacement_builds_unresolved: 0,
         },
         ShutdownOutcome {
             logical_pending: 0,
@@ -53,6 +55,7 @@ fn exit_contract_mapping() {
             connection_cleanup_complete: false,
             connection_cleanup_unfinished: 1,
             connection_cleanup_failed: 0,
+            replacement_builds_unresolved: 0,
         },
         ShutdownOutcome {
             logical_pending: 0,
@@ -60,6 +63,7 @@ fn exit_contract_mapping() {
             connection_cleanup_complete: false,
             connection_cleanup_unfinished: 2,
             connection_cleanup_failed: 0,
+            replacement_builds_unresolved: 0,
         },
         // Logical pending alone blocks exit 0, even with every
         // engine exited and every connection task joined.
@@ -69,6 +73,7 @@ fn exit_contract_mapping() {
             connection_cleanup_complete: true,
             connection_cleanup_unfinished: 0,
             connection_cleanup_failed: 0,
+            replacement_builds_unresolved: 0,
         },
         // Abnormally failed cleanup blocks exit 0.
         ShutdownOutcome {
@@ -77,6 +82,16 @@ fn exit_contract_mapping() {
             connection_cleanup_complete: false,
             connection_cleanup_unfinished: 0,
             connection_cleanup_failed: 1,
+            replacement_builds_unresolved: 0,
+        },
+        // Unresolved replacement build alone blocks exit 0.
+        ShutdownOutcome {
+            logical_pending: 0,
+            engine_complete: true,
+            connection_cleanup_complete: true,
+            connection_cleanup_unfinished: 0,
+            connection_cleanup_failed: 0,
+            replacement_builds_unresolved: 1,
         },
         // Inconsistent snapshot fails closed: cleanup claimed
         // complete while tasks remain unfinished.
@@ -86,6 +101,7 @@ fn exit_contract_mapping() {
             connection_cleanup_complete: true,
             connection_cleanup_unfinished: 1,
             connection_cleanup_failed: 0,
+            replacement_builds_unresolved: 0,
         },
     ] {
         assert!(!outcome.complete());
@@ -197,6 +213,7 @@ fn child_scenario() -> ! {
             connection_cleanup_complete: drain.reap_complete,
             connection_cleanup_unfinished: drain.reap_unfinished,
             connection_cleanup_failed: drain.reap_failed,
+            replacement_builds_unresolved: 0,
         }
     });
     // Same report + policy as run(): watchdog-armed emit, then
@@ -294,6 +311,7 @@ fn incomplete_shutdown_exits_bounded_with_blocked_stdout() {
             connection_cleanup_complete: true,
             connection_cleanup_unfinished: 0,
             connection_cleanup_failed: 0,
+            replacement_builds_unresolved: 0,
         };
         // Far larger than any pipe buffer: println! blocks partway
         // because the parent deliberately never reads stdout.
@@ -370,6 +388,7 @@ fn complete_shutdown_exits_bounded_with_blocked_stdout() {
             connection_cleanup_complete: true,
             connection_cleanup_unfinished: 0,
             connection_cleanup_failed: 0,
+            replacement_builds_unresolved: 0,
         };
         assert!(outcome.complete());
         let report = serde_json::json!({

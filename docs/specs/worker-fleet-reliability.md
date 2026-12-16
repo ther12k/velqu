@@ -734,7 +734,22 @@ footprint charged live permanently (detached), never reclaimed
 on hope. Predecessor health handles stay retired and
 generation-keyed — cancel/interrupt (drop, timeout, latch sweep,
 drain) route by recorded owner generation, not slot index —
-until the predecessor worker provably exits. Honest gaps: no operator surface yet for
+until the predecessor worker provably exits (the worker thread
+sets its exited flag on every exit path, and retired handles
+prune on that proof). Poison observations are generation-fenced:
+a sample read from a predecessor, applied after `RecoveryOk`
+publishes the successor, is dropped under the coordinator lock
+and never quarantines the healthy generation. Drain revokes a
+build's publish eligibility only — physical ownership (ticket +
+footprint charge) stays until the driver resolves teardown
+joined (charge released) or detached (charge stays live and is
+reported as `replacementBuilds.detachedFootprintUnits`);
+unresolved builds keep shutdown incomplete
+(`replacementBuilds.unresolved`, exit contract). Worker-thread
+spawn is fallible in the driver: a spawn error resolves that
+ticket with backoff and recovery proceeds to the next slot.
+Self-check restores any previous handler-table entry / result
+global on every outcome. Honest gaps: no operator surface yet for
 `reset_restart_budget` (coordinator API only), no env knob for
 restart policy, detector/operator wiring for the integrity latch
 still absent, and saturation is still not driven from live
