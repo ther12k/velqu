@@ -580,12 +580,14 @@ fn signal_thread_spawn_failure_rejects_bounded_with_full_stderr_pipe() {
 
     // Regular-file stderr: O_NONBLOCK would not protect a
     // write here, so the rejection must not write at all.
-    let log_path = std::env::temp_dir().join(format!(
-        "velqu-signal-spawn-failure-{}.log",
-        std::process::id()
-    ));
-    let log = std::fs::File::create(&log_path).expect("create stderr log file");
-    let status = Command::new(&exe)
+    // The log lives in an exclusively created private temp
+    // directory (RAII-removed) and is created with
+    // `create_new`: a pre-existing entry at a guessed shared
+    // path is never truncated, read, or deleted.
+    let mut log = ExclusiveTempLog::create();
+    let stderr = log.file.try_clone().expect("clone stderr log handle");
+    let started = Instant::now();
+    let mut child = Command::new(&exe)
         .args([
             "--exact",
             "signal_thread_spawn_failure_rejects_bounded_with_full_stderr_pipe",
@@ -593,21 +595,97 @@ fn signal_thread_spawn_failure_rejects_bounded_with_full_stderr_pipe() {
         ])
         .env(SIGNAL_SPAWN_FAILURE_FILE_CHILD_ENV, "1")
         .stdout(Stdio::null())
-        .stderr(log)
-        .status()
-        .expect("run file-stderr child");
+        .stderr(stderr)
+        .spawn()
+        .expect("spawn file-stderr child");
+    let status = loop {
+        match child.try_wait().expect("poll file-stderr child") {
+            Some(status) => break status,
+            None => {
+                if started.elapsed() > bound {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("spawn-failure rejection with regular-file stderr exceeded {bound:?}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
     assert_eq!(
         status.code(),
         Some(2),
         "spawn failure rejects startup with exit 2 (regular-file stderr)"
     );
-    let written = std::fs::read(&log_path).expect("read stderr log file");
-    let _ = std::fs::remove_file(&log_path);
+    // Read back through the same handle that was exclusively
+    // created — never reopen a path.
+    use std::io::Seek;
+    log.file
+        .seek(std::io::SeekFrom::Start(0))
+        .expect("seek log");
+    let mut written = Vec::new();
+    log.file.read_to_end(&mut written).expect("read stderr log");
     assert!(
         written.is_empty(),
         "rejection must not write to stderr at all, wrote {} bytes",
         written.len()
     );
+}
+
+/// RAII-owned exclusively created temp log: a private
+/// directory claimed with `create_dir` (fails if the name is
+/// taken, retried with a fresh name) containing a file claimed
+/// with `create_new`. Nothing pre-existing is truncated, read,
+/// or removed; drop removes only what this guard created.
+struct ExclusiveTempLog {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+impl ExclusiveTempLog {
+    fn create() -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..100 {
+            let unique = format!(
+                "velqu-signal-spawn-failure-{}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let dir = std::env::temp_dir().join(unique);
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                    }
+                    let path = dir.join("stderr.log");
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .expect("exclusively create stderr log file");
+                    return Self { dir, path, file };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir: {e}"),
+            }
+        }
+        panic!("could not claim an exclusive temp directory");
+    }
+}
+
+impl Drop for ExclusiveTempLog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
 }
 
 const STARVED_RUNTIME_CHILD_ENV: &str = "VELQU_SHUTDOWN_STARVED_RUNTIME_CHILD";
