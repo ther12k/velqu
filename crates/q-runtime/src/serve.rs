@@ -360,6 +360,20 @@ impl RetiredCounterBaseline {
 struct HealthInner {
     slots: Vec<SlotHealth>,
     retired_baseline: RetiredCounterBaseline,
+    /// Join proofs pruned from `retired` but not yet recorded
+    /// by the coordinator (Dot P3): visible to every caller
+    /// until reported, so a caller pausing between prune and
+    /// report cannot hide the proof from the next admission
+    /// decision (which re-reports; coordinator reports are
+    /// idempotent).
+    pending_join_proofs: Vec<q_capabilities::WorkerIdentity>,
+    /// Fresh handles discarded by replacement rollback before
+    /// their worker joined (Dot P3): counters stay live here
+    /// (teardown increments included) and roll into the
+    /// baseline only on join proof. Never reported to the
+    /// coordinator — a discarded generation number may be
+    /// reused by the next replacement attempt.
+    discarded: Vec<q_engine_quickjs::EngineHealth>,
 }
 
 impl HealthInner {
@@ -376,13 +390,26 @@ impl HealthInner {
                 if slot.retired[i].1.is_joined() {
                     let (generation, handle) = slot.retired.remove(i);
                     self.retired_baseline.absorb(&handle);
-                    pruned.push(q_capabilities::WorkerIdentity {
+                    let identity = q_capabilities::WorkerIdentity {
                         worker_index: idx,
                         generation,
-                    });
+                    };
+                    if !self.pending_join_proofs.contains(&identity) {
+                        self.pending_join_proofs.push(identity);
+                    }
+                    pruned.push(identity);
                 } else {
                     i += 1;
                 }
+            }
+        }
+        let mut i = 0;
+        while i < self.discarded.len() {
+            if self.discarded[i].is_joined() {
+                let handle = self.discarded.remove(i);
+                self.retired_baseline.absorb(&handle);
+            } else {
+                i += 1;
             }
         }
         pruned
@@ -452,6 +479,8 @@ impl MultiEngineHealth {
                     })
                     .collect(),
                 retired_baseline: RetiredCounterBaseline::default(),
+                pending_join_proofs: Vec::new(),
+                discarded: Vec::new(),
             }),
             coordinator,
         }
@@ -557,14 +586,35 @@ impl MultiEngineHealth {
                 .slots
                 .iter()
                 .flat_map(|slot| slot.retired.iter())
-                .any(|(_, h)| h.is_joined());
-            if !any_joined {
+                .any(|(_, h)| h.is_joined())
+                || inner.discarded.iter().any(|h| h.is_joined());
+            if !any_joined && inner.pending_join_proofs.is_empty() {
                 return;
             }
         }
-        let pruned = self.workers.write().unwrap().prune_joined_retired();
-        for identity in pruned {
-            self.coordinator.report_generation_joined(identity);
+        let pending = {
+            let mut inner = self.workers.write().unwrap();
+            inner.prune_joined_retired();
+            inner.pending_join_proofs.clone()
+        };
+        self.report_join_proofs(&pending);
+    }
+
+    /// Report pruned join proofs to the coordinator, then
+    /// clear them from the pending set (Dot P3). Proofs stay
+    /// visible in `pending_join_proofs` until this returns,
+    /// so a concurrent caller re-reports instead of deciding
+    /// against stale reserved capacity.
+    fn report_join_proofs(&self, proofs: &[q_capabilities::WorkerIdentity]) {
+        for identity in proofs {
+            self.coordinator.report_generation_joined(*identity);
+        }
+        if !proofs.is_empty() {
+            self.workers
+                .write()
+                .unwrap()
+                .pending_join_proofs
+                .retain(|id| !proofs.contains(id));
         }
     }
 
@@ -587,7 +637,8 @@ impl MultiEngineHealth {
             // Prune only on join proof (Dot P2): loop exit
             // alone leaves TLS teardown unproven. Counters
             // roll into the baseline (Dot P3).
-            let pruned = inner.prune_joined_retired();
+            inner.prune_joined_retired();
+            let pruned = inner.pending_join_proofs.clone();
             if let Some(slot) = inner.slots.get_mut(idx) {
                 let predecessor = std::mem::replace(&mut slot.current, health);
                 slot.retired.push((slot.generation, predecessor));
@@ -595,9 +646,7 @@ impl MultiEngineHealth {
             }
             pruned
         };
-        for identity in pruned {
-            self.coordinator.report_generation_joined(identity);
-        }
+        self.report_join_proofs(&pruned);
     }
 
     /// Undo `install_replacement_health` when coordinator
@@ -606,19 +655,28 @@ impl MultiEngineHealth {
     /// carries `generation` as current.
     pub fn rollback_replacement_health(&self, idx: usize, generation: u64) {
         let mut inner = self.workers.write().unwrap();
-        let Some(slot) = inner.slots.get_mut(idx) else {
-            return;
-        };
-        if slot.generation != generation {
-            return;
-        }
-        if let Some((predecessor_generation, predecessor)) = slot.retired.pop() {
-            // The discarded fresh handle's cumulative counters
-            // roll into the baseline (Dot P3), never vanish.
+        // Slot mutation in its own borrow scope (Dot P1
+        // E0499): the discarded fresh handle is returned out
+        // of the slot borrow before `inner` is borrowed again.
+        let discarded = {
+            let Some(slot) = inner.slots.get_mut(idx) else {
+                return;
+            };
+            if slot.generation != generation {
+                return;
+            }
+            let Some((predecessor_generation, predecessor)) = slot.retired.pop() else {
+                return;
+            };
             let fresh = std::mem::replace(&mut slot.current, predecessor);
-            inner.retired_baseline.absorb(&fresh);
             slot.generation = predecessor_generation;
-        }
+            fresh
+        };
+        // Retain the discarded fresh handle until its worker
+        // joins (Dot P3): absorbing now would lose counters
+        // that change during teardown. `prune_joined_retired`
+        // rolls its final counters into the baseline.
+        inner.discarded.push(discarded);
     }
 
     pub fn complete_replacement(
@@ -677,14 +735,15 @@ impl MultiEngineHealth {
     /// thread reaped; current-engine teardown does not cover
     /// it. Shutdown is incomplete while nonzero.
     pub fn retired_workers_unreaped(&self) -> u64 {
-        self.workers
-            .read()
-            .unwrap()
+        let inner = self.workers.read().unwrap();
+        let retired = inner
             .slots
             .iter()
-            .flat_map(|slot| slot.retired.iter())
-            .filter(|(_, h)| !h.is_joined())
-            .count() as u64
+            .flat_map(|slot| slot.retired.iter().map(|(_, h)| h))
+            .filter(|h| !h.is_joined())
+            .count();
+        let discarded = inner.discarded.iter().filter(|h| !h.is_joined()).count();
+        (retired + discarded) as u64
     }
 
     /// Reconcile engine-level poison into coordinator quarantine
@@ -955,6 +1014,9 @@ impl MultiEngineHealth {
             for (_, retired) in &slot.retired {
                 total.absorb(retired);
             }
+        }
+        for discarded in &inner.discarded {
+            total.absorb(discarded);
         }
         total
     }
@@ -4108,5 +4170,66 @@ mod dispatch_gate_tests {
             "pruned retired counters roll into baseline, never decrease (Dot P3)"
         );
         fresh.shutdown();
+    }
+
+    /// Dot P1/P3: rollback restores the predecessor and retains
+    /// the discarded fresh handle until its worker joins, so
+    /// teardown counter increments are never lost; pending
+    /// join proofs stay visible until recorded.
+    #[tokio::test]
+    async fn rollback_retains_discarded_handle_until_join() {
+        let spawn = || {
+            QuickJsEngine::spawn(
+                q_engine_quickjs::QuickJsConfig::default(),
+                tokio::runtime::Handle::current(),
+                Arc::new(q_engine_quickjs::IdentityMapper),
+            )
+        };
+        let mut old = spawn();
+        let health = MultiEngineHealth::new(vec![old.health()], 2);
+        let mut fresh = spawn();
+        health.install_replacement_health(0, 1, fresh.health());
+        health.rollback_replacement_health(0, 1);
+        assert_eq!(
+            health.workers.read().unwrap().slots[0].generation,
+            0,
+            "predecessor restored as current"
+        );
+        assert_eq!(
+            health.retired_workers_unreaped(),
+            1,
+            "discarded fresh worker counted until join proof"
+        );
+        let before = health.native_tasks_started();
+        fresh.shutdown();
+        health.reconcile_retired_joins();
+        assert_eq!(health.retired_workers_unreaped(), 0);
+        assert!(
+            health.native_tasks_started() >= before,
+            "discarded counters roll into baseline on join, never decrease"
+        );
+        // A pruned-but-unreported proof remains visible to the
+        // next caller, which records and clears it.
+        let identity = q_capabilities::WorkerIdentity {
+            worker_index: 0,
+            generation: 0,
+        };
+        health
+            .workers
+            .write()
+            .unwrap()
+            .pending_join_proofs
+            .push(identity);
+        health.reconcile_retired_joins();
+        assert!(
+            health
+                .workers
+                .read()
+                .unwrap()
+                .pending_join_proofs
+                .is_empty(),
+            "pending proof recorded and cleared by next caller"
+        );
+        old.shutdown();
     }
 }

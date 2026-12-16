@@ -724,7 +724,15 @@ Charges are keyed per predecessor generation, so a second
 replacement never orphans the first predecessor's charge.
 Cumulative poison/native-task counters roll pruned retired
 handles into a fleet baseline, so replacement never makes them
-decrease.
+decrease. Pruned join proofs stay in a pending set, visible to
+every caller, until recorded by the coordinator — a caller
+pausing between prune and report cannot hide the proof from
+the next admission decision (re-reports are idempotent). A
+fresh handle discarded by rollback is retained until its
+worker joins, so teardown counter increments roll into the
+baseline at join instead of being absorbed early or lost; it
+is never reported as a generation join proof (its generation
+number may be reused by the next attempt).
 Stale-generation dispatch refuses typed `WorkerUnavailable` and
 never runs on the replacement; started predecessor work reaching
 the dispatch gate during `Recovering` (identity still
