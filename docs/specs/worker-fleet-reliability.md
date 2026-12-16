@@ -426,9 +426,16 @@ invocation bindings are reported as `drain.sweptInvocations`
 facts in `shutdown.complete` are sampled after engine teardown
 (`drain.snapshotBoundary: "after-engine-teardown"`), so worker
 acks landing during teardown are reflected instead of a stale
-pre-teardown snapshot. Detector/operator wiring for the
-shared-integrity latch remains unimplemented; no
-production-readiness claim follows from this contract.
+pre-teardown snapshot. Detector/operator wiring: an artifact-fingerprint detector
+(driver-loop poll of every current generation's loaded
+fingerprint against the frozen pack, plus replacement
+self-check mismatch) latches `ArtifactIdentity`; the operator
+surface is authenticated `/ops/worker/*` (integrity snapshot,
+scope-matched revalidation, restart-budget reset), existing
+only when `VELQU_OPERATOR_TOKEN` (env-only secret, >=32 chars)
+is set — no unauthenticated surface, actions audit-logged
+without the token. Registry/ownership/host/unknown detectors
+do not exist yet; no production-readiness claim follows.
 
 Physical resource accounting (R2), tracked separately per generation:
 
@@ -776,11 +783,10 @@ spawn is fallible in the driver: a spawn error resolves that
 ticket with backoff and recovery proceeds to the next slot.
 Self-check uses no scratch globals (probe state in a
 Rust-held box) and restores any previous handler-table entry
-on every outcome. Honest gaps: no operator surface yet for
-`reset_restart_budget` (coordinator API only), no env knob for
-restart policy, detector/operator wiring for the integrity latch
-still absent, and saturation is still not driven from live
-gauges (Phase 5).
+on every outcome. Honest gaps at Phase 4: no env knob for
+restart policy; detector/operator wiring landed after
+Phase 5 (artifact detector + authenticated operator surface,
+see B5).
 
 ## Metrics (eligible-capacity truth)
 
@@ -885,8 +891,11 @@ route and quarantine events by severity/class are not in this snapshot
 (cumulative poison events remain in ops status);
 `physical_bound_reduction_deferred` has no bound-reduction API yet;
 stuck-generation count remains on the drain snapshot, not the fleet
-snapshot; detector/operator wiring for the integrity latch and the
-`reset_restart_budget` operator surface are still absent. Acceptance
+snapshot. Detector/operator wiring landed after Phase 5:
+artifact-fingerprint detector + authenticated
+`/ops/worker/*` revalidation/reset surface (token-gated,
+absent when unset); other cause-scope detectors remain
+absent. Acceptance
 rows closed by this phase: `eligible_capacity_metrics`,
 `capacity_with_quarantined_live_slots`, `all_saturated_health_readiness`
 (coordinator level), `saturation_hysteresis` (load-driven), degraded

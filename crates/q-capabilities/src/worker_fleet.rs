@@ -11,12 +11,11 @@
 //! scope, publication suppression, scope-matched revalidation only,
 //! never automatic reopen). Replacement/backoff is Phase 4.
 //!
-//! Claims are narrowed to what is wired: no integrity detector calls
-//! `latch_shared_integrity` yet and no operator surface produces
-//! revalidation proof yet — the latch, admission precedence,
-//! publication suppression, and generation-bound revalidation are the
-//! coordinator contract those later wirings must use, not a claim that
-//! detection or operator revalidation exists in production today.
+//! Detector/operator wiring lives in q-runtime: an artifact
+//! fingerprint detector latches `ArtifactIdentity` on mismatch,
+//! and the authenticated operator surface (only when
+//! `VELQU_OPERATOR_TOKEN` is set) produces revalidation proof
+//! and restart-budget resets against this contract.
 //! Phase 4 adds fresh replacement: a quarantined slot rebuilds as a
 //! new generation through `Recovering` + self-check, under a
 //! per-slot/fleet restart budget with backoff, reserving its base
@@ -970,7 +969,7 @@ impl IntegrityCauseScope {
 /// with the latch unchanged. This layer cannot verify the underlying
 /// artifact/registry itself — producing that evidence (bound to the
 /// current latch generation) is the caller's trusted-revalidation
-/// path; no operator surface produces it yet.
+/// path (the authenticated operator surface in q-runtime).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevalidationProof {
     ArtifactIdentity {

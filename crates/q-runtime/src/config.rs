@@ -66,6 +66,12 @@ pub const ENV_PROXY_MODE: &str = "VELQU_PROXY_MODE";
 /// so a local test origin can be dialed; it exists for tests and local
 /// development, never for a deployment.
 pub const ENV_FETCH_EGRESS: &str = "VELQU_FETCH_EGRESS";
+/// Operator surface bearer token (spec B5/P1-B): environment-only
+/// secret, never read by config resolution, never logged. When
+/// set (and valid), the authenticated `/ops/worker/*` endpoints
+/// exist; when unset they do not — there is no unauthenticated
+/// operator surface.
+pub const ENV_OPERATOR_TOKEN: &str = "VELQU_OPERATOR_TOKEN";
 
 /// BETA-007-B: the closed `VELQU_*` environment namespace. Startup
 /// rejects any `VELQU_*` name outside this list — a typo'd knob
@@ -86,6 +92,7 @@ pub const KNOWN_ENV_VARS: &[&str] = &[
     ENV_PROFILE,
     ENV_PROXY_MODE,
     ENV_FETCH_EGRESS,
+    ENV_OPERATOR_TOKEN,
     // postgres capability (BETA-004-E)
     "VELQU_DATABASE_URL",
     "VELQU_PG_POOL_MAX",
@@ -799,6 +806,28 @@ pub fn validate_proxy_bind(mode: ProxyMode, host: &str) -> Result<(), ConfigErro
         });
     }
     Ok(())
+}
+
+/// Operator token shape (spec B5 operator surface): when the
+/// operator sets `VELQU_OPERATOR_TOKEN`, it must be a real
+/// secret — at least 32 printable ASCII characters, no
+/// whitespace/control. A weak token rejects startup rather
+/// than silently enabling a guessable operator surface. The
+/// value is never echoed in the error.
+pub fn validate_operator_token(token: Option<&str>) -> Result<(), String> {
+    match token {
+        None => Ok(()),
+        Some(t)
+            if t.len() >= 32 && t.len() <= 512 && t.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(
+            "VELQU_OPERATOR_TOKEN must be 32..=512 printable ASCII characters \
+             with no whitespace"
+                .to_string(),
+        ),
+    }
 }
 
 /// BETA-007-D: closed profile-name shape — 1..=32 characters of
@@ -1771,5 +1800,16 @@ mod tests {
         let r = resolve_with(cli_default(), &no_env, &no_file).unwrap();
         let v = startup_config_json(&r);
         assert!(v["activeProfile"].is_null());
+    }
+
+    #[test]
+    fn operator_token_shape_fail_closed_without_echo() {
+        assert!(validate_operator_token(None).is_ok());
+        assert!(validate_operator_token(Some(&"a".repeat(32))).is_ok());
+        for weak in ["short", "has whitespace in a long enough token value!!", ""] {
+            let err = validate_operator_token(Some(weak)).unwrap_err();
+            assert!(!err.contains(weak) || weak.is_empty(), "never echo: {err}");
+        }
+        assert!(KNOWN_ENV_VARS.contains(&ENV_OPERATOR_TOKEN));
     }
 }

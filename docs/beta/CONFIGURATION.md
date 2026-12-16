@@ -66,11 +66,31 @@ declaring any other version is rejected at startup.
 | `VELQU_PROFILE`        | (profile select)| BETA-007-D; wins over the file's `activeProfile` |
 | `VELQU_PROXY_MODE`     | `proxyMode`    | `reverse-proxy` (default) or `direct`       |
 | `VELQU_CONFIG`         | (file selector)| ignored when `--config` is given           |
+| `VELQU_OPERATOR_TOKEN` | (secret)       | env-only bearer token (>=32 printable ASCII, no whitespace; weak values reject startup, never echoed). When set, enables authenticated `/ops/worker/*`; unset = no operator surface |
 
 Invalid environment values (wrong type, out of range, unknown log
 mode) reject startup — they are never silently ignored and never fall
 back to a default. Historical note: an unparsable `PORT` used to be
 silently ignored; as of BETA-007-A it is a typed startup rejection.
+
+## Operator surface (`/ops/worker/*`)
+
+Only when `VELQU_OPERATOR_TOKEN` is set. All endpoints require
+`Authorization: Bearer <token>` (constant-time compared); actions
+are audit-logged without the token. Restrict at the proxy/network
+boundary as defense in depth.
+
+- `GET /ops/worker/integrity` — shared-integrity latch snapshot
+  (coordinator id, epoch, causes, generation set, evidence) or
+  `{"latched": false}`.
+- `POST /ops/worker/revalidate` — scope-matched revalidation proof
+  bound to that exact latch snapshot (`scope`, `coordinatorId`,
+  `epoch`, `generationSet`, plus the scope's attested proof
+  booleans). Stale/mismatched/incomplete proof is rejected `409`
+  with the latch unchanged; ownership/host/unknown scopes cannot
+  reopen in-process.
+- `POST /ops/worker/reset-restart-budget` — `{"workerIndex": N}`
+  clears that slot's latched restart-budget exhaustion.
 
 ## Closed environment namespace (BETA-007-B)
 
@@ -84,7 +104,7 @@ runtime's concern, and the check is case-sensitive.
 
 | Group | Names |
 | ------------------- | ------------------------------------------------ |
-| Runtime configuration | `VELQU_CONFIG`, `VELQU_HOST`, `VELQU_FETCH_EGRESS`, `VELQU_LOG`, `VELQU_LOG_SAMPLE`, `VELQU_MAX_BODY_BYTES`, `VELQU_MAX_QUEUE`, `VELQU_METRICS`, `VELQU_PORT`, `VELQU_PROFILE`, `VELQU_PROXY_MODE` |
+| Runtime configuration | `VELQU_CONFIG`, `VELQU_HOST`, `VELQU_FETCH_EGRESS`, `VELQU_LOG`, `VELQU_LOG_SAMPLE`, `VELQU_MAX_BODY_BYTES`, `VELQU_MAX_QUEUE`, `VELQU_METRICS`, `VELQU_OPERATOR_TOKEN`, `VELQU_PORT`, `VELQU_PROFILE`, `VELQU_PROXY_MODE` |
 | Postgres capability | `VELQU_DATABASE_URL`, `VELQU_PG_POOL_MAX`, `VELQU_PG_POOL_CONNECT_TIMEOUT_MS`, `VELQU_PG_POOL_IDLE_TIMEOUT_MS`, `VELQU_PG_MAX_RESULT_ROWS` (per-query row budget, default 10,000, ceiling 1,000,000), `VELQU_PG_MAX_RESULT_BYTES` (per-query estimated serialized-byte budget, default 16 MiB, ceiling 256 MiB — #1425: results are fetched in bounded portal pages and the budget is enforced per row, fail-closed, never clamped) |
 | Build-time | `VELQU_STANDALONE_PACK` |
 | Tooling-only (never consumed by the serving runtime; recognized for dev/test convenience) | `VELQU_ALLOC_PROFILE`, `VELQU_BENCH_DEBUG`, `VELQU_PACK`, `VELQU_PG_LIVE_TEST`, `VELQU_RUNTIME`, `VELQU_TEST_TRUST_KEYS` |

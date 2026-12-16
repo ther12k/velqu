@@ -76,6 +76,18 @@ impl EngineHealth {
         !self.is_quarantined()
     }
 
+    /// Fingerprint of the artifact this generation actually
+    /// loaded (`None` before load completes). The host
+    /// integrity detector compares it against the frozen
+    /// artifact fingerprint (spec B5).
+    pub fn loaded_fingerprint(&self) -> Option<String> {
+        self.shared
+            .loaded_fingerprint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// True once the worker loop has terminated, including
     /// panic unwind (Dot P3). Loop termination is not join
     /// proof: TLS destructors may still be running.
