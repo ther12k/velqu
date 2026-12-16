@@ -12,6 +12,14 @@
  * reference an earlier entry, so tampering with retained evidence is
  * detectable offline without trusting the writer.
  *
+ * Subject provenance is recorded separately from the declared subject:
+ * `subjectSha` is the declared revision ref, and `subjectProvenance` says
+ * whether a build→artifact attestation actually bound the measured
+ * artifact bytes to that revision ("build-attested", with the attestation
+ * digest) or the ref merely resolved ("declared-ref-only", attestation
+ * digest null). A declared-ref-only entry must never be read as exact
+ * subject provenance.
+ *
  * Scope of the guarantee, stated narrowly: a chain alone proves only the
  * internal consistency of the entries retained — a truncated tail is still
  * a valid shorter chain. Completeness requires anchoring the expected tip
@@ -25,6 +33,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  readdirSync,
   fsyncSync,
   openSync,
   readFileSync,
@@ -45,9 +54,19 @@ export interface ArtifactDigest {
   bytes: number;
 }
 
+export type SubjectProvenance = "declared-ref-only" | "build-attested";
+
 export interface EvidenceEntryInput {
-  /** Exact commit of the measured subject. */
+  /** Declared subject revision ref (see subjectProvenance for its strength). */
   subjectSha: string;
+  /**
+   * "build-attested" only when a recorded build→artifact attestation bound
+   * the measured artifact digests to subjectSha; otherwise
+   * "declared-ref-only" (the ref resolved, nothing binds the binary to it).
+   */
+  subjectProvenance: SubjectProvenance;
+  /** SHA-256 of the attestation bytes; required iff build-attested, else null. */
+  buildAttestationDigest: string | null;
   /** Exact commit of the harness that produced the measurement. */
   harnessSha: string;
   /** SHA-256 of the canonical fixture contract bytes. */
@@ -100,6 +119,14 @@ function checkRecord(name: string, rec: Record<string, string>): void {
 
 export function validateEntryInput(input: EvidenceEntryInput): void {
   if (!GIT_SHA.test(input.subjectSha)) fail("subjectSha must be a full 40-hex git SHA");
+  if (input.subjectProvenance !== "declared-ref-only" && input.subjectProvenance !== "build-attested")
+    fail("subjectProvenance must be declared-ref-only or build-attested");
+  if (input.subjectProvenance === "build-attested") {
+    if (!input.buildAttestationDigest || !SHA256_HEX.test(input.buildAttestationDigest))
+      fail("build-attested subject requires a buildAttestationDigest (sha256 hex)");
+  } else if (input.buildAttestationDigest !== null) {
+    fail("declared-ref-only subject must carry buildAttestationDigest=null (no attestation, no exact claim)");
+  }
   if (!GIT_SHA.test(input.harnessSha)) fail("harnessSha must be a full 40-hex git SHA");
   if (!SHA256_HEX.test(input.fixtureDigest)) fail("fixtureDigest must be sha256 hex");
   checkRecord("toolchain", input.toolchain);
@@ -135,6 +162,8 @@ export function appendEntry(chain: readonly EvidenceEntry[], input: EvidenceEntr
   const base: Omit<EvidenceEntry, "entryDigest"> = {
     format: EVIDENCE_FORMAT,
     subjectSha: input.subjectSha,
+    subjectProvenance: input.subjectProvenance,
+    buildAttestationDigest: input.buildAttestationDigest,
     harnessSha: input.harnessSha,
     fixtureDigest: input.fixtureDigest,
     toolchain: { ...input.toolchain },
@@ -296,6 +325,48 @@ export interface CheckpointSummary {
 }
 
 /**
+ * Write an immutable content-addressed file: if it already exists its bytes
+ * must match exactly, otherwise it is created atomically. Used for raw
+ * generations and per-run summaries bound by manifest entries, so later
+ * runs/checkpoints can never overwrite bytes an entry hashes.
+ */
+export function writeImmutableFile(path: string, data: string): void {
+  if (existsSync(path)) {
+    const existing = readFileSync(path);
+    const incoming = Buffer.from(data);
+    if (!existing.equals(incoming))
+      fail(`immutable file ${path} already exists with different bytes`);
+    return;
+  }
+  writeFileAtomic(path, data);
+}
+
+/**
+ * Bound intermediate checkpoint retention: delete this run's raw generation
+ * files (`<runId>.<16hex>.jsonl`) except the basenames in `keep` (the
+ * generation the current summary points at plus every generation a
+ * finalized manifest entry references). Without this, persisting a full
+ * JSONL prefix per cell retains quadratic bytes. Other runs' files and
+ * non-generation files are never touched. Returns deleted basenames.
+ */
+export function pruneCheckpointGenerations(
+  outDir: string,
+  runId: string,
+  keep: ReadonlySet<string>,
+): string[] {
+  const prefix = `${runId}.`;
+  const deleted: string[] = [];
+  for (const name of readdirSync(outDir)) {
+    if (!name.startsWith(prefix) || !name.endsWith(".jsonl") || keep.has(name)) continue;
+    const middle = name.slice(prefix.length, -".jsonl".length);
+    if (!/^[0-9a-f]{16}$/.test(middle)) continue;
+    unlinkSync(join(outDir, name));
+    deleted.push(name);
+  }
+  return deleted.sort();
+}
+
+/**
  * Commit a raw+summary pair as one coherent checkpoint.
  *
  * The raw artifact is written first to its (content-addressed, immutable)
@@ -315,13 +386,7 @@ export function writeCheckpoint(opts: {
   afterRawWrite?: () => void;
 }): CheckpointSummary {
   const digest = artifactDigestOf(opts.rawRelativePath, opts.rawData);
-  if (existsSync(opts.rawPath)) {
-    const existing = artifactDigestOf(opts.rawRelativePath, readFileSync(opts.rawPath));
-    if (existing.sha256 !== digest.sha256)
-      fail(`raw checkpoint ${opts.rawRelativePath} already exists with different bytes (immutable generation)`);
-  } else {
-    writeFileAtomic(opts.rawPath, opts.rawData);
-  }
+  writeImmutableFile(opts.rawPath, opts.rawData);
   opts.afterRawWrite?.();
   const committed: CheckpointSummary = {
     ...opts.summary,

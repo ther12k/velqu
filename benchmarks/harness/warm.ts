@@ -13,9 +13,12 @@ import {
   appendManifestEntry,
   artifactDigestOf,
   canonicalJson,
+  pruneCheckpointGenerations,
   readManifestChain,
   sha256Hex,
   writeCheckpoint,
+  writeImmutableFile,
+  type SubjectProvenance,
 } from "./evidence";
 import { measureWarmLoad, WARM_METHODOLOGY_VERSION, type WarmMeasureResult } from "./warm-measure";
 import { runCellsUntilTeardownFailure, terminateProcess, type TeardownResult } from "./warm-process";
@@ -267,6 +270,56 @@ function candidateMetadata(cand: Candidate) {
   };
 }
 
+/**
+ * Build→artifact attestation (WARM_BUILD_ATTESTATION=<path>): a JSON record
+ * `{ subjectSha, artifacts: { <candidateId>: <artifactSha256> } }` produced
+ * by the build step. It is the only thing that upgrades subject provenance
+ * from "declared-ref-only" (the ref resolves; a leftover binary built from
+ * another revision would still pass) to "build-attested". When the variable
+ * is set the attestation must bind the declared subject revision AND every
+ * selected candidate's actual artifact digest on disk — a mismatch fails
+ * closed before any cell runs, instead of silently downgrading or, worse,
+ * asserting exact provenance the evidence does not support.
+ */
+function verifyBuildAttestation(
+  declaredSubjectSha: string | null,
+  candidates: Candidate[],
+  candidateMeta: Map<string, ReturnType<typeof candidateMetadata>>,
+): { subjectProvenance: SubjectProvenance; buildAttestationDigest: string | null } {
+  const attestationPath = process.env.WARM_BUILD_ATTESTATION?.trim() || null;
+  if (!attestationPath) return { subjectProvenance: "declared-ref-only", buildAttestationDigest: null };
+  const resolvedPath = attestationPath.startsWith("/") ? attestationPath : `${ROOT}/${attestationPath}`;
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(resolvedPath);
+  } catch {
+    throw new Error(`WARM_BUILD_ATTESTATION=${attestationPath} is not readable; refusing unattested exact subject claim`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw new Error(`WARM_BUILD_ATTESTATION=${attestationPath} is not valid JSON; refusing unattested exact subject claim`);
+  }
+  const att = parsed as { subjectSha?: unknown; artifacts?: unknown };
+  if (typeof att?.subjectSha !== "string" || typeof att?.artifacts !== "object" || att.artifacts === null || Array.isArray(att.artifacts))
+    throw new Error("build attestation must be { subjectSha, artifacts: { candidateId: artifactSha256 } }");
+  if (!declaredSubjectSha || att.subjectSha !== declaredSubjectSha)
+    throw new Error(
+      `build attestation subjectSha ${String(att.subjectSha)} does not match declared subject revision ${declaredSubjectSha ?? "unavailable"}; refusing exact subject claim`,
+    );
+  const artifacts = att.artifacts as Record<string, unknown>;
+  for (const cand of candidates) {
+    const actual = candidateMeta.get(cand.id)?.artifactSha256 ?? null;
+    if (!actual || artifacts[cand.id] !== actual)
+      throw new Error(
+        `build attestation artifact mismatch for ${cand.id}: attestation binds ${String(artifacts[cand.id] ?? "nothing")}, ` +
+          `artifact on disk hashes ${actual ?? "missing"}; refusing exact subject claim for a possibly leftover binary`,
+      );
+  }
+  return { subjectProvenance: "build-attested", buildAttestationDigest: sha256Hex(bytes) };
+}
+
 async function main() {
   const outDir = `${ROOT}/benchmarks/raw/warm`;
   mkdirSync(outDir, { recursive: true });
@@ -300,6 +353,7 @@ async function main() {
 
   const revision = verifiedRevision();
   const candidateMeta = new Map(candidates.map((cand) => [cand.id, candidateMetadata(cand)]));
+  const provenance = verifyBuildAttestation(revision.candidateRevision, candidates, candidateMeta);
 
   console.log(`Warm-load benchmark (repetitions=${repetitions}, duration=${durationSec}s, concurrency=[${concurrencyLevels.join(", ")}], seed=${seed})`);
   const results: Array<Record<string, unknown>> = [];
@@ -309,7 +363,6 @@ async function main() {
   let stopReason: string | null = null;
 
   const summaryPath = `${outDir}/summary.json`;
-  const summaryRelative = "benchmarks/raw/warm/summary.json";
   const manifestPath = `${outDir}/evidence-manifest.json`;
   const manifestRelative = "benchmarks/raw/warm/evidence-manifest.json";
   // Evidence identity needs both revisions; without them the run is still
@@ -344,6 +397,10 @@ async function main() {
         // revisionRefExists: the ref resolves in this repo only; it does
         // not prove the artifact was built from that revision.
         revisionSemantics: "ref-exists-only",
+        // Declared ref vs verified build provenance, recorded separately:
+        // declared-ref-only never asserts the binary was built from the ref.
+        subjectProvenance: provenance.subjectProvenance,
+        buildAttestationDigest: provenance.buildAttestationDigest,
         ...revision,
       },
       candidates: candidates.map((cand) => candidateMeta.get(cand.id)),
@@ -378,6 +435,20 @@ async function main() {
       rawData,
       summary,
     });
+    // Bound intermediate retention: each persist writes a new full-prefix
+    // raw generation, so without pruning retained bytes grow quadratically
+    // in cells. Keep only the generation the committed summary points at
+    // plus generations finalized manifest entries reference (historical
+    // evidence is never pruned). If the manifest cannot be read, retain
+    // everything — pruning must never guess what history needs.
+    try {
+      const keep = new Set<string>([rawFile]);
+      for (const entry of readManifestChain(manifestPath))
+        for (const artifact of entry.artifacts) keep.add(artifact.path.split("/").pop()!);
+      pruneCheckpointGenerations(outDir, runId, keep);
+    } catch {
+      /* manifest unreadable: retain all generations; finalize will surface it */
+    }
   };
 
   // Append this run to the persisted evidence manifest, hashing the actual
@@ -396,8 +467,19 @@ async function main() {
     }
     const label = `run:${runId}`;
     const prior = readManifestChain(manifestPath).filter((entry) => entry.label === label);
+    // Immutable per-run summary for the manifest, separate from the mutable
+    // summary.json checkpoint pointer: a later run (or its first partial
+    // checkpoint) overwrites summary.json, and this entry must still verify
+    // against the exact summary bytes it bound. Content-addressed, so a
+    // rerun with identical bytes reuses the same file.
+    const summaryBytes = readFileSync(summaryPath, "utf8");
+    const immutableSummaryFile = `${runId}.summary.${sha256Hex(summaryBytes).slice(0, 16)}.json`;
+    const immutableSummaryRelative = `benchmarks/raw/warm/${immutableSummaryFile}`;
+    writeImmutableFile(`${outDir}/${immutableSummaryFile}`, summaryBytes);
     const entry = appendManifestEntry(manifestPath, {
       subjectSha: revision.candidateRevision!,
+      subjectProvenance: provenance.subjectProvenance,
+      buildAttestationDigest: provenance.buildAttestationDigest,
       harnessSha: revision.harnessRevision!,
       fixtureDigest: sha256Hex(
         canonicalJson(
@@ -426,7 +508,7 @@ async function main() {
       hostIdentity: `${hostname()} ${process.platform}/${process.arch} ${cpus()[0]?.model ?? "unknown-cpu"}`,
       artifacts: [
         artifactDigestOf(lastRawRelative, readFileSync(lastRawPath)),
-        artifactDigestOf(summaryRelative, readFileSync(summaryPath)),
+        artifactDigestOf(immutableSummaryRelative, readFileSync(`${outDir}/${immutableSummaryFile}`)),
       ],
       capturedAt: new Date().toISOString(),
       supersedes: prior.length ? prior[prior.length - 1].entryDigest : null,

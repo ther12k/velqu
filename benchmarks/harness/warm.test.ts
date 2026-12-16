@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readCheckpoint, readManifestChain, sha256Hex, validateChain, verifyEntryArtifacts } from "./evidence";
+import { readCheckpoint, readManifestChain, sha256Hex, validateChain, verifyEntryArtifacts, writeCheckpoint } from "./evidence";
 import { measureWarmLoad } from "./warm-measure";
 import { runCellsUntilTeardownFailure, terminateProcess, type TeardownResult, type TerminableProcess } from "./warm-process";
 import { WARM_ROUTES } from "./warm-routes";
@@ -132,13 +132,13 @@ test("completed fixture run appends evidence manifest binding actual raw+summary
     git("commit", "-qm", "fixture");
     const head = git("rev-parse", "HEAD");
 
-    const runOnce = async () => {
+    const runOnce = async (runId = "manifest-fixture", extraEnv: Record<string, string> = {}) => {
       const proc = Bun.spawn(["bun", join(harness, "warm.ts")], {
         cwd: root,
         env: {
           ...process.env, WARM_CANDIDATES: "raw-bun", WARM_DURATION: "1", WARM_REPETITIONS: "1",
-          WARM_CONCURRENCY: "1", WARM_RUN_ID: "manifest-fixture", WARM_SEED: "42", WARM_SUBJECT_SHA: "",
-          WARM_WARMUP_REQUESTS: "2",
+          WARM_CONCURRENCY: "1", WARM_RUN_ID: runId, WARM_SEED: "42", WARM_SUBJECT_SHA: "",
+          WARM_WARMUP_REQUESTS: "2", WARM_BUILD_ATTESTATION: "", ...extraEnv,
         },
         stdout: "pipe", stderr: "pipe",
       });
@@ -164,6 +164,9 @@ test("completed fixture run appends evidence manifest binding actual raw+summary
     expect(stdout).toContain(`appended ${entry.entryDigest}`);
     expect(entry).toMatchObject({
       subjectSha: head,
+      // No build attestation supplied: declared ref only, never exact claim.
+      subjectProvenance: "declared-ref-only",
+      buildAttestationDigest: null,
       harnessSha: head,
       methodologyVersion: "warm-v6-goodput-accounting",
       label: "run:manifest-fixture",
@@ -174,21 +177,90 @@ test("completed fixture run appends evidence manifest binding actual raw+summary
     const rawArtifact = entry.artifacts.find((a) => a.path === summary.raw)!;
     expect(rawArtifact.sha256).toBe(summary.rawSha256);
     expect(rawArtifact.sha256).toBe(sha256Hex(readFileSync(join(root, summary.raw))));
-    const summaryArtifact = entry.artifacts.find((a) => a.path === "benchmarks/raw/warm/summary.json")!;
-    expect(summaryArtifact.sha256).toBe(sha256Hex(readFileSync(join(root, "benchmarks/raw/warm/summary.json"))));
+    // Manifest binds the immutable per-run summary, not mutable summary.json.
+    const summaryArtifact = entry.artifacts.find((a) => a.path.includes(".summary."))!;
+    expect(summaryArtifact.path).toMatch(/^benchmarks\/raw\/warm\/manifest-fixture\.summary\.[0-9a-f]{16}\.json$/);
+    expect(summaryArtifact.sha256).toBe(sha256Hex(readFileSync(join(root, summaryArtifact.path))));
+    expect(entry.artifacts.some((a) => a.path === "benchmarks/raw/warm/summary.json")).toBe(false);
     validateChain(chain, entry.entryDigest);
+    // Retention bound: 4 cells persisted 4 prefixes, only the final
+    // (summary-pointed + manifest-bound) generation is retained.
+    const rawGenerations = () =>
+      readdirSync(join(root, "benchmarks/raw/warm")).filter((n) => /^manifest-fixture\.[0-9a-f]{16}\.jsonl$/.test(n));
+    expect(rawGenerations()).toHaveLength(1);
 
-    // Rerun with the same runId supersedes, never overwrites history.
+    // Second run, different ID, with a build attestation binding the actual
+    // candidate artifact digest: provenance upgrades to build-attested, and
+    // run A's entry still verifies after summary.json was overwritten.
+    const artifactSha = sha256Hex(readFileSync(join(baseline, "server.ts")));
+    const attestation = JSON.stringify({ subjectSha: head, artifacts: { "raw-bun": artifactSha } });
+    writeFileSync(join(root, "attestation.json"), attestation);
+    await runOnce("manifest-fixture-b", { WARM_BUILD_ATTESTATION: "attestation.json" });
+    const chainB = readManifestChain(manifestPath);
+    expect(chainB).toHaveLength(2);
+    expect(chainB[1]).toMatchObject({
+      label: "run:manifest-fixture-b",
+      subjectProvenance: "build-attested",
+      buildAttestationDigest: sha256Hex(attestation),
+    });
+    verifyEntryArtifacts(chainB[0], root);
+    verifyEntryArtifacts(chainB[1], root);
+
+    // Interrupted checkpoint of a later run: raw written, summary commit
+    // never happens; both finalized entries still verify.
+    const orphanRaw = '{"row":"interrupted"}\n';
+    const orphanFile = `manifest-fixture-c.${sha256Hex(orphanRaw).slice(0, 16)}.jsonl`;
+    expect(() =>
+      writeCheckpoint({
+        summaryPath: join(root, "benchmarks/raw/warm/summary.json"),
+        rawPath: join(root, "benchmarks/raw/warm", orphanFile),
+        rawRelativePath: `benchmarks/raw/warm/${orphanFile}`,
+        rawData: orphanRaw,
+        summary: { runId: "manifest-fixture-c" },
+        afterRawWrite: () => {
+          throw new Error("simulated stop between writes");
+        },
+      }),
+    ).toThrow(/simulated stop/);
+    verifyEntryArtifacts(chainB[0], root);
+    verifyEntryArtifacts(chainB[1], root);
+
+    // Deliberately mismatched attestation (leftover binary from another
+    // revision): fails closed before cells, no entry appended.
+    writeFileSync(
+      join(root, "attestation-bad.json"),
+      JSON.stringify({ subjectSha: head, artifacts: { "raw-bun": sha256Hex("leftover-binary") } }),
+    );
+    const bad = Bun.spawn(["bun", join(harness, "warm.ts")], {
+      cwd: root,
+      env: {
+        ...process.env, WARM_CANDIDATES: "raw-bun", WARM_DURATION: "1", WARM_REPETITIONS: "1",
+        WARM_CONCURRENCY: "1", WARM_RUN_ID: "manifest-fixture-bad", WARM_SEED: "42",
+        WARM_SUBJECT_SHA: "", WARM_BUILD_ATTESTATION: "attestation-bad.json",
+      },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const badTimeout = setTimeout(() => bad.kill("SIGKILL"), 25_000);
+    const [badExit, , badStderr] = await Promise.all([
+      bad.exited, new Response(bad.stdout).text(), new Response(bad.stderr).text(),
+    ]);
+    clearTimeout(badTimeout);
+    expect(badExit).not.toBe(0);
+    expect(badStderr).toContain("build attestation artifact mismatch");
+    expect(readManifestChain(manifestPath)).toHaveLength(2);
+
+    // Rerun with the same runId supersedes, never overwrites history; every
+    // entry (including superseded run A) still verifies its bound bytes.
     await runOnce();
     const chain2 = readManifestChain(manifestPath);
-    expect(chain2).toHaveLength(2);
-    expect(chain2[1].supersedes).toBe(chain2[0].entryDigest);
-    expect(chain2[1].prevEntryDigest).toBe(chain2[0].entryDigest);
-    verifyEntryArtifacts(chain2[1], root);
+    expect(chain2).toHaveLength(3);
+    expect(chain2[2].supersedes).toBe(chain2[0].entryDigest);
+    expect(chain2[2].prevEntryDigest).toBe(chain2[1].entryDigest);
+    for (const e of chain2) verifyEntryArtifacts(e, root);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-}, 60_000);
+}, 90_000);
 
 test("route validators reject wrong-but-wellformed payloads on every route", () => {
   const enc = new TextEncoder();

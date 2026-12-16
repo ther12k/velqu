@@ -7,12 +7,14 @@ import {
   appendManifestEntry,
   artifactDigestOf,
   currentEntries,
+  pruneCheckpointGenerations,
   readCheckpoint,
   readManifestChain,
   sha256Hex,
   validateChain,
   verifyEntryArtifacts,
   writeCheckpoint,
+  writeImmutableFile,
   writeFileAtomic,
   type EvidenceEntryInput,
 } from "./evidence";
@@ -20,6 +22,8 @@ import { SeededStore, generateSeedRows, seedDigest, summarizeUiE2e } from "./ui-
 
 const input = (over: Partial<EvidenceEntryInput> = {}): EvidenceEntryInput => ({
   subjectSha: "a".repeat(40),
+  subjectProvenance: "declared-ref-only",
+  buildAttestationDigest: null,
   harnessSha: "b".repeat(40),
   fixtureDigest: sha256Hex("fixture"),
   toolchain: { bun: "1.4.0", rustc: "1.96.0" },
@@ -48,6 +52,17 @@ describe("evidence manifest chain", () => {
     expect(() => validateChain([e2, e1])).toThrow(/linkage/);
     expect(() => appendEntry([e1], input({ supersedes: sha256Hex("nope") }))).toThrow(/earlier entry/);
     expect(() => appendEntry([], input({ subjectSha: "abc" }))).toThrow(/subjectSha/);
+    // Provenance strength is explicit: exact claim requires attestation
+    // digest, declared-ref-only must not carry one.
+    expect(() => appendEntry([], input({ subjectProvenance: "build-attested" }))).toThrow(/buildAttestationDigest/);
+    expect(() =>
+      appendEntry([], input({ buildAttestationDigest: sha256Hex("attestation") })),
+    ).toThrow(/declared-ref-only/);
+    const attested = appendEntry(
+      [],
+      input({ subjectProvenance: "build-attested", buildAttestationDigest: sha256Hex("attestation") }),
+    );
+    expect(attested.subjectProvenance).toBe("build-attested");
     expect(() =>
       appendEntry([], input({ artifacts: [{ path: "x", sha256: "zz", bytes: 1 }] })),
     ).toThrow(/sha256/);
@@ -141,6 +156,36 @@ describe("evidence manifest chain", () => {
     // Raw drift under a committed summary fails closed.
     writeFileSync(g2.rawPath, '{"row":99}\n');
     expect(() => readCheckpoint(summaryPath, dir)).toThrow(/digest mismatch/);
+  });
+
+  test("immutable per-run summary survives later mutable summary overwrite", () => {
+    const dir = mkdtempSync(join(tmpdir(), "velqu-immutable-summary-"));
+    const summaryA = '{"runId":"a","completedCells":4}';
+    const fileA = `a.summary.${sha256Hex(summaryA).slice(0, 16)}.json`;
+    writeImmutableFile(join(dir, fileA), summaryA);
+    writeImmutableFile(join(dir, fileA), summaryA); // identical bytes: reuse
+    expect(() => writeImmutableFile(join(dir, fileA), '{"runId":"a","completedCells":5}')).toThrow(
+      /different bytes/,
+    );
+    // Mutable checkpoint pointer moves on; bound bytes do not.
+    writeFileAtomic(join(dir, "summary.json"), '{"runId":"b"}');
+    const entry = appendEntry([], input({ artifacts: [artifactDigestOf(fileA, summaryA)] }));
+    verifyEntryArtifacts(entry, dir);
+  });
+
+  test("prune bounds intermediate generations, keeps current + manifest-referenced", () => {
+    const dir = mkdtempSync(join(tmpdir(), "velqu-prune-"));
+    const genName = (i: number) => `run.${sha256Hex(`rows-${i}`).slice(0, 16)}.jsonl`;
+    // Multi-cell fixture: 12 full-prefix generations retained pre-prune.
+    for (let i = 1; i <= 12; i++) writeFileSync(join(dir, genName(i)), `prefix-${i}\n`);
+    writeFileSync(join(dir, "other.0123456789abcdef.jsonl"), "other run\n");
+    writeFileSync(join(dir, "summary.json"), "{}");
+    const keep = new Set([genName(12), genName(3)]); // current pointer + manifest-bound
+    const deleted = pruneCheckpointGenerations(dir, "run", keep);
+    expect(deleted).toHaveLength(10);
+    expect(readdirSync(dir).sort()).toEqual(
+      [genName(3), genName(12), "other.0123456789abcdef.jsonl", "summary.json"].sort(),
+    );
   });
 });
 
