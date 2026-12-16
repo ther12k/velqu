@@ -656,13 +656,36 @@ impl ExclusiveTempLog {
                     .unwrap_or(0)
             );
             let dir = std::env::temp_dir().join(unique);
-            match std::fs::create_dir(&dir) {
+            // Atomic private mode at creation (unix): no window
+            // where the directory exists with default permissions,
+            // and no ignored chmod failure.
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
                 Ok(()) => {
+                    // Cleanup guard armed before the file is
+                    // opened: any failure below removes the
+                    // directory this guard claimed.
+                    struct DirCleanup<'a>(&'a std::path::Path);
+                    impl Drop for DirCleanup<'_> {
+                        fn drop(&mut self) {
+                            let _ = std::fs::remove_dir(self.0);
+                        }
+                    }
+                    let cleanup = DirCleanup(&dir);
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                        let mode = std::fs::metadata(&dir)
+                            .expect("stat private temp dir")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp dir created private atomically");
                     }
                     let path = dir.join("stderr.log");
                     let file = std::fs::OpenOptions::new()
@@ -671,6 +694,7 @@ impl ExclusiveTempLog {
                         .create_new(true)
                         .open(&path)
                         .expect("exclusively create stderr log file");
+                    std::mem::forget(cleanup);
                     return Self { dir, path, file };
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -685,6 +709,32 @@ impl Drop for ExclusiveTempLog {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
         let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+/// RAII child guard: any panic/assertion path after spawn kills
+/// and reaps the child instead of leaking a live process.
+struct ChildGuard(std::process::Child);
+
+impl std::ops::Deref for ChildGuard {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 }
 
@@ -834,7 +884,7 @@ fn signal_thread_arms_watchdog_under_starvation() {
             Ok(())
         });
     }
-    let mut child = command.spawn().expect("spawn child");
+    let mut child = ChildGuard(command.spawn().expect("spawn child"));
     // Readiness handshake (no fixed sleep): wait until the child
     // reports its sigwait thread spawned, bounded, and fail if
     // the child exits first.

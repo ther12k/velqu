@@ -1670,10 +1670,17 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             // with the typed reason (client retries, a healthy
             // peer can take it).
             if let Err(reason) = state.health.start_admission(&admission, &state.drain_gate) {
-                let _ = state.ownership.settle_terminal_as(
-                    invocation_owner,
-                    q_capabilities::TerminalOutcome::Cancelled,
-                );
+                // Typed outcome: a shared-integrity start refusal
+                // records SharedIntegrityFailure, not a generic
+                // cancellation (Dot P3, #1453).
+                let outcome = if reason == q_capabilities::AdmissionRejection::SharedIntegrity {
+                    q_capabilities::TerminalOutcome::SharedIntegrityFailure
+                } else {
+                    q_capabilities::TerminalOutcome::Cancelled
+                };
+                let _ = state
+                    .ownership
+                    .settle_terminal_as(invocation_owner, outcome);
                 cancel_guard.disarm();
                 state.metrics.queue_pending.fetch_sub(1, Ordering::Relaxed);
                 let body = problems::body(
