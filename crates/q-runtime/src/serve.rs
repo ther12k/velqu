@@ -4160,9 +4160,41 @@ mod dispatch_gate_tests {
             "predecessor native timer counted"
         );
         old_engine.lock().unwrap().shutdown();
-        // Join proof reconciles on the next admission decision
-        // and releases the footprint (Dot P2).
+        // A caller that prunes but pauses before reporting
+        // leaves the proof pending and the real charged
+        // footprint held (Dot P3): clearing the list without
+        // notifying the coordinator would keep committed at 1
+        // past the next reconcile and fail below.
+        {
+            let mut inner = health.workers.write().unwrap();
+            let pruned = inner.prune_joined_retired();
+            assert_eq!(
+                pruned,
+                vec![q_capabilities::WorkerIdentity {
+                    worker_index: 0,
+                    generation: 0,
+                }],
+                "blocking shutdown published join proof (Dot P1)"
+            );
+            assert_eq!(inner.pending_join_proofs, pruned);
+        }
+        assert_eq!(
+            health.ledger().committed(),
+            1,
+            "pruned-but-unreported proof does not release footprint"
+        );
+        // The next caller records the pending proof with the
+        // coordinator and releases the footprint (Dot P2).
         health.reconcile_retired_joins();
+        assert!(
+            health
+                .workers
+                .read()
+                .unwrap()
+                .pending_join_proofs
+                .is_empty(),
+            "pending proof recorded and cleared by next caller"
+        );
         assert_eq!(health.ledger().committed(), 0, "join releases footprint");
         assert_eq!(
             health.native_tasks_started(),
@@ -4188,6 +4220,30 @@ mod dispatch_gate_tests {
         let mut old = spawn();
         let health = MultiEngineHealth::new(vec![old.health()], 2);
         let mut fresh = spawn();
+        // Give the fresh worker a real native-task counter
+        // delta (Dot P3): a timer handler still pending at
+        // teardown, so started/aborted increments exist to be
+        // lost if the discarded handle were dropped early.
+        const BUNDLE: &str = "async function test_slow(ctx) { await ctx.native.timer.delay(30000); return { ok: true }; } __velquRegister(\"test.slow\", test_slow);";
+        fresh
+            .load(
+                BUNDLE,
+                None,
+                q_engine::EngineLoadPlan::Legacy {
+                    expected_handlers: std::collections::BTreeMap::from([(
+                        "test.slow".to_string(),
+                        String::new(),
+                    )]),
+                },
+            )
+            .expect("load bundle");
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        fresh.invoke(spec(9), tx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fresh.health().native_tasks_started() == 0 {
+            assert!(Instant::now() < deadline, "fresh timer never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         health.install_replacement_health(0, 1, fresh.health());
         health.rollback_replacement_health(0, 1);
         assert_eq!(
@@ -4200,35 +4256,36 @@ mod dispatch_gate_tests {
             1,
             "discarded fresh worker counted until join proof"
         );
-        let before = health.native_tasks_started();
-        fresh.shutdown();
-        health.reconcile_retired_joins();
-        assert_eq!(health.retired_workers_unreaped(), 0);
-        assert!(
-            health.native_tasks_started() >= before,
-            "discarded counters roll into baseline on join, never decrease"
+        let started_before = health.native_tasks_started();
+        assert_eq!(started_before, 1, "fresh native timer counted live");
+        assert_eq!(
+            health.native_tasks_completed() + health.native_tasks_aborted(),
+            0
         );
-        // A pruned-but-unreported proof remains visible to the
-        // next caller, which records and clears it.
-        let identity = q_capabilities::WorkerIdentity {
-            worker_index: 0,
-            generation: 0,
-        };
-        health
-            .workers
-            .write()
-            .unwrap()
-            .pending_join_proofs
-            .push(identity);
+        fresh.shutdown();
+        // Teardown terminal increment lands on the discarded
+        // handle (retained until join proof is reconciled);
+        // wait for it to be observable before pruning absorbs.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while health.native_tasks_completed() + health.native_tasks_aborted() == 0 {
+            assert!(Instant::now() < deadline, "teardown counter never landed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         health.reconcile_retired_joins();
-        assert!(
-            health
-                .workers
-                .read()
-                .unwrap()
-                .pending_join_proofs
-                .is_empty(),
-            "pending proof recorded and cleared by next caller"
+        assert_eq!(
+            health.retired_workers_unreaped(),
+            0,
+            "blocking shutdown join proof reaps the discarded worker (Dot P1)"
+        );
+        assert_eq!(
+            health.native_tasks_started(),
+            started_before,
+            "discarded started counter rolls into baseline on join"
+        );
+        assert_eq!(
+            health.native_tasks_completed() + health.native_tasks_aborted(),
+            1,
+            "teardown terminal increment on the discarded worker is not lost"
         );
         old.shutdown();
     }

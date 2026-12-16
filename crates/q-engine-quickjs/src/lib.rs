@@ -652,6 +652,16 @@ impl Engine for QuickJsEngine {
         let _ = self.tx.send(WorkerMsg::Shutdown);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+            // Join proof (Dot P1): the blocking path reaps the
+            // OS thread itself, so it must publish `joined`
+            // exactly like the bounded joiner — retired/discarded
+            // accounting keys reaping on this flag, and a worker
+            // shut down here would otherwise count unreaped
+            // forever. A panicked worker is still reaped by
+            // `join`, so publish regardless of its result.
+            self.shared
+                .joined
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 

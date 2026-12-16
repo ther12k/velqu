@@ -754,8 +754,9 @@ generation-keyed — cancel/interrupt (drop, timeout, latch sweep,
 drain) route by recorded owner generation, not slot index —
 until the predecessor worker is provably reaped (loop
 termination sets `exited` via an unwind-safe guard, including
-panic; only the joiner setting `joined` after `join` returns
-is reaping proof, and retired handles prune / stop counting
+panic; only setting `joined` after `join` returns — by the
+bounded joiner or by the blocking shutdown path that joins
+inline — is reaping proof, and retired handles prune / stop counting
 as `replacementBuilds.retiredWorkersUnreaped` only then). Poison observations are generation-fenced:
 a sample read from a predecessor, applied after `RecoveryOk`
 publishes the successor, is dropped under the coordinator lock
