@@ -536,7 +536,7 @@ fn signal_thread_spawn_failure_rejects_bounded_with_full_stderr_pipe() {
     }
     let exe = std::env::current_exe().expect("current exe");
     let started = Instant::now();
-    let mut child = Command::new(exe)
+    let mut child = Command::new(&exe)
         .args([
             "--exact",
             "signal_thread_spawn_failure_rejects_bounded_with_full_stderr_pipe",
