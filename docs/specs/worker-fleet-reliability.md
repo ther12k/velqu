@@ -791,9 +791,15 @@ reported as null, never NaN/∞:
 ```text
 workers_total, workers_healthy, workers_eligible, workers_saturated,
 workers_quarantined, workers_recovering, workers_draining
-slots_live_total, slots_live_eligible, slots_live_noneligible
+slots_live_total (current generations only), slots_live_eligible,
+slots_live_noneligible (current only), slots_live_retired,
+slots_live_eligible_known_capacity, slots_live_eligible_unknown_capacity,
+queue_pending_total (current only), queue_pending_retired
 slots_capacity_total, slots_capacity_healthy, slots_capacity_eligible
-slots_available_for_admission   (= capacity_eligible - live_eligible)
+  (configured/known capacity only; unknown-capacity workers excluded)
+slots_available_for_admission_known
+  (= capacity_eligible - live_eligible_known_capacity, bounded by
+   aggregate physical headroom), admission_capacity_unknown
 queue_pending per worker, quarantine events by severity/class,
 recovery attempts/failures, restart budget remaining,
 rejections by reason, drain completed/aborted, stuck generations,
@@ -810,6 +816,22 @@ delivery delivered vs suppressed_untrusted counts
 
 Retired-generation capacity never enters admission denominators (P1-F);
 its physical consumption is reported separately until it reaches zero.
+Retired-generation committed units likewise never enter a
+current-generation numerator: `slots_live_total`/`queue_pending_total`
+are current-only and retired units are `slots_live_retired`/
+`queue_pending_retired`. The pre-existing bridge request-store gauges
+(`velqu_request_slots_live`/`velqu_request_slots_capacity`, ops
+`slots.live`/`slots.capacity`) keep their original population and are
+never mixed with fleet committed load, which is exposed under its own
+names (`velqu_slots_live{population=...}`, ops `slots.currentCommitted`/
+`slots.retiredCommitted`, `fleet.slotsLive.retired`).
+
+Unknown capacity: a Ready worker with unconfigured capacity (0) still
+admits, but its live units are `slots_live_eligible_unknown_capacity`,
+never subtracted from known capacity. Reported admission headroom is
+known-capacity headroom only; `admission_capacity_unknown` flags that
+true headroom exceeds it by an unknown amount, so a mixed or
+all-unknown fleet never falsely reports zero total headroom.
 
 Nominal capacity is never presented as admission-available capacity.
 Readiness: `fleet_ready` per B1 formula; body reports healthy/eligible/
@@ -817,27 +839,41 @@ total so degraded or saturated capacity is visible without failing
 health. Liveness stays process/listener only.
 
 Implementation status (Phase 5): `AdmissionCoordinator::metrics_snapshot`
-samples the fleet under ONE coordinator lock acquisition after syncing
-saturation hysteresis from committed load (per-slot capacities configured
-by the runtime; heterogeneous capacities supported; capacity 0 =
-unconfigured, saturation undriven, never guessed). Worker counts, slot
-capacities, and live units (reserved queued + started unacked, bound to
-the current generation) partition by the same sampled states;
-retired-generation records and footprint report separately as
-noneligible / `retired_footprint_units`, never in admission denominators.
-`slots_available_for_admission = min(capacity_eligible - live_eligible,
-aggregate physical headroom)`, zero while draining/latched. The snapshot
+samples the fleet under ONE coordinator lock acquisition (time sampled
+inside that lock; the observation never prunes restart-attempt
+retention) after syncing saturation hysteresis from committed load
+(per-slot capacities configured by the runtime; heterogeneous
+capacities supported; capacity 0 = unconfigured, saturation undriven,
+capacity unknown, never guessed). Worker counts, slot capacities, and
+live units (reserved queued + started unacked, bound to the current
+generation) partition by the same sampled states; retired-generation
+committed units and footprint report separately
+(`slots_live_retired` / `retired_footprint_units`), never in current
+numerators or admission denominators. Known admission headroom =
+`min(capacity_eligible - live_eligible_known_capacity, aggregate
+physical headroom)`, zero while draining/latched, with
+`admission_capacity_unknown` when an eligible worker's capacity is
+unknown. Committed load is maintained as incremental per-generation
+counters updated at reservation/start/physical-ack (entries removed at
+zero), so admission/gates/metrics are O(workers + generations with
+outstanding work) under the coordinator mutex — no per-request record
+scans; the remaining record sweeps are once-per-event (drain begin,
+interrupt marking, force settlement, latch). The snapshot
 also carries logical pending, the physical ledger + headroom, detached
 work, replacement builds/deferred/detached footprint, saturation
 transitions, delivery delivered/suppressed, rejections by typed reason,
 drain completed/aborted, latch state/epoch/timestamp/cause scopes, and
 per-worker queue pending + restart-budget remaining. Surfaces:
 `GET /health/ready` body (healthy/eligible/saturated/quarantined/
-recovering/total + admissionAllowed, status decided by the same
-snapshot), the drain-time `ops.worker.status` `fleet` object (with
-`slots.capacity` now fleet-summed, same population as `slots.live`), and
-native `/metrics` fleet gauges with closed label sets (still no engine
-mutex on the scrape path). Per-worker state divergence is documented in
+recovering/total + admissionAllowed + known headroom/unknown flag,
+status decided by the same snapshot; the 503 problem body carries the
+actual reason — `shared-integrity-latched` / `draining` /
+`engine-quarantined` / `no-healthy-workers` — plus structured counts
+mirroring the success body), the drain-time `ops.worker.status`
+`fleet` object (bridge `slots.live`/`slots.capacity` keep the
+request-store population; fleet current/retired committed separate),
+and native `/metrics` fleet gauges with closed label sets (still no
+engine mutex on the scrape path). Per-worker state divergence is documented in
 `docs/beta/RUNTIME-PROFILES.md`. Honest gaps: circuit-breaker state per
 route and quarantine events by severity/class are not in this snapshot
 (cumulative poison events remain in ops status);

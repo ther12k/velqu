@@ -46,7 +46,12 @@ readiness (`GET /health/ready`) stays green while at least one worker is
 healthy — its body reports healthy/eligible/total counts so degraded or
 saturated capacity is visible without failing health. Saturation is
 load, not health failure: an all-saturated fleet stays ready and rejects
-admission with a typed `saturated` 503.
+admission with a typed `saturated` 503. When readiness does fail, the 503 body
+names the actual cause (shared-integrity latch, draining, engine
+quarantine, or no healthy workers) with structured worker counts.
+Admission headroom reporting is known-capacity only: a worker without
+configured slot capacity still admits, and `admissionCapacityUnknown`
+flags that true headroom exceeds the reported known figure.
 
 ## Fail-closed grammar
 
