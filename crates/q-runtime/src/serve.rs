@@ -488,7 +488,9 @@ impl MultiEngineHealth {
         health: q_engine_quickjs::EngineHealth,
     ) {
         if let Some(slot) = self.workers.write().unwrap().get_mut(idx) {
-            slot.retired.retain(|(_, h)| !h.is_exited());
+            // Prune only on join proof (Dot P2): loop exit
+            // alone leaves TLS teardown unproven.
+            slot.retired.retain(|(_, h)| !h.is_joined());
             let predecessor = std::mem::replace(&mut slot.current, health);
             slot.retired.push((slot.generation, predecessor));
             slot.generation = generation;
@@ -552,6 +554,28 @@ impl MultiEngineHealth {
     /// Detached (unreaped) replacement footprint units charged.
     pub fn detached_replacement_footprint_units(&self) -> u64 {
         self.coordinator.detached_replacement_footprint_units()
+    }
+
+    /// One-lock active+detached replacement teardown snapshot
+    /// (Dot P2): final shutdown exit predicate + report read
+    /// the same facts.
+    pub fn replacement_teardown_snapshot(&self) -> q_capabilities::ReplacementTeardownSnapshot {
+        self.coordinator.replacement_teardown_snapshot()
+    }
+
+    /// Retired generations without join proof (Dot P2): a
+    /// committed predecessor whose bounded shutdown detached
+    /// stays counted here until its joiner proves the OS
+    /// thread reaped; current-engine teardown does not cover
+    /// it. Shutdown is incomplete while nonzero.
+    pub fn retired_workers_unreaped(&self) -> u64 {
+        self.workers
+            .read()
+            .unwrap()
+            .iter()
+            .flat_map(|slot| slot.retired.iter())
+            .filter(|(_, h)| !h.is_joined())
+            .count() as u64
     }
 
     /// Reconcile engine-level poison into coordinator quarantine

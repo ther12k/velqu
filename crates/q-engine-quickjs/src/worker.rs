@@ -398,10 +398,15 @@ pub(crate) struct WorkerShared {
     /// itself stays a lock-free atomic read.
     pub latch_cleared_through_epoch: AtomicU64,
     pub latch_interrupt_lock: Mutex<()>,
-    /// Set when the worker loop has fully exited (Phase 4):
-    /// retired-generation health handles are pruned only once
-    /// this is observed, never on hope.
+    /// Set when the worker loop has terminated (Phase 4),
+    /// including panic unwind (unwind-safe guard, Dot P3).
+    /// Loop termination is NOT join proof: TLS destructors may
+    /// still run after this flips.
     pub exited: AtomicBool,
+    /// Set by the joiner thread only after `JoinHandle::join`
+    /// returns (Dot P2): the sole proof the OS thread is fully
+    /// reaped. Retired generations stay tracked until this.
+    pub joined: AtomicBool,
 }
 
 impl WorkerShared {
@@ -451,6 +456,7 @@ impl WorkerShared {
             latch_cleared_through_epoch: AtomicU64::new(0),
             latch_interrupt_lock: Mutex::new(()),
             exited: AtomicBool::new(false),
+            joined: AtomicBool::new(false),
         }
     }
 
@@ -979,27 +985,35 @@ impl WorkerInner {
                     // invoke, await its promise via the job
                     // queue, then unregister. A broken handler
                     // binding fails here, not on first traffic.
-                    // Preserve any previous self-check globals /
-                    // handler-table entry and restore them on
-                    // EVERY outcome (Dot P3): the probe must leave
-                    // worker state exactly as it found it.
-                    let setup_ok = self.ctx.with(|ctx| {
-                        ctx.eval::<(), _>(
-                            "globalThis.__velquSelfCheckPrev = { \
-                               hadResult: '__velquSelfCheckResult' in globalThis, \
-                               result: globalThis.__velquSelfCheckResult, \
-                               hadHandler: '__velqu.selfcheck' in __velquHandlers, \
-                               handler: __velquHandlers['__velqu.selfcheck'], \
-                             }; \
-                             globalThis.__velquSelfCheckResult = 0; \
-                             __velquRegister('__velqu.selfcheck', async () => 42); \
-                             __velquHandlers['__velqu.selfcheck']({}).then((v) => { \
-                               globalThis.__velquSelfCheckResult = v; \
-                             });",
-                        )
-                        .is_ok()
+                    // No scratch globals (Dot P3): all probe
+                    // state lives in a box object held only by
+                    // Rust (`Persistent`), so no global is
+                    // created, overwritten, or deleted; the one
+                    // handler-table entry touched is restored
+                    // from the box on EVERY outcome.
+                    let probe: Option<Persistent<Object<'static>>> = self.ctx.with(|ctx| {
+                        let obj: Object = ctx
+                            .eval(
+                                "(() => { \
+                                   const box = { \
+                                     hadHandler: '__velqu.selfcheck' in __velquHandlers, \
+                                     handler: __velquHandlers['__velqu.selfcheck'], \
+                                     value: 0, \
+                                     failed: false, \
+                                   }; \
+                                   try { \
+                                     __velquRegister('__velqu.selfcheck', async () => 42); \
+                                     __velquHandlers['__velqu.selfcheck']({}).then( \
+                                       (v) => { box.value = v; }, \
+                                       () => { box.failed = true; }); \
+                                   } catch (e) { box.failed = true; } \
+                                   return box; \
+                                 })()",
+                            )
+                            .ok()?;
+                        Some(Persistent::save(&ctx, obj))
                     });
-                    let drained = setup_ok && {
+                    let drained = probe.is_some() && {
                         // Drain the promise job(s) bounded.
                         let mut drained = false;
                         for _ in 0..100 {
@@ -1016,29 +1030,26 @@ impl WorkerInner {
                     };
                     // Cleanup/restore runs even when setup or the
                     // drain failed; the captured value is read
-                    // before restoration.
-                    let value = self.ctx.with(|ctx| {
-                        ctx.eval::<i32, _>(
-                            "(() => { \
-                               const v = globalThis.__velquSelfCheckResult; \
-                               const prev = globalThis.__velquSelfCheckPrev; \
-                               if (prev) { \
-                                 if (prev.hadHandler) { \
-                                   __velquHandlers['__velqu.selfcheck'] = prev.handler; \
-                                 } else { \
-                                   delete __velquHandlers['__velqu.selfcheck']; \
-                                 } \
-                                 if (prev.hadResult) { \
-                                   globalThis.__velquSelfCheckResult = prev.result; \
-                                 } else { \
-                                   delete globalThis.__velquSelfCheckResult; \
-                                 } \
-                                 delete globalThis.__velquSelfCheckPrev; \
+                    // from the box before restoration.
+                    let value = self.ctx.with(|ctx| -> i32 {
+                        let Some(probe) = probe else { return 0 };
+                        let Ok(box_obj) = probe.restore(&ctx) else {
+                            return 0;
+                        };
+                        let Ok(restore) = ctx.eval::<Function, _>(
+                            "(box) => { \
+                               if (box.hadHandler) { \
+                                 __velquHandlers['__velqu.selfcheck'] = box.handler; \
+                               } else { \
+                                 delete __velquHandlers['__velqu.selfcheck']; \
                                } \
-                               return typeof v === 'number' ? v : 0; \
-                             })()",
-                        )
-                        .unwrap_or(0)
+                               return !box.failed && typeof box.value === 'number' \
+                                 ? box.value : 0; \
+                             }",
+                        ) else {
+                            return 0;
+                        };
+                        restore.call::<_, i32>((box_obj,)).unwrap_or(0)
                     });
                     let trivial_ok = drained && value == 42;
                     let report = SelfCheckReport {

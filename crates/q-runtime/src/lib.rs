@@ -173,6 +173,15 @@ pub struct ShutdownOutcome {
     /// teardown was never proven joined/detached keeps shutdown
     /// incomplete, never silently dropped from accounting.
     pub replacement_builds_unresolved: u64,
+    /// Replacement builds resolved detached (worker never
+    /// reaped, no join proof) at the same final snapshot
+    /// (Dot P2): detaching before the report must not turn
+    /// an unreaped build into graceful exit 0.
+    pub detached_replacement_builds: u64,
+    /// Retired predecessor generations without join proof at
+    /// the final snapshot (Dot P2): current-engine teardown
+    /// does not cover a detached retiree.
+    pub retired_workers_unreaped: u64,
 }
 
 impl ShutdownOutcome {
@@ -183,6 +192,8 @@ impl ShutdownOutcome {
             && self.connection_cleanup_unfinished == 0
             && self.connection_cleanup_failed == 0
             && self.replacement_builds_unresolved == 0
+            && self.detached_replacement_builds == 0
+            && self.retired_workers_unreaped == 0
     }
 
     /// Exit code per the contract above: `0` only when complete.
@@ -262,6 +273,8 @@ pub fn arm_shutdown_watchdog(plan: q_capabilities::ShutdownPlan) -> bool {
             connection_cleanup_unfinished: 0,
             connection_cleanup_failed: 0,
             replacement_builds_unresolved: 0,
+            detached_replacement_builds: 0,
+            retired_workers_unreaped: 0,
         },
         shutdown_watchdog_deadline(plan),
     )
@@ -1199,7 +1212,14 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                                 // health handle stays retired and
                                 // cancel/interrupt-reachable until
                                 // observed exit.
-                                old.shutdown_bounded(
+                                // Result is not discarded into
+                                // accounting hope (Dot P2): if
+                                // this detaches, the predecessor
+                                // stays in the retired set and
+                                // `retired_workers_unreaped`
+                                // keeps shutdown incomplete until
+                                // its joiner proves reaping.
+                                let _predecessor_reaped = old.shutdown_bounded(
                                     Instant::now() + std::time::Duration::from_secs(2),
                                 );
                             }
@@ -1560,15 +1580,21 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // every engine exited). Logical pending is part of the
             // exit-0 predicate directly, not inferred from the
             // other facts.
-            let replacement_builds_unresolved =
-                state.health.replacement_builds_unresolved();
+            // ONE final replacement-teardown snapshot feeds
+            // both the exit predicate and the report (Dot
+            // P2): a build detaching between separate reads
+            // cannot vanish from the predicate.
+            let replacement_teardown = state.health.replacement_teardown_snapshot();
+            let retired_workers_unreaped = state.health.retired_workers_unreaped();
             let outcome = ShutdownOutcome {
                 logical_pending: report_drain.logical_pending,
                 engine_complete: teardown_complete,
                 connection_cleanup_complete,
                 connection_cleanup_unfinished,
                 connection_cleanup_failed,
-                replacement_builds_unresolved,
+                replacement_builds_unresolved: replacement_teardown.unresolved_builds,
+                detached_replacement_builds: replacement_teardown.detached_builds,
+                retired_workers_unreaped,
             };
             let done = serde_json::json!({
                 "level": if outcome.complete() { "info" } else { "warn" },
@@ -1640,8 +1666,10 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
                 // unresolved builds keep shutdown incomplete;
                 // detached units are unreaped builds still charged.
                 "replacementBuilds": {
-                    "unresolved": replacement_builds_unresolved,
-                    "detachedFootprintUnits": state.health.detached_replacement_footprint_units(),
+                    "unresolved": replacement_teardown.unresolved_builds,
+                    "detachedBuilds": replacement_teardown.detached_builds,
+                    "detachedFootprintUnits": replacement_teardown.detached_footprint_units,
+                    "retiredWorkersUnreaped": retired_workers_unreaped,
                 },
                 // Connection cleanup, separate from logical
                 // settlement and engine exit: complete only when

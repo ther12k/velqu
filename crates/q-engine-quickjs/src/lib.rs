@@ -76,12 +76,23 @@ impl EngineHealth {
         !self.is_quarantined()
     }
 
-    /// True once the worker loop has fully exited (Phase 4:
-    /// retired-generation handles prune only on this proof).
+    /// True once the worker loop has terminated, including
+    /// panic unwind (Dot P3). Loop termination is not join
+    /// proof: TLS destructors may still be running.
     #[inline]
     pub fn is_exited(&self) -> bool {
         self.shared
             .exited
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// True only after `JoinHandle::join` returned for this
+    /// worker's OS thread (Dot P2): retired generations stay
+    /// tracked as unreaped until this proof exists.
+    #[inline]
+    pub fn is_joined(&self) -> bool {
+        self.shared
+            .joined
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -377,6 +388,20 @@ impl QuickJsEngine {
             let last_error = Arc::clone(&last_error);
             let bridge_counters = Arc::clone(&bridge_counters);
             move || {
+                // Unwind-safe termination proof (Dot P3): the
+                // guard stores `exited` on EVERY exit path,
+                // including a panic unwinding initialization
+                // or the run loop. `joined` is separate and
+                // only the joiner sets it, after join returns.
+                struct ExitedGuard(Arc<worker::WorkerShared>);
+                impl Drop for ExitedGuard {
+                    fn drop(&mut self) {
+                        self.0
+                            .exited
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _exited_guard = ExitedGuard(Arc::clone(&shared));
                 let inner = worker::WorkerInner::new(
                     config,
                     bridge_counters,
@@ -397,11 +422,6 @@ impl QuickJsEngine {
                         }
                     }
                 }
-                // Retired-generation pruning proof (Dot P3):
-                // set on EVERY exit path of this thread.
-                shared
-                    .exited
-                    .store(true, std::sync::atomic::Ordering::Release);
             }
         })?;
         Ok(QuickJsEngine {
@@ -652,7 +672,7 @@ impl Engine for QuickJsEngine {
         // incomplete — `Drop` cannot re-join (handle is gone), so
         // process teardown stays bounded and physical accounting
         // must not be released early.
-        if join_bounded(handle, deadline) {
+        if join_bounded(handle, deadline, Some(Arc::clone(&self.shared))) {
             true
         } else {
             self.teardown_detached = true;
@@ -672,12 +692,25 @@ impl Engine for QuickJsEngine {
 /// returned at/before the deadline — the caller never blocks in
 /// `join()` itself, so a held thread-local destructor cannot
 /// stretch teardown.
-fn join_bounded(handle: JoinHandle<()>, deadline: std::time::Instant) -> bool {
+fn join_bounded(
+    handle: JoinHandle<()>,
+    deadline: std::time::Instant,
+    shared: Option<Arc<worker::WorkerShared>>,
+) -> bool {
     let (tx, rx) = std::sync::mpsc::channel::<std::time::Instant>();
     let spawned = std::thread::Builder::new()
         .name("velqu-engine-joiner".into())
         .spawn(move || {
             let _ = handle.join();
+            // Join proof (Dot P2): set only now, after the OS
+            // thread (incl. TLS destructors) is fully reaped —
+            // even if that lands after the caller's deadline,
+            // a later final snapshot may then count it reaped.
+            if let Some(shared) = shared {
+                shared
+                    .joined
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             let _ = tx.send(std::time::Instant::now());
         });
     if spawned.is_err() {
@@ -774,7 +807,11 @@ mod state_ownership_tests {
             std::thread::sleep(std::time::Duration::from_secs(5));
         });
         let started = std::time::Instant::now();
-        let joined = join_bounded(handle, started + std::time::Duration::from_millis(300));
+        let joined = join_bounded(
+            handle,
+            started + std::time::Duration::from_millis(300),
+            None,
+        );
         assert!(!joined, "held thread is not joined by the deadline");
         assert!(
             started.elapsed() >= std::time::Duration::from_millis(290)
@@ -789,7 +826,8 @@ mod state_ownership_tests {
         let handle = std::thread::spawn(|| {});
         assert!(join_bounded(
             handle,
-            std::time::Instant::now() + std::time::Duration::from_secs(5)
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            None
         ));
     }
 
@@ -803,14 +841,14 @@ mod state_ownership_tests {
         let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
         let exited = std::thread::spawn(|| {});
         assert!(
-            !join_bounded(exited, past),
+            !join_bounded(exited, past, None),
             "expired deadline fails closed for an exited thread"
         );
         let started = std::time::Instant::now();
         let held = std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(5));
         });
-        assert!(!join_bounded(held, past));
+        assert!(!join_bounded(held, past, None));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "expired deadline returns immediately: {:?}",

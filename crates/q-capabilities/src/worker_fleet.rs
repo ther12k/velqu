@@ -747,6 +747,25 @@ pub struct ReplacementSnapshot {
     pub recovering: bool,
 }
 
+/// One-lock replacement teardown accounting (Dot P2): active
+/// builds, detached (unreaped) builds, and their charged
+/// footprint sampled together, so the shutdown exit predicate
+/// and the shutdown report can never disagree — a build that
+/// detaches between two separate reads previously vanished
+/// from the exit predicate (unresolved=0) while its detached
+/// units appeared in the JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReplacementTeardownSnapshot {
+    /// Builds with a ticket still active (awaiting
+    /// joined/detached resolution).
+    pub unresolved_builds: u64,
+    /// Builds resolved detached: worker never reaped, no join
+    /// proof exists. Shutdown is incomplete while nonzero.
+    pub detached_builds: u64,
+    /// Footprint units charged live for detached builds.
+    pub detached_footprint_units: u64,
+}
+
 /// Shared-integrity cause scope (spec R3/B5). Classification is by
 /// integrity scope, never by where first detected; a fault whose
 /// scope cannot be proven worker-local is `Unknown` and fails
@@ -2008,18 +2027,34 @@ impl AdmissionCoordinator {
     /// builds awaiting joined/detached resolution. Shutdown is
     /// incomplete while this is nonzero (Dot P2).
     pub fn replacement_builds_unresolved(&self) -> u64 {
-        let g = self.inner.lock().unwrap();
-        g.recovery.iter().filter(|r| r.active.is_some()).count() as u64
+        self.replacement_teardown_snapshot().unresolved_builds
     }
 
     /// Footprint units charged live for detached (unreaped)
     /// replacement builds, across all slots.
     pub fn detached_replacement_footprint_units(&self) -> u64 {
+        self.replacement_teardown_snapshot()
+            .detached_footprint_units
+    }
+
+    /// Active + detached replacement teardown facts in ONE
+    /// lock acquisition (Dot P2): the final shutdown snapshot
+    /// for both the exit predicate and the report.
+    pub fn replacement_teardown_snapshot(&self) -> ReplacementTeardownSnapshot {
         let g = self.inner.lock().unwrap();
-        g.recovery
-            .iter()
-            .flat_map(|r| r.detached_footprints.iter().map(|(_, units)| *units))
-            .sum()
+        ReplacementTeardownSnapshot {
+            unresolved_builds: g.recovery.iter().filter(|r| r.active.is_some()).count() as u64,
+            detached_builds: g
+                .recovery
+                .iter()
+                .map(|r| r.detached_footprints.len() as u64)
+                .sum(),
+            detached_footprint_units: g
+                .recovery
+                .iter()
+                .flat_map(|r| r.detached_footprints.iter().map(|(_, units)| *units))
+                .sum(),
+        }
     }
 
     pub fn restart_config(&self) -> RestartConfig {
@@ -6364,5 +6399,11 @@ mod tests {
             "exactly once"
         );
         assert_eq!(c.ledger().live, 2, "no double charge");
+        // Dot P2: one-lock teardown snapshot — detached build
+        // is visible as unreaped, not vanished with active=0.
+        let snap = c.replacement_teardown_snapshot();
+        assert_eq!(snap.unresolved_builds, 0);
+        assert_eq!(snap.detached_builds, 1);
+        assert_eq!(snap.detached_footprint_units, 2);
     }
 }
