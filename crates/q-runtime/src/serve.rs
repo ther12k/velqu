@@ -2191,7 +2191,7 @@ async fn operator_route(
                 Some(latch) => latch_json(&latch),
                 None => serde_json::json!({ "latched": false }),
             };
-            return Some((Ok(operator_json(200, body)), "(ops)".into(), "native"));
+            Some((Ok(operator_json(200, body)), "(ops)".into(), "native"))
         }
         ("POST", "/ops/worker/revalidate") | ("POST", "/ops/worker/reset-restart-budget") => {
             // Bounded body + deadline: an operator action
@@ -2261,7 +2261,7 @@ async fn operator_route(
                         "outcome": "reopened",
                         "latchDurationMs": latch_duration_ms,
                     }));
-                    return Some((
+                    Some((
                         Ok(operator_json(
                             200,
                             serde_json::json!({
@@ -2273,7 +2273,7 @@ async fn operator_route(
                         )),
                         "(ops)".into(),
                         "native",
-                    ));
+                    ))
                 }
                 Ok(q_capabilities::RevalidationOutcome::PartiallyCleared { remaining }) => {
                     crate::log_json_detached(serde_json::json!({
@@ -2282,7 +2282,7 @@ async fn operator_route(
                         "scope": scope,
                         "outcome": "partially-cleared",
                     }));
-                    return Some((
+                    Some((
                         Ok(operator_json(
                             200,
                             serde_json::json!({
@@ -2293,7 +2293,7 @@ async fn operator_route(
                         )),
                         "(ops)".into(),
                         "native",
-                    ));
+                    ))
                 }
                 Err(e) => {
                     let reason = format!("{e:?}");
@@ -2304,7 +2304,7 @@ async fn operator_route(
                         "outcome": "rejected",
                         "reason": reason,
                     }));
-                    return Some((
+                    Some((
                         Ok(operator_json(
                             409,
                             serde_json::json!({
@@ -2315,13 +2315,13 @@ async fn operator_route(
                         )),
                         "(ops)".into(),
                         "native",
-                    ));
+                    ))
                 }
             }
         }
         _ => {
             let b = problems::body("not-found", None, None, &[], &[], request_id);
-            return Some((Ok(problem_response(404, &b)), "(ops)".into(), "native"));
+            Some((Ok(problem_response(404, &b)), "(ops)".into(), "native"))
         }
     }
 }
