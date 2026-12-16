@@ -68,16 +68,14 @@ pub fn render(state: &ServeState) -> String {
         "velqu_dispatcher_queue_capacity {}",
         state.dispatcher_queue_capacity
     );
-    let slots_live = state.health.live_slots();
-    out.push_str("# HELP velqu_request_slots_live Live request-store slots.\n");
-    out.push_str("# TYPE velqu_request_slots_live gauge\n");
-    let _ = writeln!(out, "velqu_request_slots_live {slots_live}");
-    out.push_str("# HELP velqu_request_slots_capacity Configured request-store slot capacity.\n");
-    out.push_str("# TYPE velqu_request_slots_capacity gauge\n");
-    let _ = writeln!(
-        out,
-        "velqu_request_slots_capacity {}",
-        state.request_slot_capacity
+    // Phase 5 fleet snapshot (one coordinator lock; still no
+    // engine mutex on the scrape path) + bridge gauges.
+    let fleet = state.health.metrics_snapshot();
+    render_slot_and_fleet_gauges(
+        &mut out,
+        state.health.live_slots(),
+        state.request_slot_capacity,
+        &fleet,
     );
 
     // ---- invocations pending (short bookkeeping mutex, never the engine mutex)
@@ -132,9 +130,257 @@ pub fn render(state: &ServeState) -> String {
     out
 }
 
+/// Bridge request-store gauges + Phase 5 fleet gauges, as a
+/// pure function of one fleet snapshot so emitted-surface
+/// population discipline is unit-testable without a server.
+fn render_slot_and_fleet_gauges(
+    out: &mut String,
+    bridge_live: u64,
+    request_slot_capacity: u64,
+    fleet: &q_capabilities::FleetMetricsSnapshot,
+) {
+    // Pre-Phase-5 request-store gauges keep their original
+    // population (Dot P2): bridge live slots against the
+    // configured request-store capacity. Fleet committed load
+    // is a different population and gets its own gauges below;
+    // the two are never divided into each other.
+    out.push_str("# HELP velqu_request_slots_live Live request-store (bridge) slots.\n");
+    out.push_str("# TYPE velqu_request_slots_live gauge\n");
+    let _ = writeln!(out, "velqu_request_slots_live {bridge_live}");
+    out.push_str("# HELP velqu_request_slots_capacity Configured request-store slot capacity.\n");
+    out.push_str("# TYPE velqu_request_slots_capacity gauge\n");
+    let _ = writeln!(
+        out,
+        "velqu_request_slots_capacity {}",
+        request_slot_capacity
+    );
+    // Phase 5 same-population fleet snapshot (one coordinator
+    // lock; still no engine mutex on the scrape path).
+    out.push_str("# HELP velqu_fleet_ready Fleet readiness (1 = at least one healthy worker, no drain/latch).\n");
+    out.push_str("# TYPE velqu_fleet_ready gauge\n");
+    let _ = writeln!(out, "velqu_fleet_ready {}", u8::from(fleet.fleet_ready));
+    out.push_str("# HELP velqu_admission_allowed Admission allowed (1 = fleet ready and at least one eligible worker).\n");
+    out.push_str("# TYPE velqu_admission_allowed gauge\n");
+    let _ = writeln!(
+        out,
+        "velqu_admission_allowed {}",
+        u8::from(fleet.admission_allowed)
+    );
+    out.push_str("# HELP velqu_workers Workers by state (closed label set).\n");
+    out.push_str("# TYPE velqu_workers gauge\n");
+    for (label, n) in [
+        ("healthy", fleet.workers_healthy),
+        ("eligible", fleet.workers_eligible),
+        (
+            "eligible_unknown_capacity",
+            fleet.workers_eligible_unknown_capacity,
+        ),
+        ("saturated", fleet.workers_saturated),
+        ("quarantined", fleet.workers_quarantined),
+        ("recovering", fleet.workers_recovering),
+        ("draining", fleet.workers_draining),
+        ("total", fleet.workers_total),
+    ] {
+        let _ = writeln!(out, "velqu_workers{{state=\"{label}\"}} {n}");
+    }
+    // Capacity sums cover configured (known) capacity only;
+    // unknown-capacity workers contribute no denominator.
+    out.push_str("# HELP velqu_slots_capacity_known Configured slot capacity by population (unknown-capacity workers excluded).\n");
+    out.push_str("# TYPE velqu_slots_capacity_known gauge\n");
+    for (label, n) in [
+        ("total", fleet.slots_capacity_total),
+        ("healthy", fleet.slots_capacity_healthy),
+        ("eligible", fleet.slots_capacity_eligible),
+    ] {
+        let _ = writeln!(
+            out,
+            "velqu_slots_capacity_known{{population=\"{label}\"}} {n}"
+        );
+    }
+    // Committed units: current generations partition by
+    // eligibility/capacity-knowledge; retired generations are
+    // their own population, never in a current numerator.
+    out.push_str("# HELP velqu_slots_live Committed invocation units (reserved queued + started unacked) by population.\n");
+    out.push_str("# TYPE velqu_slots_live gauge\n");
+    for (label, n) in [
+        ("current_total", fleet.slots_live_total),
+        ("eligible", fleet.slots_live_eligible),
+        (
+            "eligible_known_capacity",
+            fleet.slots_live_eligible_known_capacity,
+        ),
+        (
+            "eligible_unknown_capacity",
+            fleet.slots_live_eligible_unknown_capacity,
+        ),
+        ("noneligible", fleet.slots_live_noneligible),
+        ("retired", fleet.slots_live_retired),
+    ] {
+        let _ = writeln!(out, "velqu_slots_live{{population=\"{label}\"}} {n}");
+    }
+    out.push_str("# HELP velqu_queue_pending Queued (reserved, not started) committed units by population.\n");
+    out.push_str("# TYPE velqu_queue_pending gauge\n");
+    for (label, n) in [
+        ("current", fleet.queue_pending_total),
+        ("retired", fleet.queue_pending_retired),
+    ] {
+        let _ = writeln!(out, "velqu_queue_pending{{population=\"{label}\"}} {n}");
+    }
+    // Known-capacity headroom only; pair with
+    // velqu_admission_capacity_unknown — when that is 1 this
+    // gauge is a lower bound, and 0 does not mean no headroom.
+    out.push_str("# HELP velqu_slots_available_for_admission_known Known-capacity eligible admission headroom, bounded by aggregate physical headroom.\n");
+    out.push_str("# TYPE velqu_slots_available_for_admission_known gauge\n");
+    let _ = writeln!(
+        out,
+        "velqu_slots_available_for_admission_known {}",
+        fleet.slots_available_for_admission
+    );
+    out.push_str("# HELP velqu_admission_capacity_unknown Whether true headroom may exceed the known gauge by an unknown amount (eligible unknown-capacity worker and physical bound not full, not draining/latched).\n");
+    out.push_str("# TYPE velqu_admission_capacity_unknown gauge\n");
+    let _ = writeln!(
+        out,
+        "velqu_admission_capacity_unknown {}",
+        u8::from(fleet.admission_capacity_unknown)
+    );
+    out.push_str("# HELP velqu_physical_ledger Aggregate physical ledger units.\n");
+    out.push_str("# TYPE velqu_physical_ledger gauge\n");
+    for (label, n) in [
+        ("live", fleet.ledger.live),
+        ("reserved", fleet.ledger.reserved),
+        ("awaiting_ack", fleet.ledger.awaiting_ack),
+        ("bound", fleet.ledger.bound),
+        ("headroom", fleet.aggregate_physical_headroom),
+        ("retired_footprint", fleet.retired_footprint_units),
+        ("detached_footprint", fleet.detached_footprint_units),
+    ] {
+        let _ = writeln!(out, "velqu_physical_ledger{{kind=\"{label}\"}} {n}");
+    }
+    out.push_str("# HELP velqu_logical_pending Invocations without a terminal outcome.\n");
+    out.push_str("# TYPE velqu_logical_pending gauge\n");
+    let _ = writeln!(out, "velqu_logical_pending {}", fleet.logical_pending);
+    out.push_str("# HELP velqu_admission_rejections_total Admission rejections by typed reason (closed label set).\n");
+    out.push_str("# TYPE velqu_admission_rejections_total counter\n");
+    for (label, n) in [
+        ("shared-integrity", fleet.rejections[0]),
+        ("draining", fleet.rejections[1]),
+        ("physical-capacity", fleet.rejections[2]),
+        ("saturated", fleet.rejections[3]),
+        ("no-eligible-worker", fleet.rejections[4]),
+        ("worker-ineligible", fleet.rejections[5]),
+    ] {
+        let _ = writeln!(
+            out,
+            "velqu_admission_rejections_total{{reason=\"{label}\"}} {n}"
+        );
+    }
+    out.push_str("# HELP velqu_delivery_total Result delivery by outcome.\n");
+    out.push_str("# TYPE velqu_delivery_total counter\n");
+    let _ = writeln!(
+        out,
+        "velqu_delivery_total{{outcome=\"delivered\"}} {}",
+        fleet.delivered
+    );
+    let _ = writeln!(
+        out,
+        "velqu_delivery_total{{outcome=\"suppressed_untrusted\"}} {}",
+        fleet.suppressed_untrusted
+    );
+    out.push_str(
+        "# HELP velqu_saturation_transitions_total Ready/Saturated hysteresis transitions.\n",
+    );
+    out.push_str("# TYPE velqu_saturation_transitions_total counter\n");
+    let _ = writeln!(
+        out,
+        "velqu_saturation_transitions_total {}",
+        fleet.saturation_transitions
+    );
+    out.push_str("# HELP velqu_replacement_deferred_physical_capacity_total Replacement attempts deferred at the physical bound.\n");
+    out.push_str("# TYPE velqu_replacement_deferred_physical_capacity_total counter\n");
+    let _ = writeln!(
+        out,
+        "velqu_replacement_deferred_physical_capacity_total {}",
+        fleet.replacement_deferred_physical_capacity
+    );
+    out.push_str("# HELP velqu_shared_integrity_latched Shared-integrity latch state (1 = latched, admission fail-closed).\n");
+    out.push_str("# TYPE velqu_shared_integrity_latched gauge\n");
+    let _ = writeln!(
+        out,
+        "velqu_shared_integrity_latched {}",
+        u8::from(fleet.shared_integrity_latched)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emitted_gauges_keep_populations_separate() {
+        // Dot P2-1/P2-2 on the emitted surface: bridge gauges
+        // keep the request-store population, fleet current /
+        // retired / unknown-capacity are separate series, and
+        // no gauge divides retired+current by current capacity.
+        use q_capabilities::{AdmissionCoordinator, DrainConfig, RestartConfig, SelfCheckProof};
+        let c = AdmissionCoordinator::with_capacities(
+            2,
+            100,
+            DrainConfig::default(),
+            RestartConfig::default(),
+            vec![4, 0],
+        );
+        let a = c.admit(1).unwrap(); // worker 0 (known cap 4)
+        let b = c.admit(2).unwrap(); // worker 1 (unknown cap)
+        a.start().unwrap();
+        b.start().unwrap();
+        c.quarantine_at(0, 0);
+        let ticket = c.begin_replacement_at(0, 0).unwrap();
+        c.complete_replacement_at(
+            ticket,
+            SelfCheckProof {
+                pack_loaded: true,
+                artifact_identity_verified: true,
+                trivial_handler_ok: true,
+                accounting_zero: true,
+            },
+            10,
+        )
+        .unwrap();
+        let fleet = c.metrics_snapshot();
+        let mut out = String::new();
+        render_slot_and_fleet_gauges(&mut out, 7, 256, &fleet);
+        // Bridge population untouched by fleet state.
+        assert!(out.contains("velqu_request_slots_live 7\n"), "{out}");
+        assert!(out.contains("velqu_request_slots_capacity 256\n"), "{out}");
+        // Current live = unknown worker only; retired separate.
+        assert!(
+            out.contains("velqu_slots_live{population=\"current_total\"} 1\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("velqu_slots_live{population=\"retired\"} 1\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("velqu_slots_live{population=\"eligible_unknown_capacity\"} 1\n"),
+            "{out}"
+        );
+        // Known headroom = successor capacity 4, flagged unknown.
+        assert!(
+            out.contains("velqu_slots_available_for_admission_known 4\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("velqu_admission_capacity_unknown 1\n"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("velqu_slots_available_for_admission "),
+            "unversioned gauge must not return: {out}"
+        );
+        drop(b);
+        a.acknowledge_terminal();
+    }
 
     #[test]
     fn load_shed_reason_labels_match_the_closed_set() {

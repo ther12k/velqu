@@ -462,12 +462,33 @@ impl MultiEngineHealth {
         drain_config: q_capabilities::DrainConfig,
         restart_config: q_capabilities::RestartConfig,
     ) -> Self {
-        let coordinator = std::sync::Arc::new(q_capabilities::AdmissionCoordinator::with_configs(
-            workers.len(),
+        Self::with_capacities(
+            workers,
             physical_bound,
             drain_config,
             restart_config,
-        ));
+            Vec::new(),
+        )
+    }
+
+    /// As `with_configs`, with per-slot admission capacities
+    /// (Phase 5): drives saturation hysteresis and the
+    /// same-population capacity metrics.
+    pub fn with_capacities(
+        workers: Vec<q_engine_quickjs::EngineHealth>,
+        physical_bound: u64,
+        drain_config: q_capabilities::DrainConfig,
+        restart_config: q_capabilities::RestartConfig,
+        slot_capacities: Vec<u64>,
+    ) -> Self {
+        let coordinator =
+            std::sync::Arc::new(q_capabilities::AdmissionCoordinator::with_capacities(
+                workers.len(),
+                physical_bound,
+                drain_config,
+                restart_config,
+                slot_capacities,
+            ));
         MultiEngineHealth {
             workers: std::sync::RwLock::new(HealthInner {
                 slots: workers
@@ -1003,6 +1024,14 @@ impl MultiEngineHealth {
         self.coordinator.gates().fleet_ready
     }
 
+    /// Phase 5 same-population fleet metrics (one coordinator
+    /// lock acquisition; quarantine sampled first so a poisoned
+    /// engine is in this snapshot's population partition).
+    pub fn metrics_snapshot(&self) -> q_capabilities::FleetMetricsSnapshot {
+        self.sync_quarantine();
+        self.coordinator.metrics_snapshot()
+    }
+
     /// Cumulative fleet counters: current + unpruned retired
     /// handles + the pruned-retired baseline (Dot P3), so a
     /// replacement can never make them decrease.
@@ -1088,7 +1117,102 @@ pub fn worker_ops_status(state: &ServeState) -> serde_json::Value {
         },
         None => serde_json::json!({ "linked": false }),
     };
+    let fleet = state.health.metrics_snapshot();
+    // Fleet object built in its own json! invocation: nesting it
+    // in the outer ops object exceeded the macro recursion limit.
+    let fleet_json = serde_json::json!({
+        "ready": fleet.fleet_ready,
+        "admissionAllowed": fleet.admission_allowed,
+        "draining": fleet.draining,
+        "sharedIntegrityLatched": fleet.shared_integrity_latched,
+        "latchEpoch": fleet.latch_epoch,
+        "latchAtMs": fleet.latch_at_ms,
+        "latchCauses": fleet.latch_causes.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+        "workers": {
+            "total": fleet.workers_total,
+            "healthy": fleet.workers_healthy,
+            "eligible": fleet.workers_eligible,
+            "saturated": fleet.workers_saturated,
+            "quarantined": fleet.workers_quarantined,
+            "recovering": fleet.workers_recovering,
+            "draining": fleet.workers_draining,
+            "starting": fleet.workers_starting,
+            "stopped": fleet.workers_stopped,
+        },
+        "slotsCapacity": {
+            "total": fleet.slots_capacity_total,
+            "healthy": fleet.slots_capacity_healthy,
+            "eligible": fleet.slots_capacity_eligible,
+        },
+        "slotsLive": {
+            // Current generations only; retired separate.
+            "total": fleet.slots_live_total,
+            "eligible": fleet.slots_live_eligible,
+            "eligibleKnownCapacity": fleet.slots_live_eligible_known_capacity,
+            "eligibleUnknownCapacity": fleet.slots_live_eligible_unknown_capacity,
+            "noneligible": fleet.slots_live_noneligible,
+            "retired": fleet.slots_live_retired,
+        },
+        // Known-capacity headroom; when
+        // admissionCapacityUnknown is true it is a lower
+        // bound, never total headroom.
+        "slotsAvailableForAdmissionKnown": fleet.slots_available_for_admission,
+        "admissionCapacityUnknown": fleet.admission_capacity_unknown,
+        "workersEligibleUnknownCapacity": fleet.workers_eligible_unknown_capacity,
+        "queuePending": fleet.queue_pending_total,
+        "queuePendingRetired": fleet.queue_pending_retired,
+        "logicalPending": fleet.logical_pending,
+        "physical": {
+            "live": fleet.ledger.live,
+            "reserved": fleet.ledger.reserved,
+            "awaitingAck": fleet.ledger.awaiting_ack,
+            "bound": fleet.ledger.bound,
+            "committed": fleet.ledger.committed(),
+            "headroom": fleet.aggregate_physical_headroom,
+        },
+        "detachedWorkLive": fleet.detached_work_live,
+        "retiredFootprintUnits": fleet.retired_footprint_units,
+        "generationsRetiredLive": fleet.generations_retired_live,
+        "replacementBuildsUnresolved": fleet.replacement_builds_unresolved,
+        "detachedBuilds": fleet.detached_builds,
+        "detachedFootprintUnits": fleet.detached_footprint_units,
+        "replacementDeferredPhysicalCapacity": fleet.replacement_deferred_physical_capacity,
+        "saturationTransitions": fleet.saturation_transitions,
+        "delivery": {
+            "delivered": fleet.delivered,
+            "suppressedUntrusted": fleet.suppressed_untrusted,
+        },
+        "rejections": {
+            "shared-integrity": fleet.rejections[0],
+            "draining": fleet.rejections[1],
+            "physical-capacity": fleet.rejections[2],
+            "saturated": fleet.rejections[3],
+            "no-eligible-worker": fleet.rejections[4],
+            "worker-ineligible": fleet.rejections[5],
+        },
+        "drainAccounting": {
+            "completed": fleet.drain_completed,
+            "aborted": fleet.drain_aborted,
+        },
+        "perWorker": fleet.workers.iter().map(|w| serde_json::json!({
+            "worker": w.worker_index,
+            "generation": w.identity.generation,
+            "state": format!("{:?}", w.state),
+            "slotCapacity": w.slot_capacity,
+            "capacityKnown": w.capacity_known,
+            "queuePending": w.queue_pending,
+            "slotsLive": w.slots_live,
+            "restartBudgetRemaining": w.restart_budget_remaining,
+            "attemptsInWindow": w.attempts_in_window,
+            "consecutiveFailures": w.consecutive_failures,
+            "exhaustedLatched": w.exhausted_latched,
+        })).collect::<Vec<_>>(),
+    });
     serde_json::json!({
+        // Phase 5 same-population fleet truth (one coordinator
+        // lock acquisition): counts/capacities/live partitioned
+        // by the same sampled states; retired footprint separate.
+        "fleet": fleet_json,
         "queue": {
             "pending": stage.queue_pending,
             "slabLive": stage.slab_live,
@@ -1126,8 +1250,16 @@ pub fn worker_ops_status(state: &ServeState) -> serde_json::Value {
             "nativeAborted": stats.native_tasks_aborted,
         },
         "slots": {
+            // Original request-store population (Dot P2):
+            // bridge live slots against the configured
+            // request-store capacity. Fleet committed load is
+            // reported separately below, current vs retired —
+            // never mixed into this numerator/denominator pair.
             "live": total_live_slots,
             "capacity": state.request_slot_capacity,
+            "bridgeLive": total_live_slots,
+            "currentCommitted": fleet.slots_live_total,
+            "retiredCommitted": fleet.slots_live_retired,
         },
         "drain": {
             "draining": state.drain_gate.is_draining(),
@@ -1440,6 +1572,27 @@ fn settle_gate_refusal(
     admission.acknowledge_terminal();
 }
 
+/// Why readiness is failing, in operator terms (Dot P3):
+/// latch and drain outrank worker state, and quarantine is
+/// claimed only when quarantined workers are present — a
+/// healthy fleet draining for shutdown is never reported as
+/// "engine quarantined".
+fn readiness_not_ready_reason(
+    shared_integrity_latched: bool,
+    draining: bool,
+    workers_quarantined: usize,
+) -> &'static str {
+    if shared_integrity_latched {
+        "shared-integrity-latched"
+    } else if draining {
+        "draining"
+    } else if workers_quarantined > 0 {
+        "engine-quarantined"
+    } else {
+        "no-healthy-workers"
+    }
+}
+
 async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, String, &'static str) {
     let NativeRequest {
         request_id,
@@ -1457,28 +1610,127 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
     state.metrics.route.fetch_add(1, Ordering::Relaxed);
     let is_get_or_head = method_str == "GET" || method_str == "HEAD";
     // ---- M2.2.1-r4.1/r4.2.1: built-in readiness probe (liveness stays a pack route)
-    // Liveness = process + listener alive; readiness = engine can execute
-    // application requests. A quarantined engine keeps /health/live at 200
-    // but flips /health/ready to 503. Lock-free atomic check via EngineHealth.
+    // Liveness = process + listener alive; readiness = fleet can execute
+    // application requests (spec B1: >=1 healthy, no drain/latch; one
+    // quarantined worker does NOT fail readiness while a peer remains,
+    // and an all-saturated fleet stays ready — saturation is load).
+    // Phase 5: the body reports healthy/eligible/total from the same
+    // one-lock snapshot that decided the status, so degraded or
+    // saturated capacity is visible without failing health.
     if path == "/health/ready" && is_get_or_head {
-        if state.health.is_ready() {
+        let fleet = state.health.metrics_snapshot();
+        if fleet.fleet_ready {
+            let body = serde_json::json!({
+                "ready": true,
+                "fleetReady": true,
+                "admissionAllowed": fleet.admission_allowed,
+                "workersHealthy": fleet.workers_healthy,
+                "workersEligible": fleet.workers_eligible,
+                "workersSaturated": fleet.workers_saturated,
+                "workersQuarantined": fleet.workers_quarantined,
+                "workersRecovering": fleet.workers_recovering,
+                "workersTotal": fleet.workers_total,
+                "slotsAvailableForAdmissionKnown": fleet.slots_available_for_admission,
+                "admissionCapacityUnknown": fleet.admission_capacity_unknown,
+            });
             let resp = PlainResponse {
                 status: 200,
                 headers: vec![
                     ("content-type".into(), "application/json".into()),
                     ("x-velqu-stage".into(), "native".into()),
                 ],
-                body: b"{\"ready\":true}".to_vec(),
+                body: body.to_string().into_bytes(),
                 head_only: method_str == "HEAD",
             };
             return (Ok(resp), "(readiness)".into(), "native");
         }
+        // Actual reason (Dot P3): drain/latch/no-healthy are
+        // distinct operator states; "engine quarantined" is
+        // claimed only when quarantined workers are why no
+        // healthy worker remains. Structured extension members
+        // mirror the success body's counts (name-sorted).
+        let reason = readiness_not_ready_reason(
+            fleet.shared_integrity_latched,
+            fleet.draining,
+            fleet.workers_quarantined,
+        );
+        let detail = if reason == "engine-quarantined" {
+            format!(
+                "engine quarantined: healthy {}/{} eligible {} saturated {} quarantined {} recovering {} draining {} latched {}",
+                fleet.workers_healthy,
+                fleet.workers_total,
+                fleet.workers_eligible,
+                fleet.workers_saturated,
+                fleet.workers_quarantined,
+                fleet.workers_recovering,
+                fleet.draining,
+                fleet.shared_integrity_latched,
+            )
+        } else {
+            format!(
+                "fleet not ready ({reason}): healthy {}/{} eligible {} saturated {} quarantined {} recovering {} draining {} latched {}",
+                fleet.workers_healthy,
+                fleet.workers_total,
+                fleet.workers_eligible,
+                fleet.workers_saturated,
+                fleet.workers_quarantined,
+                fleet.workers_recovering,
+                fleet.draining,
+                fleet.shared_integrity_latched,
+            )
+        };
+        let extensions: Vec<(String, serde_json::Value)> = vec![
+            (
+                "admissionAllowed".into(),
+                serde_json::json!(fleet.admission_allowed),
+            ),
+            (
+                "admissionCapacityUnknown".into(),
+                serde_json::json!(fleet.admission_capacity_unknown),
+            ),
+            ("draining".into(), serde_json::json!(fleet.draining)),
+            ("fleetReady".into(), serde_json::json!(false)),
+            ("ready".into(), serde_json::json!(false)),
+            ("reason".into(), serde_json::json!(reason)),
+            (
+                "sharedIntegrityLatched".into(),
+                serde_json::json!(fleet.shared_integrity_latched),
+            ),
+            (
+                "slotsAvailableForAdmissionKnown".into(),
+                serde_json::json!(fleet.slots_available_for_admission),
+            ),
+            (
+                "workersEligible".into(),
+                serde_json::json!(fleet.workers_eligible),
+            ),
+            (
+                "workersHealthy".into(),
+                serde_json::json!(fleet.workers_healthy),
+            ),
+            (
+                "workersQuarantined".into(),
+                serde_json::json!(fleet.workers_quarantined),
+            ),
+            (
+                "workersRecovering".into(),
+                serde_json::json!(fleet.workers_recovering),
+            ),
+            (
+                "workersSaturated".into(),
+                serde_json::json!(fleet.workers_saturated),
+            ),
+            (
+                "workersTotal".into(),
+                serde_json::json!(fleet.workers_total),
+            ),
+        ];
         let body = problems::body(
             "internal",
             Some(503),
-            Some("engine quarantined"),
+            Some(&detail),
             &[],
-            &[],
+            &extensions,
             &request_id,
         );
         let mut resp = problem_response(503, &body);
@@ -4288,5 +4540,35 @@ mod dispatch_gate_tests {
             "teardown terminal increment on the discarded worker is not lost"
         );
         old.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod readiness_reason_tests {
+    use super::readiness_not_ready_reason;
+
+    #[test]
+    fn readiness_reason_names_the_actual_cause() {
+        // Healthy fleet draining: never "engine quarantined".
+        assert_eq!(readiness_not_ready_reason(false, true, 0), "draining");
+        assert_eq!(
+            readiness_not_ready_reason(false, true, 2),
+            "draining",
+            "drain outranks quarantine"
+        );
+        assert_eq!(
+            readiness_not_ready_reason(true, true, 2),
+            "shared-integrity-latched",
+            "latch outranks drain"
+        );
+        assert_eq!(
+            readiness_not_ready_reason(false, false, 1),
+            "engine-quarantined"
+        );
+        assert_eq!(
+            readiness_not_ready_reason(false, false, 0),
+            "no-healthy-workers",
+            "starting/recovering/stopped fleet is not quarantine"
+        );
     }
 }

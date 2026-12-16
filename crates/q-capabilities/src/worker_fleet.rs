@@ -766,6 +766,145 @@ pub struct ReplacementTeardownSnapshot {
     pub detached_footprint_units: u64,
 }
 
+/// Per-worker row of the Phase 5 same-population metrics
+/// snapshot: state, configured slot capacity (0 = unconfigured,
+/// saturation not driven for this slot), committed invocation
+/// units bound to the CURRENT generation (reserved queued +
+/// started unacked), and restart-budget position — all sampled
+/// under the one coordinator lock acquisition that produced the
+/// enclosing [`FleetMetricsSnapshot`], so numerator and
+/// denominator can never describe different populations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerMetricsSnapshot {
+    pub worker_index: usize,
+    pub identity: WorkerIdentity,
+    pub state: WorkerState,
+    /// Configured slot capacity; meaningful only when
+    /// `capacity_known` (0 there means a real zero is impossible:
+    /// 0 is the unconfigured sentinel, never a configured cap).
+    pub slot_capacity: u64,
+    /// False = capacity unconfigured/undriven (Dot P2): this
+    /// worker still admits on Ready, but its live units must
+    /// never be subtracted from another worker's known capacity.
+    pub capacity_known: bool,
+    /// Reserved (queued, not started) units on this generation.
+    pub queue_pending: u64,
+    /// Committed units on this generation: queue_pending +
+    /// started-but-unacked. This is the `slots_live` population
+    /// unit — a reserved unit already occupies admission
+    /// capacity, so `capacity_eligible - live_eligible` is the
+    /// true admission headroom of the eligible population.
+    pub slots_live: u64,
+    pub attempts_in_window: u64,
+    pub restart_budget_remaining: u64,
+    pub consecutive_failures: u64,
+    pub exhausted_latched: bool,
+}
+
+/// Phase 5 eligible-capacity truth (spec Metrics): ONE
+/// consistent snapshot under one coordinator lock acquisition.
+/// Worker counts, slot capacities, and live units are all
+/// partitioned by the same per-worker states sampled in that
+/// acquisition — a quarantined worker's live units land in
+/// `slots_live_noneligible`, never in the eligible numerator.
+/// Population discipline (Dot P2): `slots_live_total` /
+/// `queue_pending_total` count CURRENT generations only, the
+/// same population `slots_capacity_total` describes;
+/// retired-generation committed units are reported separately
+/// (`slots_live_retired` / `queue_pending_retired`) and retired
+/// footprint as `retired_footprint_units` — neither ever enters
+/// an admission denominator or a current-generation numerator.
+/// Unknown capacity (Dot P2): a Ready worker with unconfigured
+/// capacity still admits, so its live units are reported in
+/// `slots_live_eligible_unknown_capacity`, never subtracted
+/// from known capacity. `slots_available_for_admission` is
+/// therefore KNOWN-capacity headroom only (eligible known
+/// capacity minus eligible known-capacity live, bounded by
+/// aggregate physical headroom); when
+/// `admission_capacity_unknown` is true the true headroom may
+/// exceed that figure by an unknown amount, so a zero there
+/// never claims a mixed/all-unknown fleet has no headroom.
+/// The flag is false when the hard physical bound (or
+/// drain/latch) already caps true headroom at exactly the
+/// known figure — unknown capacity cannot create headroom
+/// past the bound. Nominal
+/// capacity is never presented as admission-available. Zero
+/// denominators are plain zeros here; ratio rendering (null,
+/// never NaN/inf) is the caller's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetMetricsSnapshot {
+    pub workers_total: usize,
+    pub workers_healthy: usize,
+    pub workers_eligible: usize,
+    pub workers_saturated: usize,
+    pub workers_quarantined: usize,
+    pub workers_recovering: usize,
+    pub workers_draining: usize,
+    pub workers_starting: usize,
+    pub workers_stopped: usize,
+    pub fleet_ready: bool,
+    pub admission_allowed: bool,
+    pub draining: bool,
+    pub shared_integrity_latched: bool,
+    /// Latch episode epoch + injectable-clock timestamp + cause
+    /// scopes when latched; `None`/empty when clear.
+    pub latch_epoch: Option<u64>,
+    pub latch_at_ms: Option<u64>,
+    pub latch_causes: Vec<IntegrityCauseScope>,
+    pub slots_capacity_total: u64,
+    pub slots_capacity_healthy: u64,
+    pub slots_capacity_eligible: u64,
+    /// Current generations only (= eligible + noneligible).
+    pub slots_live_total: u64,
+    pub slots_live_eligible: u64,
+    /// Current-generation noneligible live (retired excluded).
+    pub slots_live_noneligible: u64,
+    /// Committed units bound to retired generations.
+    pub slots_live_retired: u64,
+    /// Eligible live on workers with configured capacity.
+    pub slots_live_eligible_known_capacity: u64,
+    /// Eligible live on workers whose capacity is unknown.
+    pub slots_live_eligible_unknown_capacity: u64,
+    pub workers_eligible_unknown_capacity: usize,
+    /// True only when an eligible worker's capacity is
+    /// unknown AND true headroom may exceed
+    /// `slots_available_for_admission` (physical bound not
+    /// full, not draining/latched): the known figure is then
+    /// a lower bound, not total headroom.
+    pub admission_capacity_unknown: bool,
+    /// Known-capacity eligible headroom (see struct docs).
+    pub slots_available_for_admission: u64,
+    /// Current generations only.
+    pub queue_pending_total: u64,
+    pub queue_pending_retired: u64,
+    pub logical_pending: u64,
+    pub ledger: LedgerSnapshot,
+    /// bound - (live + reserved); the aggregate physical
+    /// headroom every admission/replacement competes for.
+    pub aggregate_physical_headroom: u64,
+    /// Live units whose caller abandoned them, held to ack.
+    pub detached_work_live: u64,
+    /// Completed-replacement base footprint still charged for
+    /// resident predecessor generations (join proof pending).
+    pub retired_footprint_units: u64,
+    pub generations_retired_live: u64,
+    pub replacement_builds_unresolved: u64,
+    pub detached_builds: u64,
+    pub detached_footprint_units: u64,
+    pub replacement_deferred_physical_capacity: u64,
+    pub saturation_transitions: u64,
+    pub delivered: u64,
+    pub suppressed_untrusted: u64,
+    /// Admission rejections by reason, index =
+    /// `AdmissionRejection::index` order (shared-integrity,
+    /// draining, physical-capacity, saturated,
+    /// no-eligible-worker, worker-ineligible).
+    pub rejections: [u64; 6],
+    pub drain_completed: u64,
+    pub drain_aborted: u64,
+    pub workers: Vec<WorkerMetricsSnapshot>,
+}
+
 /// Shared-integrity cause scope (spec R3/B5). Classification is by
 /// integrity scope, never by where first detected; a fault whose
 /// scope cannot be proven worker-local is `Unknown` and fails
@@ -1259,6 +1398,19 @@ struct SlotRecovery {
     detached_footprints: Vec<(u64, u64)>,
 }
 
+/// Committed load of one generation, maintained incrementally
+/// (Dot P2): updated at reservation (+queue/+live), start
+/// (-queue), and physical ack (-live) — never recomputed by
+/// scanning records on the request path. `live - queue` is
+/// started-but-unacked. An entry is removed when it reaches
+/// zero, so the map is bounded by generations with outstanding
+/// committed work (current + retired), never by history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GenerationLoad {
+    queue_pending: u64,
+    slots_live: u64,
+}
+
 struct CoordinatorInner {
     coordinator_id: u64,
     slots: Vec<std::sync::Arc<WorkerSlot>>,
@@ -1268,6 +1420,10 @@ struct CoordinatorInner {
     next_replacement_id: u64,
     replacement_deferred_count: u64,
     cursor: usize,
+    /// Per-slot admission slot capacity (Phase 5); 0 =
+    /// unconfigured (saturation not driven, capacity unknown).
+    slot_capacities: Vec<u64>,
+    saturation_transitions: u64,
     drain_config: DrainConfig,
     drain: Option<DrainRecord>,
     /// Caller-sampled drain signal applied via `apply_gates_locked`
@@ -1309,6 +1465,11 @@ struct CoordinatorInner {
     /// units plus acked invocations whose caller has not yet
     /// published or abandoned delivery.
     records: std::collections::HashMap<u64, InvocationRecord>,
+    /// Per-generation committed-load counters (see
+    /// `GenerationLoad`): admission/gates/metrics read these in
+    /// O(workers + generations-with-outstanding-work), never
+    /// O(workers x records) under the admission mutex.
+    generation_load: std::collections::HashMap<WorkerIdentity, GenerationLoad>,
     /// Incremental count of records with no terminal outcome.
     /// Maintained at record creation (+1) and at the single
     /// terminal transition in `settle_record_locked` (-1), so
@@ -1356,6 +1517,24 @@ impl CoordinatorInner {
                 break;
             }
         }
+    }
+
+    /// Live-window attempt count WITHOUT mutating retention
+    /// (Dot P3): observations (metrics/replacement snapshots)
+    /// must not prune — an injectable clock sampled far in the
+    /// future would otherwise destroy history a later decision
+    /// at an earlier instant still needs. Pruning stays a
+    /// decision-point act (`begin_replacement`). Same window
+    /// predicate as `prune_attempts`: age >= window is out.
+    fn attempts_in_window(
+        attempts: &std::collections::VecDeque<u64>,
+        now_ms: u64,
+        window_ms: u64,
+    ) -> u64 {
+        attempts
+            .iter()
+            .filter(|&&t| now_ms.saturating_sub(t) < window_ms)
+            .count() as u64
     }
 
     /// Stability reset (spec P1-B): a generation continuously
@@ -1406,10 +1585,12 @@ impl CoordinatorInner {
             while i < self.recovery[idx].live_footprints.len() {
                 let entry = &self.recovery[idx].live_footprints[i];
                 let predecessor = entry.predecessor;
+                // Started-but-unacked on that generation, from
+                // the incremental counter (no record scan).
                 let predecessor_live = self
-                    .records
-                    .values()
-                    .any(|r| r.owner.identity == predecessor && r.started && !r.physical_acked);
+                    .generation_load
+                    .get(&predecessor)
+                    .is_some_and(|load| load.slots_live > load.queue_pending);
                 if predecessor_live || !entry.predecessor_joined {
                     i += 1;
                 } else {
@@ -1418,6 +1599,124 @@ impl CoordinatorInner {
                     self.recovery[idx].live_footprints.remove(i);
                 }
             }
+        }
+    }
+
+    /// Committed load of one slot's CURRENT generation:
+    /// (queue_pending, slots_live) from the incremental
+    /// per-generation counter — O(1), no record scan (Dot P2).
+    /// Retired-generation work lives under its own identity
+    /// key and never counts toward the successor's saturation
+    /// or eligible live.
+    fn slot_load_locked(&self, idx: usize) -> (u64, u64) {
+        let Some(slot) = self.slots.get(idx) else {
+            return (0, 0);
+        };
+        self.generation_load
+            .get(&slot.identity())
+            .map(|load| (load.queue_pending, load.slots_live))
+            .unwrap_or((0, 0))
+    }
+
+    /// Reservation transition for the load counter: one queued
+    /// committed unit on `identity`. Called exactly once per
+    /// admission record creation.
+    fn note_reserved_locked(&mut self, identity: WorkerIdentity) {
+        let load = self.generation_load.entry(identity).or_default();
+        load.queue_pending = load.queue_pending.saturating_add(1);
+        load.slots_live = load.slots_live.saturating_add(1);
+    }
+
+    /// Start transition: queued -> started (live unchanged).
+    /// Idempotent via the record's `started` flag, the single
+    /// linearization of that transition.
+    fn mark_started_locked(&mut self, admission_id: u64) {
+        let Some(record) = self.records.get_mut(&admission_id) else {
+            return;
+        };
+        if record.started {
+            return;
+        }
+        record.started = true;
+        let identity = record.owner.identity;
+        if let Some(load) = self.generation_load.get_mut(&identity) {
+            load.queue_pending = load.queue_pending.saturating_sub(1);
+        }
+    }
+
+    /// Physical-ack transition: the committed unit leaves its
+    /// generation's counter (and the queue count if it never
+    /// started). Idempotent via `physical_acked`; every ack /
+    /// unwind / drop path funnels through here so the counter
+    /// can never drift from the records. Syncs saturation for
+    /// the affected slot only when it still carries that
+    /// generation (a retired ack never touches the successor).
+    fn mark_physical_acked_locked(&mut self, admission_id: u64) {
+        let Some(record) = self.records.get_mut(&admission_id) else {
+            return;
+        };
+        if record.physical_acked {
+            return;
+        }
+        record.physical_acked = true;
+        let identity = record.owner.identity;
+        let was_queued = !record.started;
+        let drained = match self.generation_load.get_mut(&identity) {
+            Some(load) => {
+                load.slots_live = load.slots_live.saturating_sub(1);
+                if was_queued {
+                    load.queue_pending = load.queue_pending.saturating_sub(1);
+                }
+                load.slots_live == 0 && load.queue_pending == 0
+            }
+            None => false,
+        };
+        if drained {
+            self.generation_load.remove(&identity);
+        }
+        if self
+            .slots
+            .get(identity.worker_index)
+            .is_some_and(|slot| slot.identity() == identity)
+        {
+            self.sync_slot_saturation_locked(identity.worker_index);
+        }
+    }
+
+    /// Drive one slot's Ready<->Saturated hysteresis (spec
+    /// P1.5) from its counter load. Unconfigured slots
+    /// (capacity 0) are never driven.
+    fn sync_slot_saturation_locked(&mut self, idx: usize) {
+        let capacity = self.slot_capacities.get(idx).copied().unwrap_or(0);
+        if capacity == 0 {
+            return;
+        }
+        let Some(slot) = self.slots.get(idx) else {
+            return;
+        };
+        let state = slot.state();
+        if !matches!(state, WorkerState::Ready | WorkerState::Saturated) {
+            return;
+        }
+        let (queue, live) = self.slot_load_locked(idx);
+        if let Some(event) = saturation_event(state, live, capacity, queue, capacity) {
+            if self.slots[idx].apply(event).is_ok() {
+                self.saturation_transitions += 1;
+            }
+        }
+    }
+
+    /// Sync every slot's saturation at a decision point that
+    /// observes eligibility (admission, gates, metrics):
+    /// O(workers) counter lookups, zero record scans (Dot P2),
+    /// so a slot filled/drained since the last decision is
+    /// correct in THIS decision's snapshot. Load transitions
+    /// also sync their affected slot immediately
+    /// (reservation/ack), making this a cheap belt over state
+    /// changes applied outside load transitions.
+    fn sync_saturation_locked(&mut self) {
+        for idx in 0..self.slots.len() {
+            self.sync_slot_saturation_locked(idx);
         }
     }
 
@@ -1571,15 +1870,12 @@ impl CoordinatorInner {
     fn drain_snapshot(&self) -> DrainSnapshot {
         let stuck_generations = match &self.drain {
             Some(d) if d.interrupt_armed => {
-                let mut gens: Vec<WorkerIdentity> = self
-                    .records
+                // Generations with started-but-unacked work,
+                // from the load counters (no record scan).
+                self.generation_load
                     .values()
-                    .filter(|r| r.started && !r.physical_acked)
-                    .map(|r| r.owner.identity)
-                    .collect();
-                gens.sort();
-                gens.dedup();
-                gens.len() as u64
+                    .filter(|load| load.slots_live > load.queue_pending)
+                    .count() as u64
             }
             _ => 0,
         };
@@ -1854,6 +2150,30 @@ impl AdmissionCoordinator {
         drain_config: DrainConfig,
         restart_config: RestartConfig,
     ) -> Self {
+        Self::with_capacities(
+            worker_count,
+            bound,
+            drain_config,
+            restart_config,
+            Vec::new(),
+        )
+    }
+
+    /// As `with_configs`, with per-slot admission slot
+    /// capacities (Phase 5, heterogeneous fleets supported).
+    /// A capacity of 0 (or a missing entry) leaves that slot's
+    /// saturation undriven and its capacity unreported in
+    /// capacity sums — never guessed. Configured capacities
+    /// drive Ready<->Saturated hysteresis from committed load
+    /// at every admission/gate/metrics decision point.
+    pub fn with_capacities(
+        worker_count: usize,
+        bound: u64,
+        drain_config: DrainConfig,
+        restart_config: RestartConfig,
+        mut slot_capacities: Vec<u64>,
+    ) -> Self {
+        slot_capacities.resize(worker_count, 0);
         let slots = (0..worker_count)
             .map(|i| {
                 let slot = WorkerSlot::new(i);
@@ -1880,6 +2200,8 @@ impl AdmissionCoordinator {
                 next_replacement_id: 1,
                 replacement_deferred_count: 0,
                 cursor: 0,
+                slot_capacities,
+                saturation_transitions: 0,
                 drain_config,
                 drain: None,
                 drain_signalled: false,
@@ -1888,6 +2210,7 @@ impl AdmissionCoordinator {
                 next_latch_generation: 1,
                 next_latch_epoch: 1,
                 records: std::collections::HashMap::new(),
+                generation_load: std::collections::HashMap::new(),
                 logical_pending_count: 0,
                 interrupt_mark_scans: 0,
                 delivered_count: 0,
@@ -1918,7 +2241,8 @@ impl AdmissionCoordinator {
     }
 
     pub fn gates(&self) -> FleetGateSnapshot {
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        g.sync_saturation_locked();
         // A plan published into the fence is draining from that
         // instant, even before either `begin_drain_plan` caller
         // installs the drain record (Astra P3): readiness must
@@ -1930,6 +2254,206 @@ impl AdmissionCoordinator {
 
     pub fn ledger(&self) -> LedgerSnapshot {
         self.inner.lock().unwrap().ledger()
+    }
+
+    /// Phase 5 same-population fleet metrics: ONE lock
+    /// acquisition (Dot P3 — time is sampled inside the
+    /// deciding lock, never in a prior acquisition), saturation
+    /// synced first, every count partitioned by the states
+    /// sampled in that acquisition. The observation never
+    /// prunes restart-attempt retention; it is NOT fully
+    /// read-only — saturation hysteresis sync is a decision
+    /// point and may apply Ready<->Saturated transitions
+    /// (counted in `saturation_transitions`) exactly as
+    /// admission/gates do (Dot P3).
+    pub fn metrics_snapshot(&self) -> FleetMetricsSnapshot {
+        let mut g = self.inner.lock().unwrap();
+        let now_ms = g.now_ms();
+        self.metrics_snapshot_locked(&mut g, now_ms)
+    }
+
+    /// `metrics_snapshot` on an injectable clock (restart
+    /// budget windows). Still one lock acquisition; a
+    /// far-future `now_ms` counts attempts out of window for
+    /// THIS snapshot only and destroys no retention (saturation
+    /// hysteresis sync side effect as documented there).
+    pub fn metrics_snapshot_at(&self, now_ms: u64) -> FleetMetricsSnapshot {
+        let mut g = self.inner.lock().unwrap();
+        self.metrics_snapshot_locked(&mut g, now_ms)
+    }
+
+    fn metrics_snapshot_locked(
+        &self,
+        g: &mut CoordinatorInner,
+        now_ms: u64,
+    ) -> FleetMetricsSnapshot {
+        g.sync_saturation_locked();
+        let draining = g.draining() || self.plan_fence.get().is_some();
+        let latched = g.latched();
+        let cfg = g.restart_config;
+        let mut snap = FleetMetricsSnapshot {
+            workers_total: g.slots.len(),
+            workers_healthy: 0,
+            workers_eligible: 0,
+            workers_saturated: 0,
+            workers_quarantined: 0,
+            workers_recovering: 0,
+            workers_draining: 0,
+            workers_starting: 0,
+            workers_stopped: 0,
+            fleet_ready: false,
+            admission_allowed: false,
+            draining,
+            shared_integrity_latched: latched,
+            latch_epoch: g.integrity_latch.as_ref().map(|l| l.epoch),
+            latch_at_ms: g.integrity_latch.as_ref().map(|l| l.latched_at_ms),
+            latch_causes: g
+                .integrity_latch
+                .as_ref()
+                .map(|l| l.causes.iter().map(|c| c.scope).collect())
+                .unwrap_or_default(),
+            slots_capacity_total: 0,
+            slots_capacity_healthy: 0,
+            slots_capacity_eligible: 0,
+            slots_live_total: 0,
+            slots_live_eligible: 0,
+            slots_live_noneligible: 0,
+            slots_live_retired: 0,
+            slots_live_eligible_known_capacity: 0,
+            slots_live_eligible_unknown_capacity: 0,
+            workers_eligible_unknown_capacity: 0,
+            admission_capacity_unknown: false,
+            slots_available_for_admission: 0,
+            queue_pending_total: 0,
+            queue_pending_retired: 0,
+            logical_pending: g.logical_pending_count,
+            ledger: g.ledger(),
+            aggregate_physical_headroom: 0,
+            detached_work_live: g.pending_terminal_acks.len() as u64,
+            retired_footprint_units: 0,
+            generations_retired_live: 0,
+            replacement_builds_unresolved: 0,
+            detached_builds: 0,
+            detached_footprint_units: 0,
+            replacement_deferred_physical_capacity: g.replacement_deferred_count,
+            saturation_transitions: g.saturation_transitions,
+            delivered: g.delivered_count,
+            suppressed_untrusted: g.suppressed_count,
+            rejections: g.rejections,
+            drain_completed: g.drain.as_ref().map(|d| d.completed).unwrap_or(0),
+            drain_aborted: g.drain.as_ref().map(|d| d.aborted).unwrap_or(0),
+            workers: Vec::with_capacity(g.slots.len()),
+        };
+        for idx in 0..g.slots.len() {
+            let (identity, state) = g.slots[idx].snapshot();
+            let capacity = g.slot_capacities.get(idx).copied().unwrap_or(0);
+            let capacity_known = capacity > 0;
+            let (queue, live) = g.slot_load_locked(idx);
+            match state {
+                WorkerState::Starting => snap.workers_starting += 1,
+                WorkerState::Ready => snap.workers_eligible += 1,
+                WorkerState::Saturated => snap.workers_saturated += 1,
+                WorkerState::Quarantined => snap.workers_quarantined += 1,
+                WorkerState::Recovering => snap.workers_recovering += 1,
+                WorkerState::Draining => snap.workers_draining += 1,
+                WorkerState::Stopped => snap.workers_stopped += 1,
+            }
+            if state.is_healthy() {
+                snap.workers_healthy += 1;
+                snap.slots_capacity_healthy += capacity;
+            }
+            // Current-generation population only: capacity and
+            // live below describe exactly these workers.
+            snap.slots_capacity_total += capacity;
+            snap.slots_live_total += live;
+            snap.queue_pending_total += queue;
+            if state.is_admission_eligible() {
+                snap.slots_capacity_eligible += capacity;
+                snap.slots_live_eligible += live;
+                if capacity_known {
+                    snap.slots_live_eligible_known_capacity += live;
+                } else {
+                    // Unknown-capacity eligible live is never
+                    // subtracted from known capacity (Dot P2).
+                    snap.slots_live_eligible_unknown_capacity += live;
+                    snap.workers_eligible_unknown_capacity += 1;
+                }
+            } else {
+                snap.slots_live_noneligible += live;
+            }
+            let rec = &g.recovery[idx];
+            let attempts =
+                CoordinatorInner::attempts_in_window(&rec.attempts, now_ms, cfg.window_ms);
+            snap.workers.push(WorkerMetricsSnapshot {
+                worker_index: idx,
+                identity,
+                state,
+                slot_capacity: capacity,
+                capacity_known,
+                queue_pending: queue,
+                slots_live: live,
+                attempts_in_window: attempts,
+                restart_budget_remaining: cfg.per_slot_budget.saturating_sub(attempts),
+                consecutive_failures: rec.consecutive_failures,
+                exhausted_latched: rec.exhausted_latched,
+            });
+        }
+        // Retired generations: counter entries whose identity is
+        // no longer current. Reported separately, never in the
+        // current numerator/denominator pair (Dot P2). O(1)
+        // current check per counter entry via the identity's
+        // own slot index — no identities Vec, no linear scan
+        // (Dot P2: scrape stays O(workers + outstanding
+        // generations) under the admission lock).
+        for (identity, load) in &g.generation_load {
+            let is_current = g
+                .slots
+                .get(identity.worker_index)
+                .is_some_and(|slot| slot.identity() == *identity);
+            if !is_current {
+                snap.slots_live_retired += load.slots_live;
+                snap.queue_pending_retired += load.queue_pending;
+            }
+        }
+        for rec in &g.recovery {
+            if rec.active.is_some() {
+                snap.replacement_builds_unresolved += 1;
+            }
+            snap.generations_retired_live += rec.live_footprints.len() as u64;
+            snap.retired_footprint_units +=
+                rec.live_footprints.iter().map(|f| f.units).sum::<u64>();
+            snap.detached_builds += rec.detached_footprints.len() as u64;
+            snap.detached_footprint_units +=
+                rec.detached_footprints.iter().map(|(_, u)| *u).sum::<u64>();
+        }
+        snap.aggregate_physical_headroom =
+            snap.ledger.bound.saturating_sub(snap.ledger.committed());
+        // Known-capacity headroom only: unknown-capacity live
+        // does not consume it, and unknown headroom is flagged,
+        // never silently reported as zero total headroom.
+        snap.slots_available_for_admission = snap
+            .slots_capacity_eligible
+            .saturating_sub(snap.slots_live_eligible_known_capacity)
+            .min(snap.aggregate_physical_headroom);
+        if draining || latched {
+            snap.slots_available_for_admission = 0;
+        }
+        // The unknown flag means true headroom may EXCEED the
+        // known figure (Dot P2): it is set only when an
+        // eligible unknown-capacity worker exists AND the hard
+        // physical bound leaves room beyond the known figure
+        // AND admission is not shut by drain/latch. At a full
+        // physical bound (or draining/latched) true available
+        // headroom is exactly the known figure — flagging
+        // unknown there would overstate it.
+        snap.admission_capacity_unknown = snap.workers_eligible_unknown_capacity > 0
+            && !draining
+            && !latched
+            && snap.aggregate_physical_headroom > snap.slots_available_for_admission;
+        let gates = fleet_gates(g.states(), draining, latched);
+        snap.fleet_ready = gates.fleet_ready;
+        snap.admission_allowed = gates.admission_allowed;
+        snap
     }
 
     pub fn rejection_count(&self, reason: AdmissionRejection) -> u64 {
@@ -1957,9 +2481,7 @@ impl AdmissionCoordinator {
         g.deadline_preflight_locked();
         if g.pending_terminal_acks.remove(&admission_id).is_some() {
             g.live = g.live.saturating_sub(1);
-            if let Some(record) = g.records.get_mut(&admission_id) {
-                record.physical_acked = true;
-            }
+            g.mark_physical_acked_locked(admission_id);
             // Caller already gone (delivery abandoned) and no
             // terminal outcome recorded: the ack completes the
             // logical settlement as Cancelled. An ack alone never
@@ -2414,18 +2936,29 @@ impl AdmissionCoordinator {
 
     /// Per-slot recovery snapshot at the current instant.
     pub fn replacement_snapshot(&self, idx: usize) -> Option<ReplacementSnapshot> {
-        let now = self.inner.lock().unwrap().now_ms();
-        self.replacement_snapshot_at(idx, now)
+        let g = self.inner.lock().unwrap();
+        let now_ms = g.now_ms();
+        self.replacement_snapshot_locked(&g, idx, now_ms)
     }
 
-    /// `replacement_snapshot` on an injectable clock.
+    /// `replacement_snapshot` on an injectable clock. A
+    /// non-mutating observation (Dot P3): counting the live
+    /// window never prunes retention.
     pub fn replacement_snapshot_at(&self, idx: usize, now_ms: u64) -> Option<ReplacementSnapshot> {
-        let mut g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap();
+        self.replacement_snapshot_locked(&g, idx, now_ms)
+    }
+
+    fn replacement_snapshot_locked(
+        &self,
+        g: &CoordinatorInner,
+        idx: usize,
+        now_ms: u64,
+    ) -> Option<ReplacementSnapshot> {
         let cfg = g.restart_config;
         let (identity, state) = g.slots.get(idx)?.snapshot();
-        let rec = g.recovery.get_mut(idx)?;
-        CoordinatorInner::prune_attempts(&mut rec.attempts, now_ms, cfg.window_ms);
-        let attempts = rec.attempts.len() as u64;
+        let rec = g.recovery.get(idx)?;
+        let attempts = CoordinatorInner::attempts_in_window(&rec.attempts, now_ms, cfg.window_ms);
         Some(ReplacementSnapshot {
             worker_index: idx,
             identity,
@@ -3081,6 +3614,7 @@ impl AdmissionCoordinator {
         // preflight also force-settles overdue work so this
         // refusal never leaves stale pending accounting.
         g.deadline_preflight_locked();
+        g.sync_saturation_locked();
         let states = g.states();
         let healthy = states.iter().filter(|s| s.is_healthy()).count();
         let eligible: Vec<usize> = states
@@ -3137,6 +3671,7 @@ impl AdmissionCoordinator {
             invocation_id,
         };
         g.logical_pending_count += 1;
+        g.note_reserved_locked(owner.identity);
         g.records.insert(
             admission_id,
             InvocationRecord {
@@ -3151,6 +3686,8 @@ impl AdmissionCoordinator {
                 integrity_tainted: false,
             },
         );
+        // Only the chosen slot's load changed (Dot P2).
+        g.sync_slot_saturation_locked(chosen);
         Ok(Admission {
             admission_id,
             owner,
@@ -3274,7 +3811,13 @@ impl Admission {
             Some(AdmissionRejection::SharedIntegrity)
         } else if g.draining() {
             Some(AdmissionRejection::Draining)
-        } else if identity != self.owner.identity || !state.is_admission_eligible() {
+        } else if identity != self.owner.identity || !state.is_healthy() {
+            // Already-admitted queued work starts on a Saturated
+            // worker: saturation gates NEW admission, not the
+            // start of work that already holds a reservation
+            // (Phase 5 load-driven saturation would otherwise
+            // reject the very admission that filled the slot).
+            // Quarantine/recovering/draining still refuse.
             Some(AdmissionRejection::WorkerIneligible)
         } else {
             None
@@ -3291,9 +3834,7 @@ impl Admission {
                 AdmissionRejection::WorkerIneligible => TerminalOutcome::WorkerUnavailable,
                 _ => TerminalOutcome::Cancelled,
             };
-            if let Some(record) = g.records.get_mut(&self.admission_id) {
-                record.physical_acked = true;
-            }
+            g.mark_physical_acked_locked(self.admission_id);
             let _ = g.settle_record_locked(self.admission_id, outcome, SettleKind::Aborted);
             g.abandon_delivery_locked(self.admission_id);
             g.cleanup_record_locked(self.admission_id);
@@ -3302,9 +3843,7 @@ impl Admission {
         }
         g.reserved = g.reserved.saturating_sub(1);
         g.live += 1;
-        if let Some(record) = g.records.get_mut(&self.admission_id) {
-            record.started = true;
-        }
+        g.mark_started_locked(self.admission_id);
         *phase = AdmissionPhase::Live;
         Ok(())
     }
@@ -3472,9 +4011,7 @@ impl Admission {
                 *phase = AdmissionPhase::Released;
                 // Never reached a worker: logical settlement is
                 // Cancelled, no result will be published.
-                if let Some(record) = g.records.get_mut(&self.admission_id) {
-                    record.physical_acked = true;
-                }
+                g.mark_physical_acked_locked(self.admission_id);
                 let _ = g.settle_record_locked(
                     self.admission_id,
                     TerminalOutcome::Cancelled,
@@ -3598,9 +4135,7 @@ impl Admission {
             AdmissionPhase::Released => return,
         }
         *phase = AdmissionPhase::Released;
-        if let Some(record) = g.records.get_mut(&self.admission_id) {
-            record.physical_acked = true;
-        }
+        g.mark_physical_acked_locked(self.admission_id);
         if never_started {
             // Acked before dispatch (e.g. ownership tracking
             // failed closed): settle Cancelled, publish nothing.
@@ -3662,9 +4197,7 @@ impl Drop for Admission {
             AdmissionPhase::Reserved => {
                 g.reserved = g.reserved.saturating_sub(1);
                 *phase = AdmissionPhase::Released;
-                if let Some(record) = g.records.get_mut(&self.admission_id) {
-                    record.physical_acked = true;
-                }
+                g.mark_physical_acked_locked(self.admission_id);
                 let _ = g.settle_record_locked(
                     self.admission_id,
                     TerminalOutcome::Cancelled,
@@ -6543,5 +7076,321 @@ mod tests {
         assert_eq!(snap.unresolved_builds, 0);
         assert_eq!(snap.detached_builds, 1);
         assert_eq!(snap.detached_footprint_units, 2);
+    }
+    #[test]
+    fn eligible_capacity_metrics_heterogeneous() {
+        // Phase 5 acceptance: heterogeneous capacities partition
+        // by the same sampled states; nominal != available.
+        let c = AdmissionCoordinator::with_capacities(
+            3,
+            100,
+            DrainConfig::default(),
+            RestartConfig::default(),
+            vec![2, 5, 10],
+        );
+        let a = c.admit(1).unwrap(); // worker 0 (cap 2)
+        let b = c.admit(2).unwrap(); // worker 1 (cap 5)
+        c.quarantine(2);
+        let m = c.metrics_snapshot();
+        assert_eq!(m.workers_total, 3);
+        assert_eq!(m.workers_healthy, 2);
+        assert_eq!(m.workers_eligible, 2);
+        assert_eq!(m.workers_quarantined, 1);
+        assert!(m.fleet_ready && m.admission_allowed);
+        assert_eq!(m.slots_capacity_total, 17);
+        assert_eq!(m.slots_capacity_healthy, 7);
+        assert_eq!(m.slots_capacity_eligible, 7);
+        assert_eq!(m.slots_live_total, 2);
+        assert_eq!(m.slots_live_eligible, 2);
+        assert_eq!(m.slots_live_noneligible, 0);
+        assert_eq!(m.slots_available_for_admission, 5);
+        assert_eq!(m.workers[0].slot_capacity, 2);
+        assert_eq!(m.workers[1].slot_capacity, 5);
+        assert_eq!(m.workers[2].state, WorkerState::Quarantined);
+        drop((a, b));
+    }
+
+    #[test]
+    fn capacity_with_quarantined_live_slots() {
+        // Phase 5 acceptance: live units on a quarantined worker
+        // are noneligible — never in the eligible numerator —
+        // and readiness stays ready degraded (1/2 quarantined).
+        let c = AdmissionCoordinator::with_capacities(
+            2,
+            100,
+            DrainConfig::default(),
+            RestartConfig::default(),
+            vec![4, 4],
+        );
+        let a = c.admit(1).unwrap();
+        let b = c.admit(2).unwrap();
+        a.start().unwrap();
+        b.start().unwrap();
+        c.quarantine(0);
+        let m = c.metrics_snapshot();
+        assert!(m.fleet_ready, "degraded but ready");
+        assert_eq!(m.workers_healthy, 1);
+        assert_eq!(m.workers_eligible, 1);
+        assert_eq!(m.slots_capacity_eligible, 4);
+        assert_eq!(m.slots_live_total, 2);
+        assert_eq!(m.slots_live_eligible, 1);
+        assert_eq!(m.slots_live_noneligible, 1);
+        assert_eq!(m.slots_available_for_admission, 3);
+        drop((a, b));
+    }
+
+    #[test]
+    fn all_saturated_health_readiness() {
+        // Phase 5 acceptance (B1): all healthy workers saturated
+        // => fleet_ready true, admission typed Saturated.
+        let c = AdmissionCoordinator::with_capacities(
+            2,
+            100,
+            DrainConfig::default(),
+            RestartConfig::default(),
+            vec![1, 1],
+        );
+        let a = c.admit(1).unwrap();
+        let b = c.admit(2).unwrap();
+        let m = c.metrics_snapshot();
+        assert_eq!(m.workers_saturated, 2);
+        assert_eq!(m.workers_healthy, 2);
+        assert_eq!(m.workers_eligible, 0);
+        assert!(m.fleet_ready, "saturation is load, not health");
+        assert!(!m.admission_allowed);
+        assert_eq!(m.slots_available_for_admission, 0);
+        assert_eq!(c.admit(3).err(), Some(AdmissionRejection::Saturated));
+        // Already-admitted queued work still starts saturated.
+        assert_eq!(a.start(), Ok(()));
+        assert_eq!(c.metrics_snapshot().rejections[3], 1);
+        drop((a, b));
+    }
+
+    #[test]
+    fn saturation_hysteresis_driven_by_load() {
+        // Phase 5: enter Saturated at capacity, leave only at
+        // floor(0.8*cap); transitions counted.
+        let c = AdmissionCoordinator::with_capacities(
+            1,
+            100,
+            DrainConfig::default(),
+            RestartConfig::default(),
+            vec![5],
+        );
+        let mut held = Vec::new();
+        for i in 0..5 {
+            held.push(c.admit(i).unwrap());
+        }
+        assert_eq!(c.worker_state(0), Some(WorkerState::Saturated));
+        // Drop one: load 4 = floor(0.8*5) -> Ready again.
+        drop(held.pop());
+        let m = c.metrics_snapshot();
+        assert_eq!(m.workers[0].state, WorkerState::Ready);
+        assert_eq!(m.saturation_transitions, 2);
+        drop(held);
+    }
+
+    #[test]
+    fn retired_generation_live_is_not_current_population() {
+        // Dot P2-1: replacement with outstanding predecessor
+        // work — current numerator/denominator share one
+        // population, retired committed reported separately.
+        let c = AdmissionCoordinator::with_capacities(
+            2,
+            100,
+            DrainConfig::default(),
+            RestartConfig::default(),
+            vec![4, 4],
+        );
+        let a = c.admit(1).unwrap(); // worker 0, generation 0
+        let b = c.admit(2).unwrap(); // worker 1
+        a.start().unwrap();
+        b.start().unwrap();
+        c.quarantine_at(0, 0);
+        let ticket = c.begin_replacement_at(0, 0).unwrap();
+        let identity = c.complete_replacement_at(ticket, full_proof(), 10).unwrap();
+        assert_eq!(identity.generation, 1);
+        let m = c.metrics_snapshot();
+        assert_eq!(m.slots_capacity_total, 8, "current capacity only");
+        assert_eq!(m.slots_live_total, 1, "only worker 1 is current live");
+        assert_eq!(m.slots_live_eligible, 1);
+        assert_eq!(m.slots_live_noneligible, 0);
+        assert_eq!(m.slots_live_retired, 1, "predecessor unit separate");
+        assert_eq!(m.queue_pending_retired, 0, "predecessor had started");
+        assert_eq!(m.workers[0].slots_live, 0, "successor starts clean");
+        assert_eq!(
+            m.slots_available_for_admission, 7,
+            "retired unit does not consume current headroom"
+        );
+        // Teardown: predecessor ack drains the retired count.
+        a.acknowledge_terminal();
+        let m = c.metrics_snapshot();
+        assert_eq!(m.slots_live_retired, 0);
+        assert_eq!(m.slots_live_total, 1);
+        drop(b);
+    }
+
+    #[test]
+    fn unknown_capacity_never_falsifies_known_headroom() {
+        // Dot P2-2 mixed fleet: configured worker idle,
+        // unknown-capacity worker busy — known headroom stays.
+        let c = AdmissionCoordinator::with_capacities(
+            2,
+            100,
+            DrainConfig::default(),
+            RestartConfig::default(),
+            vec![4, 0],
+        );
+        let mut unknown_held = Vec::new();
+        for i in 0..8u64 {
+            let admission = c.admit(i).unwrap();
+            if admission.worker_index() == 0 {
+                admission.start().unwrap();
+                admission.acknowledge_terminal();
+            } else {
+                unknown_held.push(admission);
+            }
+        }
+        assert_eq!(unknown_held.len(), 4);
+        let m = c.metrics_snapshot();
+        assert_eq!(m.slots_capacity_eligible, 4, "known capacity only");
+        assert_eq!(m.slots_live_eligible_known_capacity, 0);
+        assert_eq!(m.slots_live_eligible_unknown_capacity, 4);
+        assert_eq!(m.workers_eligible_unknown_capacity, 1);
+        assert!(m.admission_capacity_unknown);
+        assert_eq!(
+            m.slots_available_for_admission, 4,
+            "unknown live must not zero known headroom"
+        );
+        assert!(!m.workers[1].capacity_known);
+        assert!(m.workers[0].capacity_known);
+        drop(unknown_held);
+
+        // All-unknown fleet: zero KNOWN headroom is flagged
+        // unknown, never presented as no headroom; admission
+        // still works on Ready slots.
+        let c = AdmissionCoordinator::new(2, 100);
+        let held: Vec<_> = (0..3u64).map(|i| c.admit(i).unwrap()).collect();
+        let m = c.metrics_snapshot();
+        assert_eq!(m.slots_capacity_eligible, 0);
+        assert_eq!(m.slots_live_eligible_unknown_capacity, 3);
+        assert_eq!(m.slots_available_for_admission, 0, "known headroom");
+        assert!(m.admission_capacity_unknown, "but total is unknown");
+        assert!(m.admission_allowed && m.fleet_ready);
+        assert!(c.admit(99).is_ok(), "unknown capacity still admits");
+        drop(held);
+
+        // Dot P2: at a FULL hard physical bound the unknown
+        // flag must not overstate headroom — true available is
+        // exactly the known figure (zero), admission refuses
+        // PhysicalCapacity.
+        let c = AdmissionCoordinator::new(1, 1);
+        let held = c.admit(0).unwrap();
+        let m = c.metrics_snapshot();
+        assert_eq!(m.workers_eligible_unknown_capacity, 1);
+        assert_eq!(m.aggregate_physical_headroom, 0);
+        assert_eq!(m.slots_available_for_admission, 0);
+        assert!(
+            !m.admission_capacity_unknown,
+            "bound full: no headroom beyond the known figure"
+        );
+        assert_eq!(c.admit(1).err(), Some(AdmissionRejection::PhysicalCapacity));
+        drop(held);
+
+        // Draining view: admission shut, flag false even with
+        // unknown capacity and physical room.
+        let c = AdmissionCoordinator::new(1, 100);
+        c.begin_drain();
+        let m = c.metrics_snapshot();
+        assert!(m.draining);
+        assert_eq!(m.slots_available_for_admission, 0);
+        assert!(!m.admission_capacity_unknown);
+    }
+
+    #[test]
+    fn load_counters_exact_and_bounded_under_load() {
+        // Dot P2-3: incremental per-generation counters stay
+        // exact under reservation/start/ack/drop churn, and
+        // counter state is bounded by generations with
+        // outstanding work — admission/gates/metrics never scan
+        // records (structural bound, no timing assertion).
+        let c = AdmissionCoordinator::with_capacities(
+            4,
+            100_000,
+            DrainConfig::default(),
+            RestartConfig::default(),
+            vec![1_000, 1_000, 1_000, 1_000],
+        );
+        let mut held: Vec<Option<Admission>> =
+            (0..512u64).map(|i| Some(c.admit(i).unwrap())).collect();
+        for admission in held.iter().take(256) {
+            admission.as_ref().unwrap().start().unwrap();
+        }
+        for slot in held.iter_mut().take(128) {
+            slot.take().unwrap().acknowledge_terminal();
+        }
+        for slot in held.iter_mut().skip(256).take(64) {
+            drop(slot.take().unwrap()); // reserved drop unwinds
+        }
+        let m = c.metrics_snapshot();
+        assert_eq!(m.slots_live_total, 320);
+        assert_eq!(m.queue_pending_total, 192);
+        assert_eq!(m.slots_live_retired, 0);
+        assert_eq!(
+            c.inner.lock().unwrap().generation_load.len(),
+            4,
+            "one counter per current generation, not per record"
+        );
+        // Duplicate ack / late transitions never double-count.
+        for slot in held.iter_mut() {
+            if let Some(admission) = slot.take() {
+                admission.acknowledge_terminal();
+                admission.acknowledge_terminal();
+            }
+        }
+        let m = c.metrics_snapshot();
+        assert_eq!(m.slots_live_total, 0);
+        assert_eq!(m.queue_pending_total, 0);
+        assert_eq!(
+            c.inner.lock().unwrap().generation_load.len(),
+            0,
+            "drained counters are removed, history does not accrue"
+        );
+    }
+
+    #[test]
+    fn metrics_observation_does_not_prune_attempt_retention() {
+        // Dot P3-1: a far-future injectable-clock observation
+        // counts attempts out of window for that snapshot only;
+        // retention survives for an earlier-instant decision.
+        let c = AdmissionCoordinator::new(1, 100);
+        c.quarantine_at(0, 0);
+        let ticket = c.begin_replacement_at(0, 0).unwrap();
+        c.complete_replacement_at(ticket, full_proof(), 0).unwrap();
+        let far = c.metrics_snapshot_at(10_000_000);
+        assert_eq!(far.workers[0].attempts_in_window, 0);
+        let near = c.metrics_snapshot_at(1_000);
+        assert_eq!(
+            near.workers[0].attempts_in_window, 1,
+            "observation must not destroy retention"
+        );
+        let far = c.replacement_snapshot_at(0, 10_000_000).unwrap();
+        assert_eq!(far.attempts_in_window, 0);
+        let near = c.replacement_snapshot_at(0, 1_000).unwrap();
+        assert_eq!(near.attempts_in_window, 1);
+        assert_eq!(
+            near.budget_remaining,
+            RestartConfig::default().per_slot_budget - 1
+        );
+    }
+
+    #[test]
+    fn metrics_zero_fleet_no_nan_population() {
+        let c = AdmissionCoordinator::new(0, 0);
+        let m = c.metrics_snapshot();
+        assert_eq!(m.workers_total, 0);
+        assert!(!m.fleet_ready);
+        assert_eq!(m.slots_available_for_admission, 0);
+        assert_eq!(m.aggregate_physical_headroom, 0);
     }
 }

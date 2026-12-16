@@ -45,13 +45,13 @@ pub mod worker_fleet;
 pub use worker_fleet::{
     fleet_gates, saturation_event, transition, Admission, AdmissionCoordinator, AdmissionRejection,
     DeliveryState, DispatchOutcome, DrainConfig, DrainPhase, DrainSnapshot, FleetGateSnapshot,
-    IllegalTransition, IntegrityCauseScope, IntegrityLatchSnapshot, InvocationOwner,
-    InvocationSnapshot, LatchedCauseSnapshot, LedgerSnapshot, PublicationDecision,
+    FleetMetricsSnapshot, IllegalTransition, IntegrityCauseScope, IntegrityLatchSnapshot,
+    InvocationOwner, InvocationSnapshot, LatchedCauseSnapshot, LedgerSnapshot, PublicationDecision,
     ReplacementRejection, ReplacementResolutionError, ReplacementSnapshot,
     ReplacementTeardownSnapshot, ReplacementTicket, RestartConfig, RevalidationError,
     RevalidationOutcome, RevalidationProof, SelfCheckProof, ShutdownPlan, TerminalOutcome,
-    TerminalSettlement, WorkerEvent, WorkerIdentity, WorkerSlot, WorkerState,
-    DEFAULT_DRAIN_WINDOW_MS, DEFAULT_INTERRUPT_BUDGET_MS,
+    TerminalSettlement, WorkerEvent, WorkerIdentity, WorkerMetricsSnapshot, WorkerSlot,
+    WorkerState, DEFAULT_DRAIN_WINDOW_MS, DEFAULT_INTERRUPT_BUDGET_MS,
 };
 pub mod url_model;
 
