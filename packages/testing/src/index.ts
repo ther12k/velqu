@@ -272,6 +272,10 @@ export interface RuntimeReadyInfo {
   serviceProfile?: string;
   engine?: string;
   startupMs?: number;
+  /** Advertised listener `host:port`; port verified against the spawn. */
+  addr?: string;
+  /** Pack contract hash; verified against the pack that was spawned. */
+  contractHash?: string;
 }
 
 export interface RuntimeTreatyHandle<Api extends Record<string, AnyRouteContract>> {
@@ -288,8 +292,46 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
   contract?: Record<string, RuntimeContractInfo>,
 ): Promise<RuntimeTreatyHandle<Api>> {
   const { resolve, dirname } = require("node:path") as typeof import("node:path");
-  const { existsSync } = require("node:fs") as typeof import("node:fs");
+  const { existsSync, readFileSync } = require("node:fs") as typeof import("node:fs");
+  // Durations come from caller config, which can be malformed: a NaN or
+  // Infinity deadline never expires, so the no-ready child would sit in
+  // the poll loop forever and cleanup would never run. Validate both
+  // budgets as finite supported values BEFORE spawning anything.
+  const validateDuration = (name: string, value: number | undefined, fallback: number): number => {
+    const v = value ?? fallback;
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0 || v > 2_147_483_647) {
+      throw new Error(
+        `runtimeTreaty: ${name} must be a finite duration in (0, 2147483647]ms, got ${String(value)}`,
+      );
+    }
+    return v;
+  };
+  const startupTimeoutMs = validateDuration("startupTimeoutMs", opts.startupTimeoutMs, 10_000);
+  const drainTimeoutMs = validateDuration("drainTimeoutMs", opts.drainTimeoutMs, 5_000);
   const packRoot = resolve(opts.packPath);
+  // Expected ready identity, derived from the pack being spawned: the
+  // ready line must prove it is THIS pack (appId + contractHash + route
+  // count), not merely a correctly shaped record for some other app
+  // that happens to share the requested profile. Fail closed before
+  // spawning when the pack identity cannot be established.
+  const expectedIdentity = ((): { appId: string; contractHash: string; routes: number } => {
+    let pack: Record<string, unknown>;
+    try {
+      pack = JSON.parse(readFileSync(packRoot, "utf8")) as Record<string, unknown>;
+    } catch {
+      throw new Error(`runtimeTreaty: cannot read pack identity from ${opts.packPath} (not a JSON pack)`);
+    }
+    if (
+      typeof pack.appId !== "string" || pack.appId.length === 0 ||
+      typeof pack.contractHash !== "string" || pack.contractHash.length === 0 ||
+      !Array.isArray(pack.routes)
+    ) {
+      throw new Error(
+        `runtimeTreaty: pack at ${opts.packPath} lacks appId/contractHash/routes identity fields`,
+      );
+    }
+    return { appId: pack.appId, contractHash: pack.contractHash, routes: pack.routes.length };
+  })();
   const projectRoot = resolve(dirname(packRoot), "..", "..", "..");
   // The helper is commonly called from a package/conformance cwd rather than
   // the repository root. Search from the pack's checkout before cwd, while
@@ -325,18 +367,48 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
   // before it can reach a caller exception (secret-shaped values are
   // redacted, control characters stripped, length capped).
   let diagnostics = "";
-  const sanitize = (text: string): string =>
-    text
+  const SENSITIVE_KEY = /password|passwd|secret|token|api[_-]?key|authorization|cookie/i;
+  const redactStructured = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(redactStructured);
+    if (typeof value === "object" && value !== null) {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+          k,
+          SENSITIVE_KEY.test(k) ? "[redacted]" : redactStructured(v),
+        ]),
+      );
+    }
+    return value;
+  };
+  const sanitize = (text: string): string => {
+    // Structured child logs first: walk parsed JSON and redact by key,
+    // so quoted credential fields ("token":"...") cannot slip past a
+    // key=value regex into a caller exception.
+    const trimmed = text.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        text = JSON.stringify(redactStructured(JSON.parse(trimmed)));
+      } catch { /* not JSON; fall through to the text patterns */ }
+    }
+    return text
       .replace(/[\u0000-\u001f\u007f]/g, " ")
-      .replace(/\b(password|passwd|secret|token|api[_-]?key|authorization)\b(\s*[:=]\s*)\S+/gi, "$1$2[redacted]")
+      .replace(/(["'](?:password|passwd|secret|token|api[_-]?key|authorization|cookie)["']\s*:\s*")[^"]*(")/gi, "$1[redacted]$2")
+      .replace(/(["'](?:password|passwd|secret|token|api[_-]?key|authorization|cookie)["']\s*:\s*')[^']*(')/gi, "$1[redacted]$2")
+      .replace(/\b(password|passwd|secret|token|api[_-]?key|authorization|cookie)\b(\s*[:=]\s*)\S+/gi, "$1$2[redacted]")
       .replace(/\bBearer\s+\S+/g, "Bearer [redacted]")
       .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, "$1[redacted]@");
-  // A ready identity is accepted only as a validated TOP-LEVEL record:
-  // event exactly "ready", typed identity fields, and — when the caller
-  // requested one — the exact service profile. A nested ready-shaped
-  // object inside an unrelated log line, a wrong-profile record, or a
-  // mistyped field never sets readiness; the genuine line must arrive.
-  const acceptLine = (line: string) => {
+  };
+  // A ready identity is accepted only as a validated TOP-LEVEL record
+  // on STDOUT (the runtime's authoritative success channel; stderr
+  // carries diagnostics and ok:false rejections) that proves ownership
+  // of the advertised listener: addr port exactly the spawned port,
+  // appId/contractHash/routes exactly the pack that was spawned, and —
+  // when the caller requested one — the exact service profile. A
+  // nested ready-shaped object, a wrong-profile record, a mistyped
+  // field, or a correctly typed record for a DIFFERENT app/pack (or a
+  // different port, e.g. an unrelated listener that won the port race)
+  // never sets readiness; the genuine line must arrive.
+  const acceptLine = (line: string, stream: "stdout" | "stderr") => {
     if (!line.includes('"event":"ready"') && !line.includes('"event": "ready"')) return;
     let parsed: unknown;
     try {
@@ -349,7 +421,8 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
     if (rec.event !== "ready") return;
     // Startup rejections also emit an "event":"ready" line with
     // ok:false (stderr) before exiting 2 — that is a failed
-    // start, never a readiness identity.
+    // start, never a readiness identity. Rejection records stay
+    // separate from success identity on either stream.
     if (rec.ok === false) {
       startupError ??=
         typeof rec.error === "string" && rec.error
@@ -357,9 +430,14 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
           : "startup rejected";
       return;
     }
+    if (stream !== "stdout") return;
     if (rec.ok !== undefined && rec.ok !== true) return;
-    if (typeof rec.appId !== "string" || rec.appId.length === 0) return;
-    if (typeof rec.routes !== "number" || !Number.isInteger(rec.routes) || rec.routes < 0) return;
+    if (rec.appId !== expectedIdentity.appId) return;
+    if (rec.contractHash !== expectedIdentity.contractHash) return;
+    if (rec.routes !== expectedIdentity.routes) return;
+    if (typeof rec.addr !== "string") return;
+    const addrMatch = /^([^\s]+):(\d{1,5})$/.exec(rec.addr);
+    if (!addrMatch || Number(addrMatch[2]) !== port) return;
     if (typeof rec.serviceProfile !== "string" || rec.serviceProfile.length === 0) return;
     if (opts.serviceProfile !== undefined && rec.serviceProfile !== opts.serviceProfile) return;
     if (rec.engine !== undefined && typeof rec.engine !== "string") return;
@@ -368,48 +446,83 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
       (typeof rec.startupMs !== "number" || !Number.isFinite(rec.startupMs) || rec.startupMs < 0)
     ) return;
     ready ??= {
-      appId: rec.appId,
-      routes: rec.routes,
+      appId: expectedIdentity.appId,
+      routes: expectedIdentity.routes,
       serviceProfile: rec.serviceProfile,
+      addr: rec.addr,
+      contractHash: expectedIdentity.contractHash,
       ...(typeof rec.engine === "string" ? { engine: rec.engine } : {}),
       ...(typeof rec.startupMs === "number" ? { startupMs: rec.startupMs } : {}),
     };
   };
   const MAX_PENDING_LINE = 65_536;
-  const consume = async (stream: ReadableStream<Uint8Array>) => {
+  const consume = (stream: ReadableStream<Uint8Array>, kind: "stdout" | "stderr") => {
     const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let idx: number;
-      while ((idx = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, idx).trim();
-        buffer = buffer.slice(idx + 1);
-        if (!line) continue;
-        diagnostics = (diagnostics + sanitize(line) + "\n").slice(-4096);
-        acceptLine(line);
+    const done = (async () => {
+      const decoder = new TextDecoder();
+      let buffer = "";
+      // An oversized frame is discarded THROUGH its terminating
+      // newline: keeping a bounded tail would let a truncated fragment
+      // (e.g. padding followed by a ready-shaped suffix) be mistaken
+      // for a complete record. While discarding, nothing is retained.
+      let discardingOversized = false;
+      for (;;) {
+        const { done: eof, value } = await reader.read();
+        if (eof) break;
+        buffer += decoder.decode(value, { stream: true });
+        for (;;) {
+          const idx = buffer.indexOf("\n");
+          if (discardingOversized) {
+            if (idx < 0) { buffer = ""; break; }
+            buffer = buffer.slice(idx + 1);
+            discardingOversized = false;
+            continue;
+          }
+          if (idx < 0) {
+            if (buffer.length > MAX_PENDING_LINE) {
+              discardingOversized = true;
+              buffer = "";
+              diagnostics = (diagnostics + "[oversized line discarded]\n").slice(-4096);
+            }
+            break;
+          }
+          const rawLine = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 1);
+          if (rawLine.length > MAX_PENDING_LINE) {
+            diagnostics = (diagnostics + "[oversized line discarded]\n").slice(-4096);
+            continue;
+          }
+          const line = rawLine.trim();
+          if (!line) continue;
+          diagnostics = (diagnostics + sanitize(line) + "\n").slice(-4096);
+          acceptLine(line, kind);
+        }
       }
-      // Bound incomplete lines too: a child spewing newline-free output
-      // must not grow the pending buffer until the startup timeout.
-      // Keep only a bounded tail (an over-long line can never be a
-      // valid ready identity, which is far below this cap).
-      if (buffer.length > MAX_PENDING_LINE) buffer = buffer.slice(-4096);
-    }
-    const tail = buffer.trim();
-    if (tail) {
-      diagnostics = (diagnostics + sanitize(tail) + "\n").slice(-4096);
-      acceptLine(tail);
-    }
+      if (!discardingOversized) {
+        const tail = buffer.trim();
+        if (tail && tail.length <= MAX_PENDING_LINE) {
+          diagnostics = (diagnostics + sanitize(tail) + "\n").slice(-4096);
+          acceptLine(tail, kind);
+        }
+      }
+    })().catch(() => {});
+    return {
+      done,
+      // Cancel an inherited pipe reader (e.g. held open by a
+      // grandchild) so a bounded drain actually releases it instead
+      // of leaving the reader pending past the failure path.
+      cancel: () => reader.cancel().catch(() => {}),
+    };
   };
   // The runtime writes the readiness identity to stdout and diagnostics to
   // stderr. Consume both bounded pipes so either stream can never deadlock.
-  const consumed = Promise.all([
-    consume(proc.stdout as ReadableStream<Uint8Array>),
-    consume(proc.stderr as ReadableStream<Uint8Array>),
-  ]).catch(() => {});
+  const stdoutConsumer = consume(proc.stdout as ReadableStream<Uint8Array>, "stdout");
+  const stderrConsumer = consume(proc.stderr as ReadableStream<Uint8Array>, "stderr");
+  const consumed = Promise.all([stdoutConsumer.done, stderrConsumer.done]).then(() => {});
+  const cancelReaders = async () => {
+    await Promise.all([stdoutConsumer.cancel(), stderrConsumer.cancel()]);
+    await consumed;
+  };
 
   let closePromise: Promise<number> | null = null;
   const close = (): Promise<number> => {
@@ -419,9 +532,12 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
       try { proc.kill("SIGTERM"); } catch { /* already gone */ }
       const timer = setTimeout(() => {
         try { proc.kill("SIGKILL"); } catch { /* already gone */ }
-      }, opts.drainTimeoutMs ?? 5_000);
+      }, drainTimeoutMs);
       const code = await proc.exited;
       clearTimeout(timer);
+      // Release pipe readers even if a grandchild inherited them;
+      // bounded so close() itself can never hang on a held pipe.
+      await Promise.race([cancelReaders(), Bun.sleep(250)]);
       return code;
     })();
     return closePromise;
@@ -434,7 +550,6 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
   // the line lagged the bind. Poll both under one bounded deadline;
   // a child that exits first, or a deadline expiry, kills/reaps the
   // child before rejecting so no orphan runtime survives a failed start.
-  const startupTimeoutMs = opts.startupTimeoutMs ?? 10_000;
   // Monotonic deadline: wall-clock steps must not extend or shorten it.
   const deadline = performance.now() + startupTimeoutMs;
   let exitedCode: number | null = null;
@@ -445,7 +560,13 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
   // diagnostics) before composing the error. Bounded, so a pipe held
   // open by a grandchild cannot stall the failure path.
   const drainPipesBounded = async () => {
-    await Promise.race([consumed, Bun.sleep(250)]);
+    const drained = await Promise.race([
+      consumed.then(() => true),
+      Bun.sleep(250).then(() => false),
+    ]);
+    // Final drain expired (pipe held by a grandchild): cancel the
+    // readers instead of leaving them pending past the failure path.
+    if (!drained) await Promise.race([cancelReaders(), Bun.sleep(250)]);
   };
   const failIfTerminal = async (): Promise<void> => {
     if (startupError !== null) {

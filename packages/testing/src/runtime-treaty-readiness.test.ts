@@ -29,6 +29,13 @@ function fakeRuntime(name: string, body: string): string {
 const argValue = (flag: string) =>
   `process.argv[process.argv.indexOf("${flag}") + 1]`;
 
+// Genuine ready identity for the test pack, as the real runtime emits
+// it on stdout (addr port = the --port it was spawned with).
+const genuineReady = (profileExpr: string) =>
+  `JSON.stringify({ level: "info", event: "ready", appId: "fake-app", routes: 1, ` +
+  `addr: "127.0.0.1:" + ${argValue("--port")}, ` +
+  `contractHash: "0123456789abcdef0123456789abcdef", serviceProfile: ${profileExpr} })`;
+
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "velqu-runtime-treaty-"));
   writeFileSync(
@@ -36,7 +43,13 @@ beforeAll(() => {
     JSON.stringify({ routes: { "health.live": { path: "/health/live", method: "GET" } } }),
   );
   packPath = join(root, "app.qpack");
-  writeFileSync(packPath, "");
+  // Real pack identity: runtimeTreaty verifies the ready line against
+  // the spawned pack (appId + contractHash + route count).
+  writeFileSync(packPath, JSON.stringify({
+    appId: "fake-app",
+    contractHash: "0123456789abcdef0123456789abcdef",
+    routes: [{ id: "health.live" }],
+  }));
 });
 
 afterAll(() => {
@@ -61,7 +74,7 @@ describe("runtimeTreaty readiness (fake runtime)", () => {
       const server = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {}, open(s) { s.end(); } } });
       process.on("SIGTERM", () => { server.stop(true); process.exit(0); });
       await Bun.sleep(250);
-      console.log(JSON.stringify({ level: "info", event: "ready", appId: "fake", routes: 1, serviceProfile: profile }));
+      console.log(${genuineReady("profile")});
       await Bun.sleep(60_000);
     `);
     for (let i = 0; i < 5; i++) {
@@ -132,7 +145,7 @@ describe("runtimeTreaty readiness (fake runtime)", () => {
       console.log(JSON.stringify({ event: "ready", appId: "wrong", routes: 1, serviceProfile: "service:9" }));
       console.log(JSON.stringify({ event: "ready", appId: "mistyped", routes: "1", serviceProfile: "service:2" }));
       await Bun.sleep(200);
-      console.log(JSON.stringify({ level: "info", event: "ready", appId: "genuine", routes: 1, serviceProfile: "service:2" }));
+      console.log(${genuineReady('"service:2"')});
       await Bun.sleep(60_000);
     `);
     const started = Date.now();
@@ -143,7 +156,7 @@ describe("runtimeTreaty readiness (fake runtime)", () => {
       drainTimeoutMs: 1_000,
     });
     try {
-      expect(rt.ready?.appId).toBe("genuine");
+      expect(rt.ready?.appId).toBe("fake-app");
       expect(Date.now() - started).toBeGreaterThanOrEqual(150);
     } finally {
       await rt.close();
@@ -158,7 +171,7 @@ describe("runtimeTreaty readiness (fake runtime)", () => {
       Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {}, open(s) { s.end(); } } });
       process.on("SIGTERM", () => process.exit(0));
       await Bun.sleep(600);
-      console.log(JSON.stringify({ event: "ready", appId: "late", routes: 1, serviceProfile: "serverless" }));
+      console.log(${genuineReady('"serverless"')});
       await Bun.sleep(60_000);
     `);
     await expect(
@@ -214,5 +227,102 @@ describe("runtimeTreaty readiness (fake runtime)", () => {
     ).rejects.toThrow("did not become ready within 300ms");
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(pidAlive(Number(readFileSync(pidFile, "utf8")))).toBe(false);
+  });
+
+  it("ignores correctly typed ready records for a different app/pack/port or on stderr", async () => {
+    // Shape is not ownership: same profile, correctly typed, but wrong
+    // appId, wrong contractHash, wrong addr port, and a genuine-shaped
+    // record on stderr must all be ignored; only the genuine stdout
+    // identity for the spawned pack + port resolves.
+    const bin = fakeRuntime("fake-wrong-identity", `
+      const port = Number(${argValue("--port")});
+      const server = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {}, open(s) { s.end(); } } });
+      process.on("SIGTERM", () => { server.stop(true); process.exit(0); });
+      const base = { level: "info", event: "ready", appId: "fake-app", routes: 1,
+        addr: "127.0.0.1:" + port, contractHash: "0123456789abcdef0123456789abcdef",
+        serviceProfile: "service:2" };
+      console.log(JSON.stringify({ ...base, appId: "other-app" }));
+      console.log(JSON.stringify({ ...base, contractHash: "ffffffffffffffffffffffffffffffff" }));
+      console.log(JSON.stringify({ ...base, routes: 7 }));
+      console.log(JSON.stringify({ ...base, addr: "127.0.0.1:" + (port + 1) }));
+      console.error(JSON.stringify(base));
+      await Bun.sleep(250);
+      console.log(JSON.stringify(base));
+      await Bun.sleep(60_000);
+    `);
+    const started = Date.now();
+    const rt = await runtimeTreaty({
+      packPath,
+      qRuntimeBin: bin,
+      serviceProfile: "service:2",
+      drainTimeoutMs: 1_000,
+    });
+    try {
+      expect(rt.ready?.appId).toBe("fake-app");
+      expect(rt.ready?.contractHash).toBe("0123456789abcdef0123456789abcdef");
+      expect(rt.ready?.addr).toBe(`127.0.0.1:${rt.port}`);
+      // Resolved on the genuine line at ~250ms, not a bogus early one.
+      expect(Date.now() - started).toBeGreaterThanOrEqual(200);
+    } finally {
+      await rt.close();
+    }
+  });
+
+  it("rejects invalid durations before spawning anything", async () => {
+    const pidFile = join(root, "invalid-duration.pid");
+    const bin = fakeRuntime("fake-invalid-duration", `
+      require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      await Bun.sleep(60_000);
+    `);
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) {
+      await expect(
+        runtimeTreaty({ packPath, qRuntimeBin: bin, startupTimeoutMs: bad }),
+      ).rejects.toThrow("startupTimeoutMs must be a finite duration");
+      await expect(
+        runtimeTreaty({ packPath, qRuntimeBin: bin, drainTimeoutMs: bad }),
+      ).rejects.toThrow("drainTimeoutMs must be a finite duration");
+    }
+    // Validation precedes spawn: the fake binary never ran.
+    expect(() => readFileSync(pidFile, "utf8")).toThrow();
+  });
+
+  it("redacts quoted JSON credential fields from caller exceptions", async () => {
+    const bin = fakeRuntime("fake-secret-json", `
+      console.error(JSON.stringify({ event: "startup.rejected", token: "supersecretvalue",
+        nested: { password: "hunter2value" }, note: "pack load failed" }));
+      process.exit(3);
+    `);
+    const err = await runtimeTreaty({ packPath, qRuntimeBin: bin, drainTimeoutMs: 1_000 }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toContain("supersecretvalue");
+    expect((err as Error).message).not.toContain("hunter2value");
+    expect((err as Error).message).toContain("[redacted]");
+  });
+
+  it("discards an oversized frame through its newline, never accepting its tail fragment", async () => {
+    // One frame: 70k padding bytes then a genuine-shaped ready record
+    // before the newline. Keeping a bounded tail would surface that
+    // fragment as a complete record and resolve immediately; the
+    // genuine line 300ms later must be the one that resolves.
+    const bin = fakeRuntime("fake-oversized-frame", `
+      const port = Number(${argValue("--port")});
+      const server = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {}, open(s) { s.end(); } } });
+      process.on("SIGTERM", () => { server.stop(true); process.exit(0); });
+      process.stdout.write("x".repeat(70_000));
+      console.log(${genuineReady('"serverless"')});
+      await Bun.sleep(300);
+      console.log(${genuineReady('"serverless"')});
+      await Bun.sleep(60_000);
+    `);
+    const started = Date.now();
+    const rt = await runtimeTreaty({ packPath, qRuntimeBin: bin, drainTimeoutMs: 1_000 });
+    try {
+      expect(rt.ready?.appId).toBe("fake-app");
+      expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+    } finally {
+      await rt.close();
+    }
   });
 });
