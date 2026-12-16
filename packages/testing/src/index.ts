@@ -249,6 +249,12 @@ export interface RuntimeTreatyOptions {
   serviceProfile?: string;
   drainTimeoutMs?: number;
   /**
+   * Bounded wait for the runtime's ready identity + accepting listener
+   * (default 10_000). Expiry kills the child before rejecting — a failed
+   * start never leaves an orphan runtime behind.
+   */
+  startupTimeoutMs?: number;
+  /**
    * #1424: pass VELQU_FETCH_EGRESS=test-loopback to the spawned runtime
    * so pack routes that fetch a local mock origin (e.g. the proof app's
    * upstream module) are allowed by the serving fetch policy. Without
@@ -310,6 +316,10 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
   if (opts.fetchEgress) childEnv.VELQU_FETCH_EGRESS = opts.fetchEgress;
   const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe", env: childEnv });
   let ready: RuntimeReadyInfo | null = null;
+  let startupError: string | null = null;
+  // Bounded diagnostic tail so a failed start reports why, without
+  // retaining unbounded child output.
+  let diagnostics = "";
   const consume = async (stream: ReadableStream<Uint8Array>) => {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
@@ -322,8 +332,17 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
       while ((idx = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, idx).trim();
         buffer = buffer.slice(idx + 1);
-        if (ready === null && line.includes('"event":"ready"')) {
-          try { ready = JSON.parse(line) as RuntimeReadyInfo; } catch { /* leave null */ }
+        if (!line) continue;
+        diagnostics = (diagnostics + line + "\n").slice(-4096);
+        if (line.includes('"event":"ready"')) {
+          try {
+            const parsed = JSON.parse(line) as RuntimeReadyInfo & { ok?: boolean; error?: string };
+            // Startup rejections also emit an "event":"ready" line with
+            // ok:false (stderr) before exiting 2 — that is a failed
+            // start, never a readiness identity.
+            if (parsed.ok === false) startupError ??= parsed.error ?? "startup rejected";
+            else ready ??= parsed;
+          } catch { /* not a ready identity; keep waiting */ }
         }
       }
     }
@@ -334,15 +353,61 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
     consume(proc.stdout as ReadableStream<Uint8Array>),
     consume(proc.stderr as ReadableStream<Uint8Array>),
   ]).catch(() => {});
-  const deadline = Date.now() + 10_000;
-  for (;;) {
-    try {
-      const c = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {}, open() {} } });
-      c.end?.(); c.terminate?.(); break;
-    } catch {
-      if (Date.now() > deadline) throw new Error("velqu-runtime did not start");
-      await Bun.sleep(10);
+
+  let closePromise: Promise<number> | null = null;
+  const close = (): Promise<number> => {
+    // Idempotent: a finally-block close after an explicit close (or a
+    // startup-failure cleanup) must not signal a reaped pid again.
+    closePromise ??= (async () => {
+      try { proc.kill("SIGTERM"); } catch { /* already gone */ }
+      const timer = setTimeout(() => {
+        try { proc.kill("SIGKILL"); } catch { /* already gone */ }
+      }, opts.drainTimeoutMs ?? 5_000);
+      const code = await proc.exited;
+      clearTimeout(timer);
+      return code;
+    })();
+    return closePromise;
+  };
+
+  // Readiness is the parsed ready identity AND an accepting listener.
+  // The runtime binds its listener before the (detached) ready line is
+  // emitted, so a successful TCP connect alone races the identity:
+  // callers asserting `ready` immediately after resolve flaked whenever
+  // the line lagged the bind. Poll both under one bounded deadline;
+  // a child that exits first, or a deadline expiry, kills/reaps the
+  // child before rejecting so no orphan runtime survives a failed start.
+  const startupTimeoutMs = opts.startupTimeoutMs ?? 10_000;
+  const deadline = Date.now() + startupTimeoutMs;
+  let exitedCode: number | null = null;
+  void proc.exited.then((code) => { exitedCode = code; });
+  try {
+    for (;;) {
+      if (startupError !== null) {
+        throw new Error(`velqu-runtime startup rejected: ${startupError}`);
+      }
+      if (exitedCode !== null) {
+        throw new Error(
+          `velqu-runtime exited (${exitedCode}) before readiness${diagnostics ? `: ${diagnostics.trim()}` : ""}`,
+        );
+      }
+      if (ready !== null) {
+        try {
+          const c = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {}, open() {} } });
+          c.end?.(); c.terminate?.();
+          break;
+        } catch { /* listener not accepting yet; keep polling */ }
+      }
+      if (Date.now() > deadline) {
+        throw new Error(
+          `velqu-runtime did not become ready within ${startupTimeoutMs}ms${diagnostics ? `: ${diagnostics.trim()}` : ""}`,
+        );
+      }
+      await Bun.sleep(5);
     }
+  } catch (err) {
+    await close();
+    throw err;
   }
   const client = treaty<Api>({ baseUrl: `http://127.0.0.1:${port}`, contract: resolvedContract });
   return {
@@ -350,15 +415,7 @@ export async function runtimeTreaty<Api extends Record<string, AnyRouteContract>
     api: client,
     port,
     get ready() { return ready; },
-    close: async () => {
-      proc.kill("SIGTERM");
-      const timer = setTimeout(() => {
-        try { proc.kill("SIGKILL"); } catch { /* already gone */ }
-      }, opts.drainTimeoutMs ?? 5_000);
-      const code = await proc.exited;
-      clearTimeout(timer);
-      return code;
-    },
+    close,
   };
 }
 
