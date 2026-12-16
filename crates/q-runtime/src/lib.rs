@@ -699,7 +699,20 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
     // Operator token: environment-only secret, read here and
     // nowhere else; a weak token rejects startup (never
     // echoed). Unset = no operator surface.
-    let operator_token = std::env::var(config::ENV_OPERATOR_TOKEN).ok();
+    let operator_token =
+        match config::operator_token_from_os(std::env::var_os(config::ENV_OPERATOR_TOKEN)) {
+            Ok(token) => token,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "level": "error", "event": "startup.rejected",
+                        "stage": "config.resolve", "error": e,
+                    })
+                );
+                return 2;
+            }
+        };
     if let Err(e) = config::validate_operator_token(operator_token.as_deref()) {
         eprintln!(
             "{}",
@@ -1134,6 +1147,14 @@ pub fn run(source: PackSource, cfg: RunConfig) -> i32 {
             // and self-check compares the two (Dot P2).
             let expected_fingerprint =
                 q_engine_quickjs::artifact_fingerprint(&bundle, bytecode.as_deref());
+            // Publish before the driver (and any operator
+            // revalidation) can run: artifact-scope reopen
+            // verifies current generations against this frozen
+            // identity and fails closed while it is unset
+            // (Dot P1).
+            state
+                .health
+                .set_expected_artifact_fingerprint(&expected_fingerprint);
             let tokio_handle = tokio::runtime::Handle::current();
             let _ = std::thread::Builder::new()
                 .name("velqu-replacement-driver".into())

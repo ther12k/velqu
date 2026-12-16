@@ -1096,6 +1096,14 @@ pub enum RevalidationError {
     /// current generation.
     StaleProof,
     IncompleteProof,
+    /// The runtime still holds current evidence of the fault
+    /// (Dot P1): e.g. an artifact-identity revalidation while a
+    /// current generation still reports a loaded fingerprint
+    /// other than the frozen pack. Operator attestation alone
+    /// never overrides live contrary evidence; repair (every
+    /// generation replaced + self-checked) must be verified
+    /// against current runtime state first.
+    RepairNotVerified,
 }
 
 impl std::fmt::Display for RevalidationError {
@@ -1115,6 +1123,10 @@ impl std::fmt::Display for RevalidationError {
                 "revalidation proof was produced against an outdated latch generation"
             }
             RevalidationError::IncompleteProof => "revalidation proof is incomplete",
+            RevalidationError::RepairNotVerified => {
+                "runtime still holds current evidence of the fault; \
+                 verified repair required before revalidation"
+            }
         })
     }
 }
@@ -1158,10 +1170,14 @@ pub struct LatchedCauseSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrityLatchSnapshot {
     /// Unique identity of the coordinator instance that minted
-    /// this latch. Epoch/generation counters restart per
-    /// instance, so proof must bind this id too — proof produced
-    /// against another coordinator (even with identical epoch and
-    /// generation set) is stale here.
+    /// this latch, mixed with a per-process incarnation nonce
+    /// (Dot P2) so it does not repeat across a service restart.
+    /// Epoch/generation counters restart per instance, so proof
+    /// must bind this id too — proof produced against another
+    /// coordinator or an earlier process incarnation (even with
+    /// identical epoch and generation set) is stale here. The
+    /// full u64 range is used: JSON surfaces must carry it as a
+    /// string, never a number (f64 precision).
     pub coordinator_id: u64,
     /// Latch episode identity: minted when the latch goes from clear
     /// to latched, never reused in-process. Revalidation proof binds
@@ -2100,20 +2116,61 @@ pub struct AdmissionCoordinator {
     plan_fence: std::sync::Arc<std::sync::OnceLock<ShutdownPlan>>,
 }
 
-/// Mint a process-unique coordinator identity. Never 0, never
-/// reused; saturates fail-closed (panics rather than reissuing an
-/// id another instance's proof could bind).
+/// Process-incarnation nonce (Dot P2): minted once per process
+/// from OS entropy where available, so coordinator identities —
+/// and the revalidation proof bound to them — cannot repeat
+/// across a service restart. A retained approval from before a
+/// restart names the old incarnation's id and is stale against
+/// the new process's numerically identical first incident.
+/// Non-native kernels have no OS entropy (host bridge owns it,
+/// ADR-0037) and no operator surface; they fall back to a
+/// time/pid/address mix — still never a bare counter that
+/// resets to the same first value every incarnation.
+fn process_incarnation_nonce() -> u64 {
+    use std::sync::OnceLock;
+    static NONCE: OnceLock<u64> = OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        if crate::crypto::CryptoRandom::get_random_values(&mut bytes).is_ok() {
+            return u64::from_le_bytes(bytes);
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ ((std::process::id() as u64) << 32) ^ (&NONCE as *const _ as u64)
+    })
+}
+
+/// Mint a coordinator identity unique across instances AND
+/// process incarnations (Dot P2): the incarnation nonce mixed
+/// with a per-process counter through splitmix64. Never 0 and
+/// never `u64::MAX` (the saturation sentinel proof binding
+/// rejects); counter exhaustion panics fail-closed rather than
+/// reissuing an id another instance's proof could bind.
 fn mint_coordinator_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-        if n == u64::MAX {
-            None
-        } else {
-            Some(n + 1)
-        }
-    })
-    .expect("coordinator identity space exhausted")
+    let counter = NEXT
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            if n == u64::MAX {
+                None
+            } else {
+                Some(n + 1)
+            }
+        })
+        .expect("coordinator identity space exhausted");
+    let mut z = process_incarnation_nonce() ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    // 0 and u64::MAX are never valid bindings; remap the two
+    // measure-zero outputs deterministically.
+    match z {
+        0 => 1,
+        u64::MAX => u64::MAX - 1,
+        id => id,
+    }
 }
 
 impl AdmissionCoordinator {

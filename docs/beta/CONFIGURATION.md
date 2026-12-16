@@ -84,11 +84,19 @@ boundary as defense in depth.
   (coordinator id, epoch, causes, generation set, evidence) or
   `{"latched": false}`.
 - `POST /ops/worker/revalidate` — scope-matched revalidation proof
-  bound to that exact latch snapshot (`scope`, `coordinatorId`,
-  `epoch`, `generationSet`, plus the scope's attested proof
-  booleans). Stale/mismatched/incomplete proof is rejected `409`
-  with the latch unchanged; ownership/host/unknown scopes cannot
-  reopen in-process.
+  bound to that exact latch snapshot (`scope`, `coordinatorId`
+  as a decimal string — the full-u64 id would round as a JSON
+  number — `epoch`, `generationSet`, plus the scope's attested
+  proof booleans). Stale/mismatched/incomplete proof is rejected
+  `409` with the latch unchanged; ownership/host/unknown scopes
+  cannot reopen in-process. Artifact-identity proof is also
+  rejected `409` (`RepairNotVerified`) while any current
+  generation still reports a loaded fingerprint other than the
+  frozen pack — attestation never overrides live evidence;
+  replace every generation (self-checked) or restart first.
+  A set-but-malformed `VELQU_OPERATOR_TOKEN` (including invalid
+  Unicode) rejects startup; only a truly unset variable
+  disables the surface.
 - `POST /ops/worker/reset-restart-budget` — `{"workerIndex": N}`
   clears that slot's latched restart-budget exhaustion.
 

@@ -814,6 +814,23 @@ pub fn validate_proxy_bind(mode: ProxyMode, host: &str) -> Result<(), ConfigErro
 /// whitespace/control. A weak token rejects startup rather
 /// than silently enabling a guessable operator surface. The
 /// value is never echoed in the error.
+/// Distinguish an unset operator token from a set-but-malformed
+/// one (Dot P3): invalid Unicode is a malformed set value and
+/// rejects startup like any other bad shape — it must never be
+/// silently treated as unset (which would disable the operator
+/// surface the operator believes they configured). The error
+/// is value-free.
+pub fn operator_token_from_os(raw: Option<std::ffi::OsString>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(value) => value.into_string().map(Some).map_err(|_| {
+            "VELQU_OPERATOR_TOKEN must be 32..=512 printable ASCII characters \
+             with no whitespace"
+                .to_string()
+        }),
+    }
+}
+
 pub fn validate_operator_token(token: Option<&str>) -> Result<(), String> {
     match token {
         None => Ok(()),
@@ -1811,5 +1828,24 @@ mod tests {
             assert!(!err.contains(weak) || weak.is_empty(), "never echo: {err}");
         }
         assert!(KNOWN_ENV_VARS.contains(&ENV_OPERATOR_TOKEN));
+    }
+
+    #[test]
+    fn operator_token_invalid_unicode_is_malformed_not_unset() {
+        // Unset stays unset; a set value round-trips.
+        assert_eq!(operator_token_from_os(None).unwrap(), None);
+        assert_eq!(
+            operator_token_from_os(Some(std::ffi::OsString::from("x".repeat(32)))).unwrap(),
+            Some("x".repeat(32))
+        );
+        // Invalid Unicode (Dot P3): malformed set value,
+        // rejected value-free — never treated as unset.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = std::ffi::OsString::from_vec(vec![0xff; 40]);
+            let err = operator_token_from_os(Some(raw)).unwrap_err();
+            assert!(err.contains("VELQU_OPERATOR_TOKEN"), "{err}");
+        }
     }
 }

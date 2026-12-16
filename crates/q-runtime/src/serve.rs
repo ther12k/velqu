@@ -425,6 +425,12 @@ pub struct MultiEngineHealth {
     /// coordinator or engine work. Not `Clone`: callers share
     /// via `Arc` (Dot P1 — `RwLock` is not `Clone`).
     workers: std::sync::RwLock<HealthInner>,
+    /// Frozen artifact fingerprint every generation must report
+    /// loaded (spec B5 detector). Set once by the driver before
+    /// its first poll; artifact-identity revalidation verifies
+    /// current generations against it (Dot P1) and fails closed
+    /// while it is unset.
+    expected_artifact_fingerprint: std::sync::OnceLock<String>,
     /// Packet 2 Phase 2: atomic admission coordinator (eligible-set
     /// selection + physical ledger + typed rejection). Engines
     /// reaching this aggregator are initialized, so workers start
@@ -503,8 +509,20 @@ impl MultiEngineHealth {
                 pending_join_proofs: Vec::new(),
                 discarded: Vec::new(),
             }),
+            expected_artifact_fingerprint: std::sync::OnceLock::new(),
             coordinator,
         }
+    }
+
+    /// Record the frozen artifact fingerprint (driver startup,
+    /// before the first detector poll). First value wins: the
+    /// frozen pack identity cannot change in-process, so a
+    /// later differing value is ignored rather than letting
+    /// revalidation verify against a moved target.
+    pub fn set_expected_artifact_fingerprint(&self, fingerprint: &str) {
+        let _ = self
+            .expected_artifact_fingerprint
+            .set(fingerprint.to_string());
     }
 
     /// Current-generation handles only (quarantine sync,
@@ -951,11 +969,49 @@ impl MultiEngineHealth {
     /// reopen path. Fresh admissions after a valid reopen carry
     /// no taint and their dispatch clears the retained workers'
     /// latch interrupt for exactly the cleared episode.
+    ///
+    /// Artifact-identity scope additionally verifies CURRENT
+    /// runtime evidence before forwarding attestation (Dot
+    /// P1): every current generation must report the frozen
+    /// fingerprint loaded. A still-Ready mismatched generation
+    /// is not repaired by the replacement driver (it only
+    /// rebuilds quarantined slots), so attestation alone must
+    /// never reopen over it — the operator gets
+    /// `RepairNotVerified` and the latch stands until every
+    /// generation is replaced + self-checked (or restart).
+    /// The check-then-clear window is safe: a current
+    /// generation's loaded fingerprint is immutable after load,
+    /// and the only install path (replacement) self-checks
+    /// identity against the same frozen fingerprint before
+    /// installing — no concurrent install can introduce a
+    /// mismatched current generation behind the check.
     pub fn revalidate_shared_integrity(
         &self,
         proof: q_capabilities::RevalidationProof,
         operator_authorized: bool,
     ) -> Result<q_capabilities::RevalidationOutcome, q_capabilities::RevalidationError> {
+        if proof.scope() == q_capabilities::IntegrityCauseScope::ArtifactIdentity
+            && operator_authorized
+            && self.integrity_latch().is_some_and(|latch| {
+                latch
+                    .causes
+                    .contains(&q_capabilities::IntegrityCauseScope::ArtifactIdentity)
+            })
+        {
+            let verified = self
+                .expected_artifact_fingerprint
+                .get()
+                .is_some_and(|expected| {
+                    let current = self.workers_snapshot();
+                    !current.is_empty()
+                        && current
+                            .iter()
+                            .all(|w| w.loaded_fingerprint().as_deref() == Some(expected.as_str()))
+                });
+            if !verified {
+                return Err(q_capabilities::RevalidationError::RepairNotVerified);
+            }
+        }
         self.coordinator
             .revalidate_shared_integrity(proof, operator_authorized)
     }
@@ -985,6 +1041,7 @@ impl MultiEngineHealth {
         expected_fingerprint: &str,
         ownership: &q_capabilities::InvocationOwnership,
     ) -> Option<q_capabilities::IntegrityLatchSnapshot> {
+        self.set_expected_artifact_fingerprint(expected_fingerprint);
         if let Some(latch) = self.integrity_latch() {
             if latch
                 .causes
@@ -1655,8 +1712,8 @@ fn readiness_not_ready_reason(
 
 /// Constant-time bearer comparison: length folded in, no
 /// early exit on the first differing byte.
-fn operator_authorized(state: &ServeState, headers: &hyper::HeaderMap) -> bool {
-    let Some(expected) = state.operator_token.as_deref() else {
+fn operator_authorized(operator_token: Option<&str>, headers: &hyper::HeaderMap) -> bool {
+    let Some(expected) = operator_token else {
         return false;
     };
     let Some(presented) = headers
@@ -1694,7 +1751,10 @@ fn latch_json(latch: &q_capabilities::IntegrityLatchSnapshot) -> serde_json::Val
     }
     serde_json::json!({
         "latched": true,
-        "coordinatorId": latch.coordinator_id,
+        // String, never a JSON number: the id spans the full
+        // u64 range (incarnation nonce, Dot P2) and f64-based
+        // tooling would silently round it.
+        "coordinatorId": latch.coordinator_id.to_string(),
         "epoch": latch.epoch,
         "causes": latch.causes.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
         "generationSet": generation_set,
@@ -1715,7 +1775,11 @@ fn proof_bool(body: &serde_json::Map<String, Value>, key: &str) -> Option<bool> 
 
 fn parse_revalidation_proof(body: &Value) -> Option<q_capabilities::RevalidationProof> {
     let obj = body.as_object()?;
-    let coordinator_id = obj.get("coordinatorId")?.as_u64()?;
+    // Decimal string only (see latch_json): a JSON number
+    // cannot carry the full u64 id without f64 rounding, so a
+    // numeric coordinatorId is rejected whole, never rounded
+    // into a binding that might match by accident.
+    let coordinator_id: u64 = obj.get("coordinatorId")?.as_str()?.parse().ok()?;
     let latch_epoch = obj.get("epoch")?.as_u64()?;
     let generation_set: [u64; 5] = obj
         .get("generationSet")?
@@ -1796,6 +1860,181 @@ fn parse_revalidation_proof(body: &Value) -> Option<q_capabilities::Revalidation
             regression_self_check_passed: proof_bool(obj, "regressionSelfCheckPassed")?,
         },
     })
+}
+
+// ---- operator surface (spec B5/P1-B): authenticated
+// `/ops/worker/*`, reserved only when an operator token
+// is configured; otherwise the paths fall through to
+// normal routing like a disabled /metrics. No JS, no
+// request slot. Every action is audit-logged without
+// the token or proof body.
+/// Extracted operator route boundary (Dot P3): the exact
+/// auth + dispatch path the pipeline runs, testable without a
+/// full ServeState. `None` = not the operator surface (token
+/// unset or path outside `/ops/worker/`) — fall through to
+/// normal routing. The body future is polled only after
+/// authorization succeeds, so an unauthorized caller cannot
+/// make the runtime read its body, and no state mutates.
+async fn operator_route(
+    health: &MultiEngineHealth,
+    operator_token: Option<&str>,
+    method_str: &str,
+    path: &str,
+    headers: &hyper::HeaderMap,
+    request_id: &str,
+    body: impl std::future::Future<Output = Result<hyper::body::Bytes, HttpError>>,
+) -> Option<(HandlerResult, String, &'static str)> {
+    if operator_token.is_none() || !path.starts_with("/ops/worker/") {
+        return None;
+    }
+    if !operator_authorized(operator_token, headers) {
+        let body = problems::body(
+            "unauthorized",
+            Some(401),
+            Some("operator authorization required"),
+            &[],
+            &[],
+            request_id,
+        );
+        return Some((Ok(problem_response(401, &body)), "(ops)".into(), "native"));
+    }
+    match (method_str, path) {
+        ("GET", "/ops/worker/integrity") => {
+            let body = match health.integrity_latch() {
+                Some(latch) => latch_json(&latch),
+                None => serde_json::json!({ "latched": false }),
+            };
+            return Some((Ok(operator_json(200, body)), "(ops)".into(), "native"));
+        }
+        ("POST", "/ops/worker/revalidate") | ("POST", "/ops/worker/reset-restart-budget") => {
+            // Bounded body + deadline: an operator action
+            // is a small JSON attestation, never a stream.
+            let raw = match tokio::time::timeout(Duration::from_secs(5), body).await {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(HttpError::Limited { .. })) => {
+                    let b = problems::body("limit", None, None, &[], &[], request_id);
+                    return Some((Ok(problem_response(413, &b)), "(ops)".into(), "native"));
+                }
+                _ => {
+                    let b = problems::body("body", Some(400), None, &[], &[], request_id);
+                    return Some((Ok(problem_response(400, &b)), "(ops)".into(), "native"));
+                }
+            };
+            let parsed: Value = match serde_json::from_slice(&raw) {
+                Ok(v) => v,
+                Err(_) => {
+                    let b = problems::body("body", Some(400), None, &[], &[], request_id);
+                    return Some((Ok(problem_response(400, &b)), "(ops)".into(), "native"));
+                }
+            };
+            if path == "/ops/worker/reset-restart-budget" {
+                let idx = parsed
+                    .as_object()
+                    .filter(|o| o.len() == 1)
+                    .and_then(|o| o.get("workerIndex"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| usize::try_from(v).ok());
+                let Some(idx) = idx else {
+                    let b = problems::body("body", Some(400), None, &[], &[], request_id);
+                    return Some((Ok(problem_response(400, &b)), "(ops)".into(), "native"));
+                };
+                let reset = health.reset_restart_budget(idx, true);
+                crate::log_json_detached(serde_json::json!({
+                    "level": "warn",
+                    "event": "ops.worker.reset_restart_budget",
+                    "worker": idx,
+                    "reset": reset,
+                }));
+                let status = if reset { 200 } else { 404 };
+                return Some((
+                    Ok(operator_json(
+                        status,
+                        serde_json::json!({ "workerIndex": idx, "reset": reset }),
+                    )),
+                    "(ops)".into(),
+                    "native",
+                ));
+            }
+            let Some(proof) = parse_revalidation_proof(&parsed) else {
+                let b = problems::body("body", Some(400), None, &[], &[], request_id);
+                return Some((Ok(problem_response(400, &b)), "(ops)".into(), "native"));
+            };
+            let scope = proof.scope().as_str();
+            match health.revalidate_shared_integrity(proof, true) {
+                Ok(q_capabilities::RevalidationOutcome::Reopened {
+                    latch_duration_ms,
+                    admission_still_draining,
+                }) => {
+                    crate::log_json_detached(serde_json::json!({
+                        "level": "warn",
+                        "event": "ops.worker.revalidate",
+                        "scope": scope,
+                        "outcome": "reopened",
+                        "latchDurationMs": latch_duration_ms,
+                    }));
+                    return Some((
+                        Ok(operator_json(
+                            200,
+                            serde_json::json!({
+                                "outcome": "reopened",
+                                "scope": scope,
+                                "latchDurationMs": latch_duration_ms,
+                                "admissionStillDraining": admission_still_draining,
+                            }),
+                        )),
+                        "(ops)".into(),
+                        "native",
+                    ));
+                }
+                Ok(q_capabilities::RevalidationOutcome::PartiallyCleared { remaining }) => {
+                    crate::log_json_detached(serde_json::json!({
+                        "level": "warn",
+                        "event": "ops.worker.revalidate",
+                        "scope": scope,
+                        "outcome": "partially-cleared",
+                    }));
+                    return Some((
+                        Ok(operator_json(
+                            200,
+                            serde_json::json!({
+                                "outcome": "partially-cleared",
+                                "scope": scope,
+                                "remaining": remaining.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                            }),
+                        )),
+                        "(ops)".into(),
+                        "native",
+                    ));
+                }
+                Err(e) => {
+                    let reason = format!("{e:?}");
+                    crate::log_json_detached(serde_json::json!({
+                        "level": "warn",
+                        "event": "ops.worker.revalidate",
+                        "scope": scope,
+                        "outcome": "rejected",
+                        "reason": reason,
+                    }));
+                    return Some((
+                        Ok(operator_json(
+                            409,
+                            serde_json::json!({
+                                "outcome": "rejected",
+                                "scope": scope,
+                                "reason": reason,
+                            }),
+                        )),
+                        "(ops)".into(),
+                        "native",
+                    ));
+                }
+            }
+        }
+        _ => {
+            let b = problems::body("not-found", None, None, &[], &[], request_id);
+            return Some((Ok(problem_response(404, &b)), "(ops)".into(), "native"));
+        }
+    }
 }
 
 async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, String, &'static str) {
@@ -1968,165 +2207,22 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
         }
     }
 
-    // ---- operator surface (spec B5/P1-B): authenticated
-    // `/ops/worker/*`, reserved only when an operator token
-    // is configured; otherwise the paths fall through to
-    // normal routing like a disabled /metrics. No JS, no
-    // request slot. Every action is audit-logged without
-    // the token or proof body.
+    // Guard here so the body stream is only handed over on
+    // operator paths; operator_route re-checks the same gate
+    // (its disabled behavior is route-tested directly).
     if state.operator_token.is_some() && path.starts_with("/ops/worker/") {
-        if !operator_authorized(state, &headers) {
-            let body = problems::body(
-                "unauthorized",
-                Some(401),
-                Some("operator authorization required"),
-                &[],
-                &[],
-                &request_id,
-            );
-            return (Ok(problem_response(401, &body)), "(ops)".into(), "native");
-        }
-        match (method_str, path) {
-            ("GET", "/ops/worker/integrity") => {
-                let body = match state.health.integrity_latch() {
-                    Some(latch) => latch_json(&latch),
-                    None => serde_json::json!({ "latched": false }),
-                };
-                return (Ok(operator_json(200, body)), "(ops)".into(), "native");
-            }
-            ("POST", "/ops/worker/revalidate") | ("POST", "/ops/worker/reset-restart-budget") => {
-                // Bounded body + deadline: an operator action
-                // is a small JSON attestation, never a stream.
-                let raw = match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    collect_body_bounded(body, 16 * 1024),
-                )
-                .await
-                {
-                    Ok(Ok(bytes)) => bytes,
-                    Ok(Err(HttpError::Limited { .. })) => {
-                        let b = problems::body("limit", None, None, &[], &[], &request_id);
-                        return (Ok(problem_response(413, &b)), "(ops)".into(), "native");
-                    }
-                    _ => {
-                        let b = problems::body("body", Some(400), None, &[], &[], &request_id);
-                        return (Ok(problem_response(400, &b)), "(ops)".into(), "native");
-                    }
-                };
-                let parsed: Value = match serde_json::from_slice(&raw) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        let b = problems::body("body", Some(400), None, &[], &[], &request_id);
-                        return (Ok(problem_response(400, &b)), "(ops)".into(), "native");
-                    }
-                };
-                if path == "/ops/worker/reset-restart-budget" {
-                    let idx = parsed
-                        .as_object()
-                        .filter(|o| o.len() == 1)
-                        .and_then(|o| o.get("workerIndex"))
-                        .and_then(|v| v.as_u64())
-                        .and_then(|v| usize::try_from(v).ok());
-                    let Some(idx) = idx else {
-                        let b = problems::body("body", Some(400), None, &[], &[], &request_id);
-                        return (Ok(problem_response(400, &b)), "(ops)".into(), "native");
-                    };
-                    let reset = state.health.reset_restart_budget(idx, true);
-                    crate::log_json_detached(serde_json::json!({
-                        "level": "warn",
-                        "event": "ops.worker.reset_restart_budget",
-                        "worker": idx,
-                        "reset": reset,
-                    }));
-                    let status = if reset { 200 } else { 404 };
-                    return (
-                        Ok(operator_json(
-                            status,
-                            serde_json::json!({ "workerIndex": idx, "reset": reset }),
-                        )),
-                        "(ops)".into(),
-                        "native",
-                    );
-                }
-                let Some(proof) = parse_revalidation_proof(&parsed) else {
-                    let b = problems::body("body", Some(400), None, &[], &[], &request_id);
-                    return (Ok(problem_response(400, &b)), "(ops)".into(), "native");
-                };
-                let scope = proof.scope().as_str();
-                match state.health.revalidate_shared_integrity(proof, true) {
-                    Ok(q_capabilities::RevalidationOutcome::Reopened {
-                        latch_duration_ms,
-                        admission_still_draining,
-                    }) => {
-                        crate::log_json_detached(serde_json::json!({
-                            "level": "warn",
-                            "event": "ops.worker.revalidate",
-                            "scope": scope,
-                            "outcome": "reopened",
-                            "latchDurationMs": latch_duration_ms,
-                        }));
-                        return (
-                            Ok(operator_json(
-                                200,
-                                serde_json::json!({
-                                    "outcome": "reopened",
-                                    "scope": scope,
-                                    "latchDurationMs": latch_duration_ms,
-                                    "admissionStillDraining": admission_still_draining,
-                                }),
-                            )),
-                            "(ops)".into(),
-                            "native",
-                        );
-                    }
-                    Ok(q_capabilities::RevalidationOutcome::PartiallyCleared { remaining }) => {
-                        crate::log_json_detached(serde_json::json!({
-                            "level": "warn",
-                            "event": "ops.worker.revalidate",
-                            "scope": scope,
-                            "outcome": "partially-cleared",
-                        }));
-                        return (
-                            Ok(operator_json(
-                                200,
-                                serde_json::json!({
-                                    "outcome": "partially-cleared",
-                                    "scope": scope,
-                                    "remaining": remaining.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-                                }),
-                            )),
-                            "(ops)".into(),
-                            "native",
-                        );
-                    }
-                    Err(e) => {
-                        let reason = format!("{e:?}");
-                        crate::log_json_detached(serde_json::json!({
-                            "level": "warn",
-                            "event": "ops.worker.revalidate",
-                            "scope": scope,
-                            "outcome": "rejected",
-                            "reason": reason,
-                        }));
-                        return (
-                            Ok(operator_json(
-                                409,
-                                serde_json::json!({
-                                    "outcome": "rejected",
-                                    "scope": scope,
-                                    "reason": reason,
-                                }),
-                            )),
-                            "(ops)".into(),
-                            "native",
-                        );
-                    }
-                }
-            }
-            _ => {
-                let b = problems::body("not-found", None, None, &[], &[], &request_id);
-                return (Ok(problem_response(404, &b)), "(ops)".into(), "native");
-            }
+        if let Some(resp) = operator_route(
+            &state.health,
+            state.operator_token.as_deref(),
+            method_str,
+            path,
+            &headers,
+            &request_id,
+            collect_body_bounded(body, 16 * 1024),
+        )
+        .await
+        {
+            return resp;
         }
     }
 
@@ -4948,7 +5044,9 @@ mod operator_detector_tests {
     fn proof_parse_is_strict() {
         let good = serde_json::json!({
             "scope": "artifact-identity",
-            "coordinatorId": 7,
+            // Full-u64 id as decimal string (Dot P2): a JSON
+            // number would round through f64 tooling.
+            "coordinatorId": "18446744073709551614",
             "epoch": 3,
             "generationSet": [5, 0, 0, 0, 0],
             "artifactReverified": true,
@@ -4957,13 +5055,16 @@ mod operator_detector_tests {
         assert!(matches!(
             parse_revalidation_proof(&good),
             Some(q_capabilities::RevalidationProof::ArtifactIdentity {
-                coordinator_id: 7,
+                coordinator_id: 18446744073709551614,
                 latch_epoch: 3,
                 ..
             })
         ));
-        // Unknown field, mistyped bool, short generation set,
-        // unknown scope: all rejected whole.
+        // Numeric coordinatorId, unknown field, mistyped bool,
+        // short generation set, unknown scope: rejected whole.
+        let mut bad = good.clone();
+        bad["coordinatorId"] = serde_json::json!(7);
+        assert!(parse_revalidation_proof(&bad).is_none());
         let mut bad = good.clone();
         bad["extra"] = serde_json::json!(true);
         assert!(parse_revalidation_proof(&bad).is_none());
@@ -5023,6 +5124,187 @@ mod operator_detector_tests {
             health.admit(1, &q_capabilities::DrainGate::new()),
             Err(q_capabilities::AdmissionRejection::SharedIntegrity)
         ));
+        engine.shutdown();
+    }
+
+    /// Body future that records whether the route polled it:
+    /// unauthorized/disabled calls must never read the body.
+    struct PollCounter {
+        polls: Arc<AtomicU64>,
+        bytes: Vec<u8>,
+    }
+    impl std::future::Future for PollCounter {
+        type Output = Result<hyper::body::Bytes, HttpError>;
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            std::task::Poll::Ready(Ok(hyper::body::Bytes::from(self.bytes.clone())))
+        }
+    }
+
+    fn bearer(token: &str) -> hyper::HeaderMap {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            hyper::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    /// Route-level authorization/dispatch boundary (Dot P3)
+    /// plus the P1 repair gate: missing/wrong credentials get
+    /// 401 with zero mutation and an unpolled body, unset
+    /// token disables the surface entirely, authorized calls
+    /// dispatch — and an authorized artifact revalidation
+    /// over a still-mismatched current generation is rejected
+    /// 409 with the latch standing.
+    #[tokio::test]
+    async fn operator_route_auth_boundary_and_repair_gate() {
+        let mut engine = QuickJsEngine::spawn(
+            q_engine_quickjs::QuickJsConfig::default(),
+            tokio::runtime::Handle::current(),
+            Arc::new(q_engine_quickjs::IdentityMapper),
+        );
+        let bundle = "__velquRegister(\"test.ok\", () => ({ ok: true }));";
+        engine
+            .load(
+                bundle,
+                None,
+                q_engine::EngineLoadPlan::Legacy {
+                    expected_handlers: std::collections::BTreeMap::from([(
+                        "test.ok".to_string(),
+                        String::new(),
+                    )]),
+                },
+            )
+            .expect("load bundle");
+        let health = MultiEngineHealth::new(vec![engine.health()], 4);
+        let ownership = q_capabilities::InvocationOwnership::with_workers(1, 16);
+        // Latch artifact-identity: current generation reports
+        // the real bundle fingerprint, frozen expectation is
+        // something else — repair is NOT verified.
+        let latch = health
+            .detect_artifact_identity_mismatch("deadbeefdeadbeef", &ownership)
+            .expect("mismatch latches");
+        let token = "t".repeat(32);
+        let proof_body = serde_json::json!({
+            "scope": "artifact-identity",
+            "coordinatorId": latch.coordinator_id.to_string(),
+            "epoch": latch.epoch,
+            "generationSet": latch.generation_set(),
+            "artifactReverified": true,
+            "generationsReplacedSelfChecked": true,
+        })
+        .to_string()
+        .into_bytes();
+
+        // Disabled when unset: fall through, body unpolled.
+        let polls = Arc::new(AtomicU64::new(0));
+        let resp = operator_route(
+            &health,
+            None,
+            "POST",
+            "/ops/worker/revalidate",
+            &bearer(&token),
+            "req-disabled",
+            PollCounter {
+                polls: Arc::clone(&polls),
+                bytes: proof_body.clone(),
+            },
+        )
+        .await;
+        assert!(resp.is_none(), "unset token = no operator surface");
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+        // Missing and wrong credentials: 401, no mutation,
+        // body never read.
+        for headers in [hyper::HeaderMap::new(), bearer(&"x".repeat(32))] {
+            let polls = Arc::new(AtomicU64::new(0));
+            let (result, _, _) = operator_route(
+                &health,
+                Some(&token),
+                "POST",
+                "/ops/worker/revalidate",
+                &headers,
+                "req-unauth",
+                PollCounter {
+                    polls: Arc::clone(&polls),
+                    bytes: proof_body.clone(),
+                },
+            )
+            .await
+            .expect("operator surface exists");
+            assert_eq!(result.expect("response").status, 401);
+            assert_eq!(polls.load(Ordering::SeqCst), 0, "body unpolled");
+            assert!(health.integrity_latch().is_some(), "no mutation");
+        }
+
+        // Authorized integrity snapshot: coordinatorId is a
+        // decimal string carrying the full u64.
+        let (result, _, _) = operator_route(
+            &health,
+            Some(&token),
+            "GET",
+            "/ops/worker/integrity",
+            &bearer(&token),
+            "req-integrity",
+            PollCounter {
+                polls: Arc::new(AtomicU64::new(0)),
+                bytes: Vec::new(),
+            },
+        )
+        .await
+        .expect("operator surface exists");
+        let resp = result.expect("response");
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["latched"], true);
+        assert_eq!(
+            body["coordinatorId"],
+            Value::String(latch.coordinator_id.to_string())
+        );
+
+        // Authorized revalidation over the still-mismatched
+        // generation: 409 RepairNotVerified, latch stands
+        // (Dot P1 — attestation never overrides live evidence).
+        let (result, _, _) = operator_route(
+            &health,
+            Some(&token),
+            "POST",
+            "/ops/worker/revalidate",
+            &bearer(&token),
+            "req-revalidate",
+            PollCounter {
+                polls: Arc::new(AtomicU64::new(0)),
+                bytes: proof_body,
+            },
+        )
+        .await
+        .expect("operator surface exists");
+        let resp = result.expect("response");
+        assert_eq!(resp.status, 409);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["reason"], "RepairNotVerified");
+        assert!(health.integrity_latch().is_some(), "latch stands");
+
+        // Authorized dispatch success on the other action.
+        let (result, _, _) = operator_route(
+            &health,
+            Some(&token),
+            "POST",
+            "/ops/worker/reset-restart-budget",
+            &bearer(&token),
+            "req-reset",
+            PollCounter {
+                polls: Arc::new(AtomicU64::new(0)),
+                bytes: br#"{"workerIndex":0}"#.to_vec(),
+            },
+        )
+        .await
+        .expect("operator surface exists");
+        assert_eq!(result.expect("response").status, 200);
         engine.shutdown();
     }
 }

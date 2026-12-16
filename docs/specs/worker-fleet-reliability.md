@@ -434,7 +434,18 @@ surface is authenticated `/ops/worker/*` (integrity snapshot,
 scope-matched revalidation, restart-budget reset), existing
 only when `VELQU_OPERATOR_TOKEN` (env-only secret, >=32 chars)
 is set — no unauthenticated surface, actions audit-logged
-without the token. Registry/ownership/host/unknown detectors
+without the token. Artifact-identity revalidation verifies
+current runtime evidence before honoring attestation: every
+current generation must report the frozen fingerprint loaded,
+else the attempt is rejected `RepairNotVerified` with the
+latch standing (a still-Ready mismatched generation is not
+repaired by the replacement driver, which only rebuilds
+quarantined slots; recovery is generation replacement +
+self-check or restart). Coordinator identity mixes a
+per-process incarnation nonce, so proof bound to a snapshot
+from before a restart is stale in the new process; the id
+spans the full u64 range and travels in JSON as a decimal
+string, never a number. Registry/ownership/host/unknown detectors
 do not exist yet; no production-readiness claim follows.
 
 Physical resource accounting (R2), tracked separately per generation:
