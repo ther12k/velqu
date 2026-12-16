@@ -416,6 +416,15 @@ impl HealthInner {
     }
 }
 
+/// Repair baseline for one artifact-identity incident
+/// (Dot P2): slot generations at latch time, bound to the
+/// incident's cause generation so a later same-scope incident
+/// resets the required transition.
+struct ArtifactIncidentBaseline {
+    cause_generation: u64,
+    generations: Vec<u64>,
+}
+
 pub struct MultiEngineHealth {
     /// Phase 4: health handles are replaceable per slot — a
     /// completed replacement installs the fresh generation's
@@ -431,6 +440,18 @@ pub struct MultiEngineHealth {
     /// current generations against it (Dot P1) and fails closed
     /// while it is unset.
     expected_artifact_fingerprint: std::sync::OnceLock<String>,
+    /// Incident-bound repair baseline (Dot P2): the current
+    /// generation of every slot captured when the latest
+    /// artifact-identity incident latched, keyed by that
+    /// incident's cause generation. Artifact revalidation
+    /// requires every slot's generation to have advanced past
+    /// this baseline (replaced + self-checked after the
+    /// incident) — fingerprint equality of the retained set
+    /// alone never proves repair, e.g. when the latch came
+    /// from a replacement self-check mismatch that was never
+    /// installed. Absent baseline (latch minted outside this
+    /// surface) fails closed: restart-only.
+    artifact_incident_baseline: Mutex<Option<ArtifactIncidentBaseline>>,
     /// Packet 2 Phase 2: atomic admission coordinator (eligible-set
     /// selection + physical ledger + typed rejection). Engines
     /// reaching this aggregator are initialized, so workers start
@@ -510,6 +531,7 @@ impl MultiEngineHealth {
                 discarded: Vec::new(),
             }),
             expected_artifact_fingerprint: std::sync::OnceLock::new(),
+            artifact_incident_baseline: Mutex::new(None),
             coordinator,
         }
     }
@@ -927,7 +949,22 @@ impl MultiEngineHealth {
         // delayed arm) and the cancel queues behind fresh work,
         // leaving a tainted continuation free to enter a
         // synchronous loop nothing can reach.
-        self.coordinator.latch_shared_integrity_with_sweep(
+        // Incident-bound repair baseline (Dot P2): capture
+        // every slot's generation BEFORE the latch linearizes,
+        // so artifact revalidation can require a post-incident
+        // generation transition on every slot. A replacement
+        // installed concurrently was self-checked against the
+        // frozen fingerprint before install, so counting its
+        // transition is sound; a retained generation that
+        // merely reports the right fingerprint is not repair.
+        let baseline_generations = (cause == q_capabilities::IntegrityCauseScope::ArtifactIdentity)
+            .then(|| {
+                self.workers_snapshot_generation()
+                    .iter()
+                    .map(|(generation, _)| *generation)
+                    .collect::<Vec<_>>()
+            });
+        let snapshot = self.coordinator.latch_shared_integrity_with_sweep(
             cause,
             evidence,
             |snapshot, in_flight| {
@@ -946,7 +983,26 @@ impl MultiEngineHealth {
                     ownership.claim_cancel_as_and_publish(owner, || self.cancel_owner(owner));
                 }
             },
-        )
+        );
+        if let Some(generations) = baseline_generations {
+            // Bind to THIS incident's cause generation: a
+            // later same-scope latch mints a fresh generation
+            // and replaces the baseline, so transitions that
+            // repaired an earlier incident never satisfy a
+            // newer one.
+            let cause_generation = snapshot
+                .cause_generations
+                .iter()
+                .find(|c| c.scope == q_capabilities::IntegrityCauseScope::ArtifactIdentity)
+                .map(|c| c.generation);
+            if let Some(cause_generation) = cause_generation {
+                *self.artifact_incident_baseline.lock().unwrap() = Some(ArtifactIncidentBaseline {
+                    cause_generation,
+                    generations,
+                });
+            }
+        }
+        snapshot
     }
 
     pub fn integrity_latch(&self) -> Option<q_capabilities::IntegrityLatchSnapshot> {
@@ -972,19 +1028,30 @@ impl MultiEngineHealth {
     ///
     /// Artifact-identity scope additionally verifies CURRENT
     /// runtime evidence before forwarding attestation (Dot
-    /// P1): every current generation must report the frozen
-    /// fingerprint loaded. A still-Ready mismatched generation
-    /// is not repaired by the replacement driver (it only
-    /// rebuilds quarantined slots), so attestation alone must
-    /// never reopen over it — the operator gets
+    /// P1+P2): every current generation must report the frozen
+    /// fingerprint loaded AND every slot's generation must
+    /// have advanced past the incident-bound baseline captured
+    /// at latch time — i.e. replaced + self-checked after
+    /// THIS incident, per spec B5. Fingerprint equality of the
+    /// retained set is not repair: the latch may have come
+    /// from a replacement self-check mismatch that was never
+    /// installed, leaving a matching retained set that was
+    /// never replaced for this incident. A still-Ready
+    /// mismatched generation is likewise not repaired by the
+    /// replacement driver (it only rebuilds quarantined
+    /// slots). Either way the operator gets
     /// `RepairNotVerified` and the latch stands until every
-    /// generation is replaced + self-checked (or restart).
-    /// The check-then-clear window is safe: a current
-    /// generation's loaded fingerprint is immutable after load,
-    /// and the only install path (replacement) self-checks
-    /// identity against the same frozen fingerprint before
-    /// installing — no concurrent install can introduce a
-    /// mismatched current generation behind the check.
+    /// generation is replaced + self-checked, or restart —
+    /// restart-only where no in-process repair path exists.
+    /// The check-then-clear window is safe: generations only
+    /// advance, a current generation's loaded fingerprint is
+    /// immutable after load, and the only install path
+    /// (replacement) self-checks identity against the same
+    /// frozen fingerprint before installing — no concurrent
+    /// install can introduce a mismatched or unreplaced
+    /// current generation behind the check. A concurrent new
+    /// artifact incident mints a fresh epoch/cause generation,
+    /// so the coordinator rejects the now-stale proof.
     pub fn revalidate_shared_integrity(
         &self,
         proof: q_capabilities::RevalidationProof,
@@ -992,28 +1059,57 @@ impl MultiEngineHealth {
     ) -> Result<q_capabilities::RevalidationOutcome, q_capabilities::RevalidationError> {
         if proof.scope() == q_capabilities::IntegrityCauseScope::ArtifactIdentity
             && operator_authorized
-            && self.integrity_latch().is_some_and(|latch| {
+        {
+            if let Some(latch) = self.integrity_latch().filter(|latch| {
                 latch
                     .causes
                     .contains(&q_capabilities::IntegrityCauseScope::ArtifactIdentity)
-            })
-        {
-            let verified = self
-                .expected_artifact_fingerprint
-                .get()
-                .is_some_and(|expected| {
-                    let current = self.workers_snapshot();
-                    !current.is_empty()
-                        && current
-                            .iter()
-                            .all(|w| w.loaded_fingerprint().as_deref() == Some(expected.as_str()))
-                });
-            if !verified {
-                return Err(q_capabilities::RevalidationError::RepairNotVerified);
+            }) {
+                let incident_generation = latch
+                    .cause_generations
+                    .iter()
+                    .find(|c| c.scope == q_capabilities::IntegrityCauseScope::ArtifactIdentity)
+                    .map(|c| c.generation);
+                let verified = self
+                    .expected_artifact_fingerprint
+                    .get()
+                    .is_some_and(|expected| {
+                        let baseline = self.artifact_incident_baseline.lock().unwrap();
+                        let Some(baseline) = baseline
+                            .as_ref()
+                            .filter(|b| Some(b.cause_generation) == incident_generation)
+                        else {
+                            // No incident-bound baseline (latch
+                            // minted outside this surface):
+                            // fail closed, restart-only.
+                            return false;
+                        };
+                        let current = self.workers_snapshot_generation();
+                        !current.is_empty()
+                            && current.len() == baseline.generations.len()
+                            && current.iter().zip(&baseline.generations).all(
+                                |((generation, w), baseline_generation)| {
+                                    generation > baseline_generation
+                                        && w.loaded_fingerprint().as_deref()
+                                            == Some(expected.as_str())
+                                },
+                            )
+                    });
+                if !verified {
+                    return Err(q_capabilities::RevalidationError::RepairNotVerified);
+                }
             }
         }
-        self.coordinator
-            .revalidate_shared_integrity(proof, operator_authorized)
+        let outcome = self
+            .coordinator
+            .revalidate_shared_integrity(proof, operator_authorized);
+        if outcome.is_ok() && proof.scope() == q_capabilities::IntegrityCauseScope::ArtifactIdentity
+        {
+            // The artifact cause cleared; its baseline is
+            // spent. A future incident captures a fresh one.
+            *self.artifact_incident_baseline.lock().unwrap() = None;
+        }
+        outcome
     }
 
     /// Operator reset of one slot's restart budget (spec
@@ -1765,6 +1861,138 @@ fn latch_json(latch: &q_capabilities::IntegrityLatchSnapshot) -> serde_json::Val
     })
 }
 
+/// Operator body JSON with duplicate-field rejection
+/// (Dot P3): deserializing straight to `Value` collapses
+/// duplicate object keys (last wins) before strict field
+/// validation ever sees them, so `{"workerIndex":0,
+/// "workerIndex":1}` would pass as a single-index shape.
+/// This visitor rejects a duplicate key at ANY object level
+/// during decode; ambiguous operator input mutates nothing.
+struct StrictJsonValue(Value);
+
+impl<'de> serde::Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON without duplicate object fields")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(
+                    serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number),
+                ))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(Value::String(v.to_string())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(Value::String(v)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                use serde::Deserialize as _;
+                StrictJsonValue::deserialize(deserializer)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<StrictJsonValue>()? {
+                    items.push(item.0);
+                }
+                Ok(StrictJsonValue(Value::Array(items)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut obj = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if obj.contains_key(&key) {
+                        return Err(<A::Error as serde::de::Error>::custom(format!(
+                            "duplicate JSON field {key:?}"
+                        )));
+                    }
+                    let value = map.next_value::<StrictJsonValue>()?;
+                    obj.insert(key, value.0);
+                }
+                Ok(StrictJsonValue(Value::Object(obj)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+fn parse_operator_body(raw: &[u8]) -> Option<Value> {
+    use serde::Deserialize as _;
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    let value = StrictJsonValue::deserialize(&mut de).ok()?;
+    // Trailing garbage after the value is malformed input,
+    // exactly as `serde_json::from_slice` treated it.
+    de.end().ok()?;
+    Some(value.0)
+}
+
 /// Strict field extraction for operator proof bodies: every
 /// field must be present with the exact type, and no unknown
 /// field may ride along — an attestation with extra or
@@ -1920,9 +2148,11 @@ async fn operator_route(
                     return Some((Ok(problem_response(400, &b)), "(ops)".into(), "native"));
                 }
             };
-            let parsed: Value = match serde_json::from_slice(&raw) {
-                Ok(v) => v,
-                Err(_) => {
+            // Duplicate fields reject at decode (Dot P3),
+            // before strict shape validation or any mutation.
+            let parsed: Value = match parse_operator_body(&raw) {
+                Some(v) => v,
+                None => {
                     let b = problems::body("body", Some(400), None, &[], &[], request_id);
                     return Some((Ok(problem_response(400, &b)), "(ops)".into(), "native"));
                 }
@@ -2209,9 +2439,13 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
 
     // Guard here so the body stream is only handed over on
     // operator paths; operator_route re-checks the same gate
-    // (its disabled behavior is route-tested directly).
+    // (its disabled behavior is route-tested directly). This
+    // branch returns unconditionally (Dot P1): mutually
+    // exclusive routing must be encoded in ownership — the
+    // body moves into the operator collector here, so no
+    // fall-through path may use it again below.
     if state.operator_token.is_some() && path.starts_with("/ops/worker/") {
-        if let Some(resp) = operator_route(
+        return operator_route(
             &state.health,
             state.operator_token.as_deref(),
             method_str,
@@ -2221,9 +2455,7 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
             collect_body_bounded(body, 16 * 1024),
         )
         .await
-        {
-            return resp;
-        }
+        .expect("operator token set and /ops/worker/ path: route always responds");
     }
 
     // ---- native routing BEFORE any JavaScript (RUN-002) — M24-002-B: the
@@ -5306,5 +5538,113 @@ mod operator_detector_tests {
         .expect("operator surface exists");
         assert_eq!(result.expect("response").status, 200);
         engine.shutdown();
+    }
+
+    /// Dot P2: fingerprint equality of the retained set is
+    /// not repair. Latch artifact-identity while the retained
+    /// generation already reports the frozen fingerprint (the
+    /// replacement-self-check-mismatch incident: the bad
+    /// replacement was never installed) — revalidation must
+    /// still refuse until the slot's generation advances past
+    /// the incident baseline, then reopen.
+    #[tokio::test]
+    async fn artifact_revalidation_requires_post_incident_generation_transition() {
+        let bundle = "__velquRegister(\"test.ok\", () => ({ ok: true }));";
+        let load = |engine: &mut QuickJsEngine| {
+            engine
+                .load(
+                    bundle,
+                    None,
+                    q_engine::EngineLoadPlan::Legacy {
+                        expected_handlers: std::collections::BTreeMap::from([(
+                            "test.ok".to_string(),
+                            String::new(),
+                        )]),
+                    },
+                )
+                .expect("load bundle");
+        };
+        let mut engine = QuickJsEngine::spawn(
+            q_engine_quickjs::QuickJsConfig::default(),
+            tokio::runtime::Handle::current(),
+            Arc::new(q_engine_quickjs::IdentityMapper),
+        );
+        load(&mut engine);
+        let health = MultiEngineHealth::new(vec![engine.health()], 4);
+        let ownership = q_capabilities::InvocationOwnership::with_workers(1, 16);
+        let expected = q_engine_quickjs::artifact_fingerprint(bundle, None);
+        health.set_expected_artifact_fingerprint(&expected);
+        // Incident latches while retained generation 0 already
+        // matches the frozen fingerprint.
+        let latch = health.latch_shared_integrity(
+            q_capabilities::IntegrityCauseScope::ArtifactIdentity,
+            "replacement self-check artifact mismatch (never installed)",
+            &ownership,
+        );
+        let proof = q_capabilities::RevalidationProof::ArtifactIdentity {
+            coordinator_id: latch.coordinator_id,
+            latch_epoch: latch.epoch,
+            generation_set: latch.generation_set(),
+            artifact_reverified: true,
+            generations_replaced_self_checked: true,
+        };
+        assert_eq!(
+            health.revalidate_shared_integrity(proof, true),
+            Err(q_capabilities::RevalidationError::RepairNotVerified),
+            "retained matching generation was not replaced for this incident"
+        );
+        assert!(health.integrity_latch().is_some(), "latch stands");
+
+        // Replace the generation (fresh engine, same frozen
+        // artifact, self-checked identity via fingerprint):
+        // now the transition past the baseline verifies.
+        let mut fresh = QuickJsEngine::spawn(
+            q_engine_quickjs::QuickJsConfig::default(),
+            tokio::runtime::Handle::current(),
+            Arc::new(q_engine_quickjs::IdentityMapper),
+        );
+        load(&mut fresh);
+        health.install_replacement_health(0, 1, fresh.health());
+        let outcome = health
+            .revalidate_shared_integrity(proof, true)
+            .expect("post-incident replacement reopens");
+        assert!(matches!(
+            outcome,
+            q_capabilities::RevalidationOutcome::Reopened { .. }
+        ));
+        assert!(health.integrity_latch().is_none());
+        fresh.shutdown();
+        engine.shutdown();
+    }
+
+    /// Dot P3: duplicate JSON fields reject at decode —
+    /// ambiguous operator input mutates nothing.
+    #[tokio::test]
+    async fn operator_body_duplicate_fields_rejected_no_mutation() {
+        assert!(parse_operator_body(br#"{"workerIndex":0,"workerIndex":1}"#).is_none());
+        assert!(parse_operator_body(br#"{"a":{"x":1,"x":2}}"#).is_none());
+        assert!(parse_operator_body(br#"{"workerIndex":0} trailing"#).is_none());
+        assert!(parse_operator_body(br#"{"workerIndex":0}"#).is_some());
+
+        let health = MultiEngineHealth::new(Vec::new(), 4);
+        let token = "t".repeat(32);
+        // Collapsed last-wins would read workerIndex 0 and
+        // answer 404 (no such slot reset); strict decode
+        // answers 400 before any dispatch/mutation.
+        let (result, _, _) = operator_route(
+            &health,
+            Some(&token),
+            "POST",
+            "/ops/worker/reset-restart-budget",
+            &bearer(&token),
+            "req-duplicate",
+            PollCounter {
+                polls: Arc::new(AtomicU64::new(0)),
+                bytes: br#"{"workerIndex":9,"workerIndex":0}"#.to_vec(),
+            },
+        )
+        .await
+        .expect("operator surface exists");
+        assert_eq!(result.expect("response").status, 400);
     }
 }

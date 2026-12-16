@@ -92,8 +92,13 @@ boundary as defense in depth.
   cannot reopen in-process. Artifact-identity proof is also
   rejected `409` (`RepairNotVerified`) while any current
   generation still reports a loaded fingerprint other than the
-  frozen pack — attestation never overrides live evidence;
+  frozen pack, or has not been replaced (generation advanced
+  past the incident baseline captured at latch time) since
+  the incident — fingerprint equality of the retained set is
+  not repair, and attestation never overrides live evidence;
   replace every generation (self-checked) or restart first.
+  Duplicate JSON fields in operator bodies are rejected `400`
+  at decode, before any mutation.
   A set-but-malformed `VELQU_OPERATOR_TOKEN` (including invalid
   Unicode) rejects startup; only a truly unset variable
   disables the surface.

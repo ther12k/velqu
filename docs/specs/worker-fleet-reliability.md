@@ -436,12 +436,20 @@ only when `VELQU_OPERATOR_TOKEN` (env-only secret, >=32 chars)
 is set — no unauthenticated surface, actions audit-logged
 without the token. Artifact-identity revalidation verifies
 current runtime evidence before honoring attestation: every
-current generation must report the frozen fingerprint loaded,
-else the attempt is rejected `RepairNotVerified` with the
-latch standing (a still-Ready mismatched generation is not
-repaired by the replacement driver, which only rebuilds
+current generation must report the frozen fingerprint loaded
+AND every slot's generation must have advanced past the
+incident-bound baseline captured at latch time (replaced +
+self-checked after that incident; a later same-scope incident
+resets the baseline), else the attempt is rejected
+`RepairNotVerified` with the latch standing. Fingerprint
+equality of the retained set alone is not repair — the latch
+may come from a replacement self-check mismatch that was
+never installed — and a still-Ready mismatched generation is
+not repaired by the replacement driver, which only rebuilds
 quarantined slots; recovery is generation replacement +
-self-check or restart). Coordinator identity mixes a
+self-check or restart (restart-only where no in-process
+repair path exists). Operator bodies reject duplicate JSON
+fields at decode, before strict shape validation or mutation. Coordinator identity mixes a
 per-process incarnation nonce, so proof bound to a snapshot
 from before a restart is stale in the new process; the id
 spans the full u64 range and travels in JSON as a decimal
