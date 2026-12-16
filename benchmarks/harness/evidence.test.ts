@@ -1,12 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   appendEntry,
+  appendManifestEntry,
+  artifactDigestOf,
   currentEntries,
+  readCheckpoint,
+  readManifestChain,
   sha256Hex,
   validateChain,
+  verifyEntryArtifacts,
+  writeCheckpoint,
   writeFileAtomic,
   type EvidenceEntryInput,
 } from "./evidence";
@@ -55,27 +61,136 @@ describe("evidence manifest chain", () => {
     expect(readFileSync(path, "utf8")).toBe('{"v":2}');
     expect(readdirSync(dir)).toEqual(["summary.json"]);
   });
+
+  test("persisted manifest binds actual artifact bytes; anchored tip rejects truncation", () => {
+    const dir = mkdtempSync(join(tmpdir(), "velqu-manifest-"));
+    const rawData = '{"row":1}\n{"row":2}\n';
+    const summaryData = '{"completedCells":2}';
+    writeFileSync(join(dir, "run.jsonl"), rawData);
+    writeFileSync(join(dir, "summary.json"), summaryData);
+    const manifestPath = join(dir, "evidence-manifest.json");
+    const e1 = appendManifestEntry(
+      manifestPath,
+      input({
+        label: "run:fixture",
+        artifacts: [artifactDigestOf("run.jsonl", readFileSync(join(dir, "run.jsonl")))],
+      }),
+    );
+    const e2 = appendManifestEntry(
+      manifestPath,
+      input({
+        label: "run:fixture",
+        supersedes: e1.entryDigest,
+        capturedAt: "2026-12-16T01:00:00.000Z",
+        artifacts: [
+          artifactDigestOf("run.jsonl", readFileSync(join(dir, "run.jsonl"))),
+          artifactDigestOf("summary.json", readFileSync(join(dir, "summary.json"))),
+        ],
+      }),
+    );
+    const chain = readManifestChain(manifestPath);
+    expect(chain.map((e) => e.entryDigest)).toEqual([e1.entryDigest, e2.entryDigest]);
+    // Digest equality against the actual emitted bytes, not invented metadata.
+    verifyEntryArtifacts(e2, dir);
+    expect(e2.artifacts.find((a) => a.path === "run.jsonl")?.sha256).toBe(sha256Hex(rawData));
+    // Anchored tip: full chain passes, truncated chain fails completeness.
+    validateChain(chain, e2.entryDigest);
+    expect(() => validateChain(chain.slice(0, 1), e2.entryDigest)).toThrow(/anchored tip/);
+    // Tampered artifact bytes fail closed.
+    writeFileSync(join(dir, "run.jsonl"), '{"row":1}\n{"row":3}\n');
+    expect(() => verifyEntryArtifacts(e2, dir)).toThrow(/digest mismatch/);
+    // Truncated manifest file (tip not updated) is rejected on read.
+    const doc = JSON.parse(readFileSync(manifestPath, "utf8"));
+    writeFileSync(manifestPath, JSON.stringify({ ...doc, entries: doc.entries.slice(0, 1) }));
+    expect(() => readManifestChain(manifestPath)).toThrow(/tip does not match/);
+  });
+
+  test("checkpoint interruption between raw and summary keeps previous coherent pair", () => {
+    const dir = mkdtempSync(join(tmpdir(), "velqu-checkpoint-"));
+    const summaryPath = join(dir, "summary.json");
+    const gen = (rows: number) => {
+      const rawData = Array.from({ length: rows }, (_, i) => `{"row":${i + 1}}`).join("\n") + "\n";
+      const file = `run.${sha256Hex(rawData).slice(0, 16)}.jsonl`;
+      return { rawData, rawPath: join(dir, file), rawRelativePath: file };
+    };
+    const g1 = gen(1);
+    writeCheckpoint({ summaryPath, ...g1, summary: { completedCells: 1 } });
+    expect(readCheckpoint(summaryPath, dir)).toMatchObject({ completedCells: 1, raw: g1.rawRelativePath });
+
+    // Crash after the generation-2 raw write, before the summary commit:
+    // the visible checkpoint is still generation 1, digest-verified.
+    const g2 = gen(2);
+    expect(() =>
+      writeCheckpoint({
+        summaryPath,
+        ...g2,
+        summary: { completedCells: 2 },
+        afterRawWrite: () => {
+          throw new Error("simulated stop between writes");
+        },
+      }),
+    ).toThrow(/simulated stop/);
+    expect(existsSync(g2.rawPath)).toBe(true); // orphan generation, inert
+    const afterCrash = readCheckpoint(summaryPath, dir);
+    expect(afterCrash.completedCells).toBe(1);
+    expect(afterCrash.rawSha256).toBe(sha256Hex(g1.rawData));
+
+    // Successful commit moves the pointer; reader verifies generation 2.
+    writeCheckpoint({ summaryPath, ...g2, summary: { completedCells: 2 } });
+    expect(readCheckpoint(summaryPath, dir)).toMatchObject({ completedCells: 2, raw: g2.rawRelativePath });
+    // Raw drift under a committed summary fails closed.
+    writeFileSync(g2.rawPath, '{"row":99}\n');
+    expect(() => readCheckpoint(summaryPath, dir)).toThrow(/digest mismatch/);
+  });
 });
 
 describe("ui e2e contract", () => {
   const cfg = { mode: "cold" as const, settleQuietMs: 500, navigationTimeoutMs: 10_000, repetitions: 3 };
   test("cold/warm accounting, median over successes only", () => {
     const s = summarizeUiE2e(cfg, [
-      { category: "success", navToSettleMs: 900, navToFcpMs: 300 },
-      { category: "settleTimeout", navToSettleMs: null, navToFcpMs: null },
-      { category: "success", navToSettleMs: 1100, navToFcpMs: 400 },
+      { mode: "cold", category: "success", navToSettleMs: 900, navToFcpMs: 300 },
+      { mode: "cold", category: "settleTimeout", navToSettleMs: null, navToFcpMs: null },
+      { mode: "cold", category: "success", navToSettleMs: 1100, navToFcpMs: 400 },
     ]);
     expect(s.started).toBe(3);
     expect(s.terminal.success).toBe(2);
     expect(s.medianNavToSettleMs).toBe(1000);
   });
   test("rejects pooled/short runs and deadline-violating success", () => {
-    expect(() => summarizeUiE2e(cfg, [{ category: "success", navToSettleMs: 1, navToFcpMs: null }])).toThrow(
-      /expected 3/,
-    );
     expect(() =>
-      summarizeUiE2e({ ...cfg, repetitions: 1 }, [{ category: "success", navToSettleMs: 99_000, navToFcpMs: null }]),
+      summarizeUiE2e(cfg, [{ mode: "cold", category: "success", navToSettleMs: 900, navToFcpMs: null }]),
+    ).toThrow(/expected 3/);
+    expect(() =>
+      summarizeUiE2e({ ...cfg, repetitions: 1 }, [
+        { mode: "cold", category: "success", navToSettleMs: 99_000, navToFcpMs: null },
+      ]),
     ).toThrow(/settleTimeout/);
+  });
+  test("rejects mixed cold/warm group of the correct length", () => {
+    expect(() =>
+      summarizeUiE2e(cfg, [
+        { mode: "cold", category: "success", navToSettleMs: 900, navToFcpMs: 300 },
+        { mode: "warm", category: "success", navToSettleMs: 900, navToFcpMs: 300 },
+        { mode: "cold", category: "success", navToSettleMs: 900, navToFcpMs: 300 },
+      ]),
+    ).toThrow(/never pooled/);
+  });
+  test("rejects settle faster than the quiet window and FCP after settle", () => {
+    expect(() =>
+      summarizeUiE2e({ ...cfg, repetitions: 1 }, [
+        { mode: "cold", category: "success", navToSettleMs: cfg.settleQuietMs - 1, navToFcpMs: null },
+      ]),
+    ).toThrow(/quiet window/);
+    expect(() =>
+      summarizeUiE2e({ ...cfg, repetitions: 1 }, [
+        { mode: "cold", category: "success", navToSettleMs: 900, navToFcpMs: 950 },
+      ]),
+    ).toThrow(/after settle/);
+    // Exactly one quiet window is the fastest possible settle: accepted.
+    const s = summarizeUiE2e({ ...cfg, repetitions: 1 }, [
+      { mode: "cold", category: "success", navToSettleMs: cfg.settleQuietMs, navToFcpMs: null },
+    ]);
+    expect(s.medianNavToSettleMs).toBe(cfg.settleQuietMs);
   });
 });
 

@@ -9,7 +9,14 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, } from "node:fs";
 import { availableParallelism, cpus, hostname, release, type as osType, version as osVersion } from "node:os";
-import { writeFileAtomic } from "./evidence";
+import {
+  appendManifestEntry,
+  artifactDigestOf,
+  canonicalJson,
+  readManifestChain,
+  sha256Hex,
+  writeCheckpoint,
+} from "./evidence";
 import { measureWarmLoad, WARM_METHODOLOGY_VERSION, type WarmMeasureResult } from "./warm-measure";
 import { runCellsUntilTeardownFailure, terminateProcess, type TeardownResult } from "./warm-process";
 import { WARM_ROUTES, type WarmRoute } from "./warm-routes";
@@ -301,12 +308,28 @@ async function main() {
   let stoppedEarly = false;
   let stopReason: string | null = null;
 
-  const rawPath = `${outDir}/${runId}.jsonl`;
-  const rawRelative = `benchmarks/raw/warm/${runId}.jsonl`;
+  const summaryPath = `${outDir}/summary.json`;
+  const summaryRelative = "benchmarks/raw/warm/summary.json";
+  const manifestPath = `${outDir}/evidence-manifest.json`;
+  const manifestRelative = "benchmarks/raw/warm/evidence-manifest.json";
+  // Evidence identity needs both revisions; without them the run is still
+  // recorded, but no manifest entry is invented for it (see finalize).
+  const manifestIdentityAvailable = Boolean(revision.candidateRevision && revision.harnessRevision);
+  let lastRawPath = "";
+  let lastRawRelative = "";
   // Persist after every cell so partial evidence (including a failed
-  // teardown row) is on disk before the run stops or crashes.
+  // teardown row) is on disk before the run stops or crashes. Each persist
+  // is one coherent checkpoint: the raw JSONL goes to an immutable
+  // content-addressed generation file, then summary.json is atomically
+  // replaced as the single commit pointer binding that generation's
+  // SHA-256/bytes. An interruption between the writes leaves the previous
+  // summary describing the previous raw generation — never a stale summary
+  // over newer raw rows.
   const persist = () => {
-    writeFileAtomic(rawPath, results.map((row) => JSON.stringify(row)).join("\n") + (results.length ? "\n" : ""));
+    const rawData = results.map((row) => JSON.stringify(row)).join("\n") + (results.length ? "\n" : "");
+    const rawFile = `${runId}.${sha256Hex(rawData).slice(0, 16)}.jsonl`;
+    lastRawPath = `${outDir}/${rawFile}`;
+    lastRawRelative = `benchmarks/raw/warm/${rawFile}`;
     const summary = {
       format: "velqu-warm-load-v6-goodput-accounting",
       methodologyVersion: WARM_METHODOLOGY_VERSION,
@@ -340,10 +363,76 @@ async function main() {
       candidateIds: candidates.map((candidate) => candidate.id),
       routeIds: ROUTES.map((route) => route.id),
       concurrencyLevels,
-      raw: rawRelative,
+      // Manifest entry is appended once, on completion, hashing the final
+      // emitted raw+summary bytes; the summary itself cannot carry its own
+      // entry digest. identityAvailable=false means no entry will be
+      // appended (revision identity unavailable — never invented).
+      evidenceManifest: { path: manifestRelative, identityAvailable: manifestIdentityAvailable },
       results,
     };
-    writeFileAtomic(`${outDir}/summary.json`, JSON.stringify(summary, null, 2));
+    // raw/rawSha256/rawBytes are bound by writeCheckpoint at commit time.
+    writeCheckpoint({
+      summaryPath,
+      rawPath: lastRawPath,
+      rawRelativePath: lastRawRelative,
+      rawData,
+      summary,
+    });
+  };
+
+  // Append this run to the persisted evidence manifest, hashing the actual
+  // final raw+summary bytes on disk. A rerun with the same runId supersedes
+  // its earlier entry; history is never overwritten. Without both revision
+  // identities no entry is appended and that absence is reported, not
+  // papered over with invented SHAs.
+  const finalizeEvidence = () => {
+    if (!manifestIdentityAvailable) {
+      // Not a run failure: summary.evidenceManifest.identityAvailable=false
+      // records the absence; stdout note only, stderr stays clean.
+      console.log(
+        `evidence manifest NOT appended for ${runId}: candidate/harness revision unavailable (identity is never invented)`,
+      );
+      return;
+    }
+    const label = `run:${runId}`;
+    const prior = readManifestChain(manifestPath).filter((entry) => entry.label === label);
+    const entry = appendManifestEntry(manifestPath, {
+      subjectSha: revision.candidateRevision!,
+      harnessSha: revision.harnessRevision!,
+      fixtureDigest: sha256Hex(
+        canonicalJson(
+          ROUTES.map((route) => ({
+            id: route.id,
+            path: route.path,
+            expectedStatus: route.expectedStatus,
+            expectedBody: route.expectedBody,
+          })),
+        ),
+      ),
+      toolchain: { bun: Bun.version },
+      buildConfig: {
+        candidates: candidates.map((cand) => cand.id).join(","),
+        buildModes: candidates.map((cand) => `${cand.id}:${cand.buildMode}`).join(","),
+        partial: String(results.length < plannedCells),
+        stoppedEarly: String(stoppedEarly),
+      },
+      runtimeFlags: [
+        `durationSec=${durationSec}`,
+        `repetitions=${repetitions}`,
+        `concurrency=${concurrencyLevels.join(",")}`,
+        `seed=${seed}`,
+      ],
+      methodologyVersion: WARM_METHODOLOGY_VERSION,
+      hostIdentity: `${hostname()} ${process.platform}/${process.arch} ${cpus()[0]?.model ?? "unknown-cpu"}`,
+      artifacts: [
+        artifactDigestOf(lastRawRelative, readFileSync(lastRawPath)),
+        artifactDigestOf(summaryRelative, readFileSync(summaryPath)),
+      ],
+      capturedAt: new Date().toISOString(),
+      supersedes: prior.length ? prior[prior.length - 1].entryDigest : null,
+      label,
+    });
+    console.log(`evidence manifest ${manifestRelative}: appended ${entry.entryDigest} (tip anchor)`);
   };
 
   for (let repetition = 1; repetition <= repetitions && !stoppedEarly; repetition++) {
@@ -394,7 +483,8 @@ async function main() {
   }
 
   persist();
-  console.log(`wrote ${rawPath}\nwrote ${outDir}/summary.json`);
+  finalizeEvidence();
+  console.log(`wrote ${lastRawPath}\nwrote ${summaryPath}`);
   if (stoppedEarly) process.exitCode = 1;
 }
 

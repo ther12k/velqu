@@ -34,6 +34,12 @@ export interface UiE2eConfig {
 }
 
 export interface UiNavigationSample {
+  /**
+   * Browser-profile mode this navigation actually ran under. Bound into
+   * every sample so a mixed cold/warm group can never be summarized as
+   * one mode — pooling is rejected, not just discouraged.
+   */
+  mode: "cold" | "warm";
   category: UiTerminalCategory;
   /** navigation start -> settle, only meaningful for success. */
   navToSettleMs: number | null;
@@ -79,13 +85,23 @@ export function summarizeUiE2e(cfg: UiE2eConfig, samples: readonly UiNavigationS
   };
   const settles: number[] = [];
   for (const s of samples) {
+    if (s.mode !== cfg.mode)
+      throw new Error(
+        `ui-e2e: sample mode ${String(s.mode)} does not match run mode ${cfg.mode} (cold/warm are never pooled)`,
+      );
     if (!(s.category in terminal)) throw new Error(`ui-e2e: unknown terminal category ${String(s.category)}`);
     terminal[s.category] += 1;
     if (s.category === "success") {
       if (s.navToSettleMs == null || !Number.isFinite(s.navToSettleMs) || s.navToSettleMs < 0)
         throw new Error("ui-e2e: success sample must carry navToSettleMs");
+      // Settle is defined as quiet for settleQuietMs, so nav->settle
+      // shorter than the quiet window is impossible evidence.
+      if (s.navToSettleMs < cfg.settleQuietMs)
+        throw new Error("ui-e2e: success settle is faster than the settle quiet window (impossible)");
       if (s.navToSettleMs > cfg.navigationTimeoutMs)
         throw new Error("ui-e2e: success settle exceeds navigation deadline (must be settleTimeout)");
+      if (s.navToFcpMs != null && s.navToFcpMs > s.navToSettleMs)
+        throw new Error("ui-e2e: navToFcpMs after settle is impossible");
       settles.push(s.navToSettleMs);
     } else if (s.navToSettleMs != null) {
       throw new Error("ui-e2e: non-success sample must not carry navToSettleMs");

@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readCheckpoint, readManifestChain, sha256Hex, validateChain, verifyEntryArtifacts } from "./evidence";
 import { measureWarmLoad } from "./warm-measure";
 import { runCellsUntilTeardownFailure, terminateProcess, type TeardownResult, type TerminableProcess } from "./warm-process";
 import { WARM_ROUTES } from "./warm-routes";
@@ -40,6 +41,18 @@ test("retains all-error cells without inventing latency statistics", async () =>
     const summary = JSON.parse(readFileSync(join(root, "benchmarks/raw/warm/summary.json"), "utf8"));
     const rows = readFileSync(join(root, summary.raw), "utf8").trim().split("\n").map((line) => JSON.parse(line));
     expect(rows).toEqual(summary.results);
+    // Coherent checkpoint: summary is the commit pointer binding the exact
+    // raw generation bytes; the reader verifies instead of trusting paths.
+    expect(summary.raw).toMatch(/^benchmarks\/raw\/warm\/all-errors\.[0-9a-f]{16}\.jsonl$/);
+    expect(summary.rawSha256).toBe(sha256Hex(readFileSync(join(root, summary.raw))));
+    expect(summary.rawBytes).toBe(readFileSync(join(root, summary.raw)).byteLength);
+    expect(readCheckpoint(join(root, "benchmarks/raw/warm/summary.json"), root).raw).toBe(summary.raw);
+    // No git identity in the temp root: no manifest entry is invented.
+    expect(summary.evidenceManifest).toEqual({
+      path: "benchmarks/raw/warm/evidence-manifest.json",
+      identityAvailable: false,
+    });
+    expect(existsSync(join(root, "benchmarks/raw/warm/evidence-manifest.json"))).toBe(false);
     expect(summary.methodologyVersion).toBe("warm-v6-goodput-accounting");
     expect(summary.config.requestTimeoutMs).toBe(5000);
     expect(summary.environment.bunVersion).toBe(Bun.version);
@@ -83,6 +96,99 @@ test("retains all-error cells without inventing latency statistics", async () =>
     rmSync(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("completed fixture run appends evidence manifest binding actual raw+summary bytes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "velqu-warm-manifest-"));
+  try {
+    const harness = join(root, "benchmarks/harness");
+    const baseline = join(root, "baselines/raw-bun");
+    mkdirSync(harness, { recursive: true });
+    mkdirSync(baseline, { recursive: true });
+    for (const name of ["warm.ts", "warm-stats.ts", "warm-measure.ts", "warm-routes.ts", "warm-process.ts", "evidence.ts"]) {
+      copyFileSync(join(import.meta.dir, name), join(harness, name));
+    }
+    writeFileSync(join(baseline, "server.ts"), `
+      const bodies = {
+        "/health/live": '{"status":"ok"}',
+        "/js-text": "plain",
+        "/js-json": '{"ok":true}',
+        "/hello/Rafi": '{"message":"Hello Rafi"}',
+      };
+      Bun.serve({
+        hostname: "127.0.0.1", port: Number(process.env.PORT),
+        fetch: (req) => new Response(bodies[new URL(req.url).pathname] ?? "wrong", { status: 200 }),
+      });
+    `);
+    // Real git identity: subject/harness SHAs come from this checkout.
+    const git = (...args: string[]) => {
+      const p = Bun.spawnSync(["git", "-C", root, ...args], { stdout: "pipe", stderr: "pipe" });
+      expect(p.exitCode).toBe(0);
+      return p.stdout.toString().trim();
+    };
+    git("init", "-q");
+    git("config", "user.email", "fixture@velqu.invalid");
+    git("config", "user.name", "Fixture");
+    git("add", "-A");
+    git("commit", "-qm", "fixture");
+    const head = git("rev-parse", "HEAD");
+
+    const runOnce = async () => {
+      const proc = Bun.spawn(["bun", join(harness, "warm.ts")], {
+        cwd: root,
+        env: {
+          ...process.env, WARM_CANDIDATES: "raw-bun", WARM_DURATION: "1", WARM_REPETITIONS: "1",
+          WARM_CONCURRENCY: "1", WARM_RUN_ID: "manifest-fixture", WARM_SEED: "42", WARM_SUBJECT_SHA: "",
+          WARM_WARMUP_REQUESTS: "2",
+        },
+        stdout: "pipe", stderr: "pipe",
+      });
+      const timeout = setTimeout(() => proc.kill("SIGKILL"), 25_000);
+      const [exit, stdout, stderr] = await Promise.all([
+        proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+      ]);
+      clearTimeout(timeout);
+      expect({ exit, stderr }).toMatchObject({ exit: 0, stderr: "" });
+      return stdout;
+    };
+
+    const stdout = await runOnce();
+    const summary = readCheckpoint(join(root, "benchmarks/raw/warm/summary.json"), root);
+    expect(summary.evidenceManifest).toEqual({
+      path: "benchmarks/raw/warm/evidence-manifest.json",
+      identityAvailable: true,
+    });
+    const manifestPath = join(root, "benchmarks/raw/warm/evidence-manifest.json");
+    const chain = readManifestChain(manifestPath);
+    expect(chain).toHaveLength(1);
+    const entry = chain[0];
+    expect(stdout).toContain(`appended ${entry.entryDigest}`);
+    expect(entry).toMatchObject({
+      subjectSha: head,
+      harnessSha: head,
+      methodologyVersion: "warm-v6-goodput-accounting",
+      label: "run:manifest-fixture",
+      supersedes: null,
+    });
+    // Digest equality against the actual emitted bytes on disk.
+    verifyEntryArtifacts(entry, root);
+    const rawArtifact = entry.artifacts.find((a) => a.path === summary.raw)!;
+    expect(rawArtifact.sha256).toBe(summary.rawSha256);
+    expect(rawArtifact.sha256).toBe(sha256Hex(readFileSync(join(root, summary.raw))));
+    const summaryArtifact = entry.artifacts.find((a) => a.path === "benchmarks/raw/warm/summary.json")!;
+    expect(summaryArtifact.sha256).toBe(sha256Hex(readFileSync(join(root, "benchmarks/raw/warm/summary.json"))));
+    validateChain(chain, entry.entryDigest);
+
+    // Rerun with the same runId supersedes, never overwrites history.
+    await runOnce();
+    const chain2 = readManifestChain(manifestPath);
+    expect(chain2).toHaveLength(2);
+    expect(chain2[1].supersedes).toBe(chain2[0].entryDigest);
+    expect(chain2[1].prevEntryDigest).toBe(chain2[0].entryDigest);
+    verifyEntryArtifacts(chain2[1], root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("route validators reject wrong-but-wellformed payloads on every route", () => {
   const enc = new TextEncoder();

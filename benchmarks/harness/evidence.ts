@@ -11,11 +11,28 @@
  * gaps, reordering, duplicate digests, and supersede pointers that do not
  * reference an earlier entry, so tampering with retained evidence is
  * detectable offline without trusting the writer.
+ *
+ * Scope of the guarantee, stated narrowly: a chain alone proves only the
+ * internal consistency of the entries retained — a truncated tail is still
+ * a valid shorter chain. Completeness requires anchoring the expected tip
+ * digest out of band (`validateChain(chain, expectedTipDigest)`), e.g. the
+ * tip recorded in a release note or CI log. Artifact bytes are bound by
+ * digest; `verifyEntryArtifacts` re-hashes the files on disk and fails
+ * closed on any mismatch.
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 
 export const EVIDENCE_FORMAT = "velqu-evidence-manifest-v1";
 
@@ -134,8 +151,21 @@ export function appendEntry(chain: readonly EvidenceEntry[], input: EvidenceEntr
   return { ...base, entryDigest: entryDigestOf(base) };
 }
 
-/** Verify chain integrity: digests, linkage, no duplicates, supersede order. */
-export function validateChain(chain: readonly EvidenceEntry[]): void {
+/** Digest record for actual emitted bytes (never invented metadata). */
+export function artifactDigestOf(path: string, data: string | Uint8Array): ArtifactDigest {
+  return {
+    path,
+    sha256: sha256Hex(data),
+    bytes: typeof data === "string" ? Buffer.byteLength(data) : data.byteLength,
+  };
+}
+
+/**
+ * Verify chain integrity: digests, linkage, no duplicates, supersede order.
+ * When `expectedTipDigest` is given it anchors completeness: a truncated
+ * or extended chain whose tip differs is rejected.
+ */
+export function validateChain(chain: readonly EvidenceEntry[], expectedTipDigest?: string): void {
   const seen = new Set<string>();
   let prevDigest: string | null = null;
   for (const [i, entry] of chain.entries()) {
@@ -150,6 +180,8 @@ export function validateChain(chain: readonly EvidenceEntry[]): void {
     seen.add(entryDigest);
     prevDigest = entryDigest;
   }
+  if (expectedTipDigest !== undefined && prevDigest !== expectedTipDigest)
+    fail(`chain tip ${prevDigest ?? "null"} does not match anchored tip ${expectedTipDigest} (truncated or extended)`);
 }
 
 /** Entries not superseded by any later entry (the current evidence view). */
@@ -189,4 +221,152 @@ export function writeFileAtomic(path: string, data: string): void {
     }
     throw err;
   }
+}
+
+/**
+ * Persisted manifest: `{ format, tip, entries }` JSON, replaced atomically
+ * on each append. The stored `tip` must match the last entry, so a file
+ * whose entries were truncated without updating the tip is rejected on
+ * read; anchoring that tip out of band is still the completeness proof.
+ */
+export function readManifestChain(path: string): EvidenceEntry[] {
+  if (!existsSync(path)) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    fail(`manifest ${path} is not valid JSON`);
+  }
+  const doc = parsed as { format?: unknown; tip?: unknown; entries?: unknown };
+  if (doc?.format !== EVIDENCE_FORMAT || !Array.isArray(doc.entries))
+    fail(`manifest ${path} has unexpected shape`);
+  const entries = doc.entries as EvidenceEntry[];
+  validateChain(entries);
+  const tip = entries.length ? entries[entries.length - 1].entryDigest : null;
+  if (doc.tip !== tip) fail(`manifest ${path} tip does not match last entry (truncated or tampered)`);
+  return entries;
+}
+
+/**
+ * Append one entry to the persisted manifest and return it.
+ * Single-writer: concurrent appenders could race read-modify-write; the
+ * warm harness appends once per completed run, sequentially.
+ */
+export function appendManifestEntry(path: string, input: EvidenceEntryInput): EvidenceEntry {
+  const chain = readManifestChain(path);
+  const entry = appendEntry(chain, input);
+  const entries = [...chain, entry];
+  writeFileAtomic(
+    path,
+    JSON.stringify({ format: EVIDENCE_FORMAT, tip: entry.entryDigest, entries }, null, 2) + "\n",
+  );
+  return entry;
+}
+
+/**
+ * Re-hash every artifact an entry binds, resolved against `baseDir`.
+ * Fails closed: missing file, byte-count drift, or digest mismatch all
+ * throw instead of returning a partial verdict.
+ */
+export function verifyEntryArtifacts(entry: EvidenceEntry, baseDir: string): void {
+  for (const artifact of entry.artifacts) {
+    let data: Buffer;
+    try {
+      data = readFileSync(join(baseDir, artifact.path));
+    } catch {
+      fail(`artifact ${artifact.path} missing under ${baseDir}`);
+    }
+    const actual = artifactDigestOf(artifact.path, data!);
+    if (actual.bytes !== artifact.bytes || actual.sha256 !== artifact.sha256)
+      fail(
+        `artifact ${artifact.path} digest mismatch: entry binds sha256=${artifact.sha256} bytes=${artifact.bytes}, ` +
+          `disk has sha256=${actual.sha256} bytes=${actual.bytes}`,
+      );
+  }
+}
+
+// ------------------------------------------------------- coherent checkpoint
+
+export interface CheckpointSummary {
+  /** Repo-relative path of the generation-matched raw artifact. */
+  raw: string;
+  rawSha256: string;
+  rawBytes: number;
+  [key: string]: unknown;
+}
+
+/**
+ * Commit a raw+summary pair as one coherent checkpoint.
+ *
+ * The raw artifact is written first to its (content-addressed, immutable)
+ * path; the summary — carrying the raw path, SHA-256, and byte count — is
+ * then replaced atomically as the single commit pointer. A stop or write
+ * error between the two writes leaves the previous summary pointing at the
+ * previous immutable raw generation, never a summary referencing raw rows
+ * it does not describe. An unreferenced newer raw file may remain; it is
+ * inert. `afterRawWrite` is a test seam for that interruption window.
+ */
+export function writeCheckpoint(opts: {
+  summaryPath: string;
+  rawPath: string;
+  rawRelativePath: string;
+  rawData: string;
+  summary: Record<string, unknown>;
+  afterRawWrite?: () => void;
+}): CheckpointSummary {
+  const digest = artifactDigestOf(opts.rawRelativePath, opts.rawData);
+  if (existsSync(opts.rawPath)) {
+    const existing = artifactDigestOf(opts.rawRelativePath, readFileSync(opts.rawPath));
+    if (existing.sha256 !== digest.sha256)
+      fail(`raw checkpoint ${opts.rawRelativePath} already exists with different bytes (immutable generation)`);
+  } else {
+    writeFileAtomic(opts.rawPath, opts.rawData);
+  }
+  opts.afterRawWrite?.();
+  const committed: CheckpointSummary = {
+    ...opts.summary,
+    raw: opts.rawRelativePath,
+    rawSha256: digest.sha256,
+    rawBytes: digest.bytes,
+  };
+  writeFileAtomic(opts.summaryPath, JSON.stringify(committed, null, 2));
+  return committed;
+}
+
+/**
+ * Read a checkpoint summary and verify it against the raw artifact it
+ * points at. Fails closed on a missing/malformed digest binding or any
+ * raw byte drift, so a stale summary can never silently describe a
+ * different raw generation.
+ */
+export function readCheckpoint(summaryPath: string, baseDir: string): CheckpointSummary {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(summaryPath, "utf8"));
+  } catch {
+    fail(`checkpoint summary ${summaryPath} is not valid JSON`);
+  }
+  const summary = parsed as CheckpointSummary;
+  if (
+    typeof summary?.raw !== "string" ||
+    !summary.raw ||
+    typeof summary.rawSha256 !== "string" ||
+    !SHA256_HEX.test(summary.rawSha256) ||
+    !Number.isSafeInteger(summary.rawBytes) ||
+    summary.rawBytes < 0
+  )
+    fail(`checkpoint summary ${summaryPath} lacks a valid raw digest binding`);
+  let data: Buffer;
+  try {
+    data = readFileSync(join(baseDir, summary.raw));
+  } catch {
+    fail(`checkpoint raw artifact ${summary.raw} missing under ${baseDir}`);
+  }
+  const actual = artifactDigestOf(summary.raw, data!);
+  if (actual.sha256 !== summary.rawSha256 || actual.bytes !== summary.rawBytes)
+    fail(
+      `checkpoint raw digest mismatch: summary binds sha256=${summary.rawSha256} bytes=${summary.rawBytes}, ` +
+        `disk has sha256=${actual.sha256} bytes=${actual.bytes}`,
+    );
+  return summary;
 }
