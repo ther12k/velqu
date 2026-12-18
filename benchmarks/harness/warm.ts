@@ -660,6 +660,14 @@ async function runWarm(outDir: string) {
     const incumbent = selectIncumbent(chain, runId);
     const complete =
       !stoppedEarly && results.length === plannedCells && results.every((row) => row.valid === true);
+    // Finalized status is part of the archived summary bytes: set it and
+    // persist BEFORE the immutable summary is read/bound, never rewrite
+    // the mutable pointer to a status the archive does not carry.
+    // Dependency-bearing Bun controls resolve live packages, so runs
+    // selecting them are descoped from supersession (attempt only).
+    const dependencyBearing = candidates.some((c) => c.id === "elysia2" || c.id === "lugas");
+    evidenceStatus = !complete ? "attempt-incomplete" : dependencyBearing ? "attempt-dependency-bearing" : "validated";
+    persist();
     // Immutable per-run summary for the manifest, separate from the mutable
     // summary.json checkpoint pointer: a later run (or its first partial
     // checkpoint) overwrites summary.json, and this entry must still verify
@@ -742,9 +750,9 @@ async function runWarm(outDir: string) {
     // incumbent; anything else is an independent attempt and the incumbent
     // (if any) stays in the current view. Role lives in its own field —
     // the label is identical for primary and attempt.
-    if (incumbent && shouldSupersede(incumbent, input, complete)) {
+    if (incumbent && !dependencyBearing && shouldSupersede(incumbent, input, complete)) {
       input.supersedes = incumbent.entryDigest;
-    } else if (!complete || incumbent) {
+    } else if (!complete || incumbent || dependencyBearing) {
       input.runRole = "attempt";
     }
     const entry = appendManifestEntry(manifestPath, input);
@@ -754,8 +762,6 @@ async function runWarm(outDir: string) {
           ? ` as attempt (complete=${complete}; incumbent ${incumbent ? "retained" : "none"})`
           : ""),
     );
-    evidenceStatus = "validated";
-    persist();
   };
 
   for (let repetition = 1; repetition <= repetitions && !stoppedEarly; repetition++) {
@@ -767,7 +773,7 @@ async function runWarm(outDir: string) {
     const outcome = await runCellsUntilTeardownFailure(
       shuffled.items,
       async ({ cand, route, concurrency }) => {
-        assertNoInputDrift(`before launching ${cand.id}`);
+        try { assertNoInputDrift(`before launching ${cand.id}`); } catch (err) { evidenceStatus = "invalid-input-drift"; persist(); throw err; }
         console.log(`  measuring ${cand.id} on ${route.id} c=${concurrency}...`);
         const res = await runWarmLoad(cand, route, concurrency, durationSec, requestTimeoutMs, warmupRequests, teardownGraceMs, privateInputs.get(cand.id));
         console.log(`    ${cand.id.padEnd(9)} ${route.id} c=${String(concurrency).padEnd(3)}: ${res.rps} req/s, p50=${res.p50Us}us, p95=${res.p95Us}us, p99=${res.p99Us}us, errors=${res.errors}`);
