@@ -13,6 +13,7 @@ import {
   acquireEvidenceWriterLock,
   appendManifestEntry,
   artifactDigestOf,
+  candidateIdentityDrift,
   canonicalJson,
   controlIdentityRecord,
   pruneCheckpointGenerations,
@@ -421,6 +422,19 @@ async function runWarm(outDir: string) {
   const revision = verifiedRevision();
   const candidateMeta = new Map(candidates.map((cand) => [cand.id, candidateMetadata(cand)]));
   const provenance = verifyBuildAttestation(revision.candidateRevision, candidates, candidateMeta);
+  // Launch inputs live at mutable checkout paths; startup identity alone
+  // does not bind later launches. Recheck before every cell and before
+  // manifest append: any drift fails closed, so mixed bytes can never
+  // become a complete superseding entry or exact-provenance claim. This
+  // detects drift; it is not proof of immutability between rechecks.
+  const assertNoInputDrift = (when: string) => {
+    const drift = candidateIdentityDrift(
+      candidates.map((cand) => candidateMeta.get(cand.id)!),
+      candidates.map((cand) => candidateMetadata(cand)),
+    );
+    if (drift.length)
+      throw new Error(`candidate input drift ${when}: ${drift.join("; ")}; refusing qualified evidence for mixed bytes`);
+  };
 
   // Capture the measured environment ONCE and build the single canonical
   // comparison record from the effective protocol inputs actually used
@@ -610,6 +624,7 @@ async function runWarm(outDir: string) {
       );
       return;
     }
+    assertNoInputDrift("before manifest append");
     const label = `run:${runId}`;
     const chain = readManifestChain(manifestPath);
     const incumbent = selectIncumbent(chain, runId);
@@ -720,6 +735,7 @@ async function runWarm(outDir: string) {
     const outcome = await runCellsUntilTeardownFailure(
       shuffled.items,
       async ({ cand, route, concurrency }) => {
+        assertNoInputDrift(`before launching ${cand.id}`);
         console.log(`  measuring ${cand.id} on ${route.id} c=${concurrency}...`);
         const res = await runWarmLoad(cand, route, concurrency, durationSec, requestTimeoutMs, warmupRequests, teardownGraceMs);
         console.log(`    ${cand.id.padEnd(9)} ${route.id} c=${String(concurrency).padEnd(3)}: ${res.rps} req/s, p50=${res.p50Us}us, p95=${res.p95Us}us, p99=${res.p99Us}us, errors=${res.errors}`);

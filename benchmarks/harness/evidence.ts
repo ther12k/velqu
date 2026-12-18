@@ -370,6 +370,44 @@ export function controlIdentityRecord(
 }
 
 /**
+ * Drift between startup-captured candidate identity and a later recheck.
+ * Identity captured once does not bind launches from mutable checkout
+ * paths: a parallel build replacing a reference binary or pack mid-run
+ * would otherwise publish stale digests as a complete superseding run.
+ * Any drift must fail closed (no qualified/superseding entry).
+ */
+export function candidateIdentityDrift(
+  startup: ReadonlyArray<{
+    id: string;
+    artifactSha256: string | null;
+    packSha256: string | null;
+    lockfiles: ReadonlyArray<{ path: string; sha256: string | null }>;
+  }>,
+  current: ReadonlyArray<{
+    id: string;
+    artifactSha256: string | null;
+    packSha256: string | null;
+    lockfiles: ReadonlyArray<{ path: string; sha256: string | null }>;
+  }>,
+): string[] {
+  const drift: string[] = [];
+  const byId = new Map(current.map((c) => [c.id, c]));
+  for (const start of startup) {
+    const now = byId.get(start.id);
+    if (!now) {
+      drift.push(`${start.id}: candidate missing at recheck`);
+      continue;
+    }
+    if (now.artifactSha256 !== start.artifactSha256) drift.push(`${start.id}: artifact digest changed mid-run`);
+    if (now.packSha256 !== start.packSha256) drift.push(`${start.id}: pack digest changed mid-run`);
+    const locks = new Map(now.lockfiles.map((l) => [l.path, l.sha256]));
+    for (const lock of start.lockfiles)
+      if (locks.get(lock.path) !== lock.sha256) drift.push(`${start.id}: lockfile ${lock.path} changed mid-run`);
+  }
+  return drift;
+}
+
+/**
  * The current primary entry for a run, selected by the separate runId +
  * runRole fields — never by label, so a runId ending in ":attempt" and
  * another run's attempt entry cannot be confused. Attempt entries and

@@ -7,6 +7,7 @@ import {
   appendEntry,
   appendManifestEntry,
   artifactDigestOf,
+  candidateIdentityDrift,
   controlIdentityRecord,
   currentEntries,
   entryIsComplete,
@@ -369,6 +370,15 @@ describe("evidence manifest chain", () => {
     expect(shouldSupersede(prior, input({ buildConfig: complete, comparisonRecord: record(sha256Hex("lock-v1"), sha256Hex("subj-v2")) }), true)).toBe(true);
     // Drifted control lockfile, otherwise identical complete rerun: attempt only.
     expect(shouldSupersede(prior, input({ buildConfig: complete, comparisonRecord: record(sha256Hex("lock-v2"), sha256Hex("subj-v1")) }), true)).toBe(false);
+  });
+
+  test("mid-run input drift is detected for artifact, pack, and lockfile", () => {
+    const start = [{ id: "velqu", artifactSha256: sha256Hex("a"), packSha256: sha256Hex("p"), lockfiles: [{ path: "bun.lock", sha256: sha256Hex("l") }] }];
+    expect(candidateIdentityDrift(start, start)).toEqual([]);
+    expect(candidateIdentityDrift(start, [{ ...start[0], artifactSha256: sha256Hex("a2") }])).toHaveLength(1);
+    expect(candidateIdentityDrift(start, [{ ...start[0], packSha256: sha256Hex("p2") }])).toHaveLength(1);
+    expect(candidateIdentityDrift(start, [{ ...start[0], lockfiles: [{ path: "bun.lock", sha256: sha256Hex("l2") }] }])).toHaveLength(1);
+    expect(candidateIdentityDrift(start, [])).toHaveLength(1);
   });
 
   test("second writer on same output dir is refused until first releases", () => {
