@@ -694,9 +694,13 @@ async function runWarm(outDir: string) {
     // summary.json checkpoint pointer: a later run (or its first partial
     // checkpoint) overwrites summary.json, and this entry must still verify
     // against the exact summary bytes it bound. Content-addressed, so a
-    // rerun with identical bytes reuses the same file. publishFinalEvidence
-    // writes it, appends+verifies the entry, and only then publishes
-    // these exact bytes as the compatibility pointer.
+    // rerun with identical bytes reuses the same file. Every bound
+    // artifact is staged immutably under the writer lock before commit:
+    // raw by the provisional persist above, attestation below, summary
+    // inside publishFinalEvidence — which re-hashes all of them against
+    // the candidate entry before the manifest (and any supersession of
+    // the incumbent) commits, and only then publishes these exact bytes
+    // as the compatibility pointer.
     const summaryBytes = JSON.stringify(finalSummary, null, 2);
     const immutableSummaryFile = `${runId}.summary.${sha256Hex(summaryBytes).slice(0, 16)}.json`;
     const immutableSummaryRelative = `benchmarks/raw/warm/${immutableSummaryFile}`;

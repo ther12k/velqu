@@ -481,6 +481,87 @@ describe("evidence manifest chain", () => {
     expect(readManifestChain(manifestPath)).toHaveLength(1);
   });
 
+  test("supersession commits only after every artifact verifies: seeded incumbent survives bad artifacts", () => {
+    const dir = mkdtempSync(join(tmpdir(), "velqu-publish-supersede-"));
+    const summaryPath = join(dir, "summary.json");
+    const manifestPath = join(dir, "evidence-manifest.json");
+    const pointerBefore = JSON.stringify({ runId: "run", evidenceStatus: "provisional" }, null, 2);
+    writeFileSync(summaryPath, pointerBefore);
+
+    // Seed a valid incumbent as the current entry, artifacts on disk.
+    const incRaw = '{"row":"incumbent"}\n';
+    const incSummary = JSON.stringify({ runId: "run", evidenceStatus: "validated", gen: 1 }, null, 2);
+    writeFileSync(join(dir, "inc.raw.jsonl"), incRaw);
+    writeFileSync(join(dir, "inc.summary.json"), incSummary);
+    const incumbent = appendManifestEntry(
+      manifestPath,
+      input({
+        label: "run:run",
+        runId: "run",
+        runRole: "primary",
+        artifacts: [artifactDigestOf("inc.raw.jsonl", incRaw), artifactDigestOf("inc.summary.json", incSummary)],
+      }),
+    );
+    const manifestBefore = readFileSync(manifestPath, "utf8");
+    expect(currentEntries(readManifestChain(manifestPath)).map((e) => e.entryDigest)).toEqual([
+      incumbent.entryDigest,
+    ]);
+
+    // Superseding candidate binds a non-summary raw artifact plus the
+    // final summary. The summary is staged by publishFinalEvidence; the
+    // raw artifact is the caller's to stage under the writer lock.
+    const newRaw = '{"row":"rerun"}\n';
+    const finalBytes = JSON.stringify({ runId: "run", evidenceStatus: "validated", gen: 2 }, null, 2);
+    const immutableFile = `run.summary.${sha256Hex(finalBytes).slice(0, 16)}.json`;
+    const publish = () =>
+      publishFinalEvidence({
+        summaryPath,
+        immutableSummaryPath: join(dir, immutableFile),
+        immutableSummaryRelativePath: immutableFile,
+        immutableSummaryBytes: finalBytes,
+        manifestPath,
+        input: input({
+          label: "run:run",
+          runId: "run",
+          runRole: "primary",
+          capturedAt: "2026-12-16T01:00:00.000Z",
+          supersedes: incumbent.entryDigest,
+          artifacts: [artifactDigestOf("new.raw.jsonl", newRaw), artifactDigestOf(immutableFile, finalBytes)],
+        }),
+        verifyBaseDir: dir,
+      });
+
+    // Missing raw artifact: refuse BEFORE the superseding entry becomes
+    // current — manifest bytes, incumbent, and pointer all unchanged.
+    expect(publish).toThrow(/new\.raw\.jsonl missing/);
+    expect(readFileSync(manifestPath, "utf8")).toBe(manifestBefore);
+    expect(currentEntries(readManifestChain(manifestPath)).map((e) => e.entryDigest)).toEqual([
+      incumbent.entryDigest,
+    ]);
+    expect(readFileSync(summaryPath, "utf8")).toBe(pointerBefore);
+
+    // Mismatched raw artifact bytes: same refusal, same unchanged state.
+    writeFileSync(join(dir, "new.raw.jsonl"), '{"row":"tampered"}\n');
+    expect(publish).toThrow(/new\.raw\.jsonl digest mismatch/);
+    expect(readFileSync(manifestPath, "utf8")).toBe(manifestBefore);
+    expect(currentEntries(readManifestChain(manifestPath)).map((e) => e.entryDigest)).toEqual([
+      incumbent.entryDigest,
+    ]);
+    expect(readFileSync(summaryPath, "utf8")).toBe(pointerBefore);
+
+    // Correct staged bytes: supersession commits and only then does the
+    // incumbent leave the current view and the pointer go final.
+    writeFileSync(join(dir, "new.raw.jsonl"), newRaw);
+    const entry = publish();
+    expect(entry.supersedes).toBe(incumbent.entryDigest);
+    expect(readManifestChain(manifestPath)).toHaveLength(2);
+    expect(currentEntries(readManifestChain(manifestPath)).map((e) => e.entryDigest)).toEqual([
+      entry.entryDigest,
+    ]);
+    verifyEntryArtifacts(entry, dir);
+    expect(readFileSync(summaryPath, "utf8")).toBe(finalBytes);
+  });
+
   test("prune bounds intermediate generations, keeps current + manifest-referenced", () => {
     const dir = mkdtempSync(join(tmpdir(), "velqu-prune-"));
     const genName = (i: number) => `run.${sha256Hex(`rows-${i}`).slice(0, 16)}.jsonl`;

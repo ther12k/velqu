@@ -573,12 +573,15 @@ export function acquireEvidenceWriterLock(
 export function appendManifestEntry(path: string, input: EvidenceEntryInput): EvidenceEntry {
   const chain = readManifestChain(path);
   const entry = appendEntry(chain, input);
-  const entries = [...chain, entry];
-  writeFileAtomic(
-    path,
-    JSON.stringify({ format: EVIDENCE_FORMAT, tip: entry.entryDigest, entries }, null, 2) + "\n",
-  );
+  writeManifestChain(path, [...chain, entry]);
   return entry;
+}
+
+/** Atomically persist a whole validated chain as the manifest document. */
+function writeManifestChain(path: string, entries: readonly EvidenceEntry[]): void {
+  validateChain(entries);
+  const tip = entries.length ? entries[entries.length - 1].entryDigest : null;
+  writeFileAtomic(path, JSON.stringify({ format: EVIDENCE_FORMAT, tip, entries }, null, 2) + "\n");
 }
 
 /**
@@ -730,11 +733,18 @@ export function readCheckpoint(summaryPath: string, baseDir: string): Checkpoint
  * that no committed manifest entry binds.
  *
  * Order is the invariant:
- *   1. final summary bytes go to their separate immutable file;
- *   2. the manifest entry binding those exact bytes is appended;
- *   3. the committed entry is re-read and every bound artifact re-hashed;
- *   4. only then is the mutable compatibility pointer (summary.json)
- *      atomically replaced with the final bytes.
+ *   1. final summary bytes go to their separate immutable file (the
+ *      caller stages every other bound artifact — raw, attestation —
+ *      immutably before calling, under the same writer lock);
+ *   2. the candidate entry is built against the current chain and
+ *      EVERY artifact it binds is re-hashed from disk;
+ *   3. only a fully verified candidate is committed to the manifest —
+ *      a superseding entry never becomes current before its artifacts
+ *      verify, so a missing/mismatched artifact leaves the manifest
+ *      bytes and the incumbent entry exactly as they were;
+ *   4. the committed entry is re-read and re-verified, and only then is
+ *      the mutable compatibility pointer (summary.json) atomically
+ *      replaced with the final bytes.
  * Until step 4 the pointer keeps whatever provisional checkpoint the
  * caller last persisted, so a stop or failure at any earlier step leaves
  * no validated/final summary visible without a committed manifest entry.
@@ -767,7 +777,29 @@ export function publishFinalEvidence(opts: {
     );
   writeImmutableFile(opts.immutableSummaryPath, opts.immutableSummaryBytes);
   opts.afterImmutableWrite?.();
-  const entry = appendManifestEntry(opts.manifestPath, opts.input);
+  // Verify before commit, not after: build the candidate against the
+  // current chain and re-hash every artifact it binds (summary, raw,
+  // attestation) while the manifest still names the incumbent current.
+  // A missing or mismatched artifact throws here, before any manifest
+  // write, so supersession can never displace the incumbent with an
+  // entry whose evidence does not verify. The writer lock the caller
+  // holds makes the chain read here the chain committed below.
+  const chainBefore = readManifestChain(opts.manifestPath);
+  const entry = appendEntry(chainBefore, opts.input);
+  verifyEntryArtifacts(entry, opts.verifyBaseDir);
+  // Commit exactly the verified candidate. Re-read first and refuse if
+  // the chain moved despite the lock (tip identifies the whole chain:
+  // each entry digest covers its predecessor), rather than committing
+  // a candidate verified against a different incumbent.
+  const chainNow = readManifestChain(opts.manifestPath);
+  const tipBefore = chainBefore.length ? chainBefore[chainBefore.length - 1].entryDigest : null;
+  const tipNow = chainNow.length ? chainNow[chainNow.length - 1].entryDigest : null;
+  if (chainNow.length !== chainBefore.length || tipNow !== tipBefore)
+    fail(
+      `manifest chain changed under the writer lock (tip ${tipBefore ?? "null"} -> ${tipNow ?? "null"}); ` +
+        `refusing to commit a candidate verified against a different chain`,
+    );
+  writeManifestChain(opts.manifestPath, [...chainBefore, entry]);
   // Verify the commit, not the intent: the entry must be present in the
   // re-read chain and every artifact it binds must re-hash to its digest
   // before the pointer may carry the final status.
