@@ -14,6 +14,7 @@ import {
   appendManifestEntry,
   artifactDigestOf,
   canonicalJson,
+  controlIdentityRecord,
   pruneCheckpointGenerations,
   readManifestChain,
   selectIncumbent,
@@ -468,6 +469,10 @@ async function runWarm(outDir: string) {
     osRelease: measuredEnvironment.osRelease,
     osVersion: measuredEnvironment.osVersion,
     toolchainBun: Bun.version,
+    // Non-subject control identity: baseline artifact/pack/lockfile
+    // digests. Drifted control = attempt, never supersede. Subject
+    // (velqu) excluded so a subject correction stays eligible.
+    ...controlIdentityRecord(candidates.map((cand) => candidateMeta.get(cand.id)!), "velqu"),
   };
   const hostIdentity =
     `${measuredEnvironment.hostname} ${measuredEnvironment.platform}/${measuredEnvironment.arch} ` +

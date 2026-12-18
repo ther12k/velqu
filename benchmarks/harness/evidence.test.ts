@@ -7,6 +7,7 @@ import {
   appendEntry,
   appendManifestEntry,
   artifactDigestOf,
+  controlIdentityRecord,
   currentEntries,
   entryIsComplete,
   pruneCheckpointGenerations,
@@ -354,6 +355,20 @@ describe("evidence manifest chain", () => {
     writeFileAtomic(join(dir, "summary.json"), '{"runId":"b"}');
     const entry = appendEntry([], input({ artifacts: [artifactDigestOf(fileA, summaryA)] }));
     verifyEntryArtifacts(entry, dir);
+  });
+
+  test("changed control digest/lockfile cannot supersede; subject change can", () => {
+    const meta = (controlDigest: string, subjectDigest: string) => [
+      { id: "velqu", artifactSha256: subjectDigest, packSha256: sha256Hex("pack"), lockfiles: [{ path: "bun.lock", sha256: sha256Hex("subject-lock") }] },
+      { id: "elysia", artifactSha256: sha256Hex("elysia-bin"), packSha256: null, lockfiles: [{ path: "baselines/elysia2/bun.lock", sha256: controlDigest }] },
+    ];
+    const record = (c: string, s: string) => ({ protocol: "warm", ...controlIdentityRecord(meta(c, s), "velqu") });
+    const complete = { partial: "false", stoppedEarly: "false", completedCells: "4", plannedCells: "4", infraFailedCells: "0" };
+    const prior = appendEntry([], input({ buildConfig: complete, comparisonRecord: record(sha256Hex("lock-v1"), sha256Hex("subj-v1")) }));
+    // Identical controls, corrected subject: supersede-eligible.
+    expect(shouldSupersede(prior, input({ buildConfig: complete, comparisonRecord: record(sha256Hex("lock-v1"), sha256Hex("subj-v2")) }), true)).toBe(true);
+    // Drifted control lockfile, otherwise identical complete rerun: attempt only.
+    expect(shouldSupersede(prior, input({ buildConfig: complete, comparisonRecord: record(sha256Hex("lock-v2"), sha256Hex("subj-v1")) }), true)).toBe(false);
   });
 
   test("second writer on same output dir is refused until first releases", () => {

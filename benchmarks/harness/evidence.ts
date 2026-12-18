@@ -340,6 +340,36 @@ export function comparableKeyOf(parts: {
 }
 
 /**
+ * Comparison-identity fields binding every NON-subject control candidate:
+ * its artifact/pack digests and dependency lockfile digests. A rerun whose
+ * control baseline drifted (reference executable rebuilt, baseline
+ * lockfile updated) is different evidence and must be preserved as an
+ * attempt, never supersede the primary. The subject candidate is excluded
+ * by construction: a subject correction legitimately changes its artifact,
+ * and that path must stay supersede-eligible. Missing digests are recorded
+ * as "missing", never omitted, so present-vs-absent also differs.
+ */
+export function controlIdentityRecord(
+  candidates: ReadonlyArray<{
+    id: string;
+    artifactSha256: string | null;
+    packSha256: string | null;
+    lockfiles: ReadonlyArray<{ path: string; sha256: string | null }>;
+  }>,
+  subjectId: string,
+): ComparisonRecord {
+  const record: ComparisonRecord = {};
+  for (const cand of candidates) {
+    if (cand.id === subjectId) continue;
+    record[`control:${cand.id}:artifactSha256`] = cand.artifactSha256 ?? "missing";
+    record[`control:${cand.id}:packSha256`] = cand.packSha256 ?? "none";
+    for (const lock of cand.lockfiles)
+      record[`control:${cand.id}:lockfile:${lock.path}`] = lock.sha256 ?? "missing";
+  }
+  return record;
+}
+
+/**
  * The current primary entry for a run, selected by the separate runId +
  * runRole fields — never by label, so a runId ending in ":attempt" and
  * another run's attempt entry cannot be confused. Attempt entries and
@@ -465,6 +495,15 @@ export function acquireEvidenceWriterLock(
   try {
     writeFileSync(fd, JSON.stringify({ pid: process.pid, owner: ownerLabel, token, acquiredAt: new Date().toISOString() }) + "\n");
     fsyncSync(fd);
+  } catch (err) {
+    // Initialization failed after exclusive creation: remove the lock this
+    // attempt created so a resolved I/O issue does not leave a stale lock.
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      /* best effort; original error below is the one that matters */
+    }
+    throw err;
   } finally {
     closeSync(fd);
   }
