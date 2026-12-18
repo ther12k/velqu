@@ -403,7 +403,11 @@ export function candidateIdentityDrift(
     const locks = new Map(now.lockfiles.map((l) => [l.path, l.sha256]));
     for (const lock of start.lockfiles)
       if (locks.get(lock.path) !== lock.sha256) drift.push(`${start.id}: lockfile ${lock.path} changed mid-run`);
+    for (const lock of now.lockfiles)
+      if (!start.lockfiles.some((l) => l.path === lock.path)) drift.push(`${start.id}: lockfile ${lock.path} added mid-run`);
   }
+  for (const now of current)
+    if (!startup.some((c) => c.id === now.id)) drift.push(`${now.id}: candidate added mid-run`);
   return drift;
 }
 

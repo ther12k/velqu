@@ -7,7 +7,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync, } from "node:fs";
 import { availableParallelism, cpus, hostname, release, type as osType, version as osVersion } from "node:os";
 import {
   acquireEvidenceWriterLock,
@@ -42,7 +42,7 @@ interface Candidate {
   pack?: string;
   /** Lockfiles pinning the candidate baseline, digested separately. */
   lockfiles: string[];
-  spawn: (port: number) => { cmd: string; args: string[]; env: Record<string, string>; cwd?: string };
+  spawn: (port: number, inputs?: { artifact: string; pack: string | null }) => { cmd: string; args: string[]; env: Record<string, string>; cwd?: string };
 }
 
 const CANDIDATES: Candidate[] = [
@@ -52,9 +52,9 @@ const CANDIDATES: Candidate[] = [
     artifact: "target/release/velqu-runtime",
     pack: "examples/proof/dist/app.qpack",
     lockfiles: ["Cargo.lock", "bun.lock"],
-    spawn: (port) => ({
-      cmd: `${ROOT}/target/release/velqu-runtime`,
-      args: ["--pack", `${ROOT}/examples/proof/dist/app.qpack`, "--port", String(port), "--log", "off"],
+    spawn: (port, inputs) => ({
+      cmd: inputs?.artifact ?? `${ROOT}/target/release/velqu-runtime`,
+      args: ["--pack", inputs?.pack ?? `${ROOT}/examples/proof/dist/app.qpack`, "--port", String(port), "--log", "off"],
       env: {},
     }),
   },
@@ -63,8 +63,8 @@ const CANDIDATES: Candidate[] = [
     buildMode: "release",
     artifact: "baselines/raw-rust/target/release/velqu-baseline-raw-rust",
     lockfiles: ["baselines/raw-rust/Cargo.lock"],
-    spawn: (port) => ({
-      cmd: `${ROOT}/baselines/raw-rust/target/release/velqu-baseline-raw-rust`,
+    spawn: (port, inputs) => ({
+      cmd: inputs?.artifact ?? `${ROOT}/baselines/raw-rust/target/release/velqu-baseline-raw-rust`,
       args: [],
       env: { PORT: String(port) },
     }),
@@ -74,9 +74,9 @@ const CANDIDATES: Candidate[] = [
     buildMode: "bun-runtime",
     artifact: "baselines/raw-bun/server.ts",
     lockfiles: ["bun.lock"],
-    spawn: (port) => ({
+    spawn: (port, inputs) => ({
       cmd: "bun",
-      args: [`${ROOT}/baselines/raw-bun/server.ts`],
+      args: [inputs?.artifact ?? `${ROOT}/baselines/raw-bun/server.ts`],
       env: { PORT: String(port) },
     }),
   },
@@ -85,9 +85,9 @@ const CANDIDATES: Candidate[] = [
     buildMode: "bun-runtime",
     artifact: "baselines/elysia2/server.ts",
     lockfiles: ["baselines/elysia2/bun.lock"],
-    spawn: (port) => ({
+    spawn: (port, inputs) => ({
       cmd: "bun",
-      args: [`server.ts`],
+      args: [inputs?.artifact ?? `server.ts`],
       cwd: `${ROOT}/baselines/elysia2`,
       env: { PORT: String(port) },
     }),
@@ -97,9 +97,9 @@ const CANDIDATES: Candidate[] = [
     buildMode: "bun-runtime",
     artifact: "baselines/lugas/server.ts",
     lockfiles: ["baselines/lugas/bun.lock"],
-    spawn: (port) => ({
+    spawn: (port, inputs) => ({
       cmd: "bun",
-      args: [`${ROOT}/baselines/lugas/server.ts`],
+      args: [inputs?.artifact ?? `${ROOT}/baselines/lugas/server.ts`],
       env: { PORT: String(port) },
     }),
   },
@@ -137,9 +137,10 @@ async function runWarmLoad(
   requestTimeoutMs: number,
   warmupRequests: number,
   teardownGraceMs: number,
+  inputs?: { artifact: string; pack: string | null },
 ): Promise<WarmMeasureResult & { rssKb: number; teardown: TeardownResult; valid: boolean; failure?: string; error?: string }> {
   const port = freePort();
-  const { cmd, args, env, cwd } = cand.spawn(port);
+  const { cmd, args, env, cwd } = cand.spawn(port, inputs);
   const proc = Bun.spawn([cmd, ...args], { env: { ...process.env, ...env }, cwd, stdout: "ignore", stderr: "ignore" });
 
   try {
@@ -436,6 +437,31 @@ async function runWarm(outDir: string) {
       throw new Error(`candidate input drift ${when}: ${drift.join("; ")}; refusing qualified evidence for mixed bytes`);
   };
 
+  // Immutable per-run input copies: launches read these private copies,
+  // never the mutable checkout paths, so bytes measured are bytes hashed.
+  // Bun baselines keep cwd in their baseline dir for dependency resolution;
+  // the script itself is the private copy. Copies are read-only (444;
+  // executables 555) and hash-verified against startup identity.
+  const privateInputs = new Map<string, { artifact: string; pack: string | null }>();
+  {
+    const inputDir = `${outDir}/.inputs-${runId}`;
+    mkdirSync(inputDir, { recursive: true });
+    for (const cand of candidates) {
+      const meta = candidateMeta.get(cand.id)!;
+      const copyVerified = (rel: string, expected: string | null, exec: boolean) => {
+        const dest = cand.buildMode === "bun-runtime" && rel.includes("/") ? `${ROOT}/${rel.split("/").slice(0,-1).join("/")}/.warm-input-${runId}-${rel.split("/").pop()}` : `${inputDir}/${cand.id}-${rel.split("/").pop()}`;
+        copyFileSync(`${ROOT}/${rel}`, dest);
+        chmodSync(dest, exec ? 0o555 : 0o444);
+        const actual = createHash("sha256").update(readFileSync(dest)).digest("hex");
+        if (expected && actual !== expected) throw new Error(`private input copy digest mismatch for ${cand.id} ${rel}`);
+        return dest;
+      };
+      privateInputs.set(cand.id, {
+        artifact: copyVerified(cand.artifact, meta.artifactSha256, cand.buildMode === "release"),
+        pack: cand.pack ? copyVerified(cand.pack, meta.packSha256, false) : null,
+      });
+    }
+  }
   // Capture the measured environment ONCE and build the single canonical
   // comparison record from the effective protocol inputs actually used
   // below (timeout, warmup count, teardown grace included) plus that
@@ -498,6 +524,7 @@ async function runWarm(outDir: string) {
   let executionOrder = 0;
   const plannedCells = repetitions * candidates.length * ROUTES.length * concurrencyLevels.length;
   let stoppedEarly = false;
+  let evidenceStatus = "provisional";
   let stopReason: string | null = null;
 
   const summaryPath = `${outDir}/summary.json`;
@@ -563,6 +590,7 @@ async function runWarm(outDir: string) {
       plannedCells,
       completedCells: results.length,
       partial: results.length < plannedCells,
+      evidenceStatus,
       stoppedEarly,
       stopReason,
       generatedAt: new Date().toISOString(),
@@ -619,12 +647,13 @@ async function runWarm(outDir: string) {
     if (!manifestIdentityAvailable) {
       // Not a run failure: summary.evidenceManifest.identityAvailable=false
       // records the absence; stdout note only, stderr stays clean.
+      evidenceStatus = "unvalidated-no-identity"; persist();
       console.log(
         `evidence manifest NOT appended for ${runId}: candidate/harness revision unavailable (identity is never invented)`,
       );
       return;
     }
-    assertNoInputDrift("before manifest append");
+    try { assertNoInputDrift("before manifest append"); } catch (err) { evidenceStatus = "invalid-input-drift"; persist(); throw err; }
     const label = `run:${runId}`;
     const chain = readManifestChain(manifestPath);
     const incumbent = selectIncumbent(chain, runId);
@@ -724,6 +753,8 @@ async function runWarm(outDir: string) {
           ? ` as attempt (complete=${complete}; incumbent ${incumbent ? "retained" : "none"})`
           : ""),
     );
+    evidenceStatus = "validated";
+    persist();
   };
 
   for (let repetition = 1; repetition <= repetitions && !stoppedEarly; repetition++) {
@@ -737,7 +768,7 @@ async function runWarm(outDir: string) {
       async ({ cand, route, concurrency }) => {
         assertNoInputDrift(`before launching ${cand.id}`);
         console.log(`  measuring ${cand.id} on ${route.id} c=${concurrency}...`);
-        const res = await runWarmLoad(cand, route, concurrency, durationSec, requestTimeoutMs, warmupRequests, teardownGraceMs);
+        const res = await runWarmLoad(cand, route, concurrency, durationSec, requestTimeoutMs, warmupRequests, teardownGraceMs, privateInputs.get(cand.id));
         console.log(`    ${cand.id.padEnd(9)} ${route.id} c=${String(concurrency).padEnd(3)}: ${res.rps} req/s, p50=${res.p50Us}us, p95=${res.p95Us}us, p99=${res.p99Us}us, errors=${res.errors}`);
         return { cand, route, concurrency, res, valid: res.valid, teardown: res.teardown };
       },
