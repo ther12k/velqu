@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  acquireEvidenceWriterLock,
   appendEntry,
   appendManifestEntry,
   artifactDigestOf,
@@ -353,6 +354,28 @@ describe("evidence manifest chain", () => {
     writeFileAtomic(join(dir, "summary.json"), '{"runId":"b"}');
     const entry = appendEntry([], input({ artifacts: [artifactDigestOf(fileA, summaryA)] }));
     verifyEntryArtifacts(entry, dir);
+  });
+
+  test("second writer on same output dir is refused until first releases", () => {
+    const dir = mkdtempSync(join(tmpdir(), "velqu-writer-lock-"));
+    const first = acquireEvidenceWriterLock(dir, "run-a");
+    expect(() => acquireEvidenceWriterLock(dir, "run-b")).toThrow(/already has a writer/);
+    first.release();
+    first.release(); // idempotent
+    const second = acquireEvidenceWriterLock(dir, "run-b");
+    second.release();
+    expect(existsSync(join(dir, ".evidence-writer.lock"))).toBe(false);
+  });
+
+  test("immutable file preserves exact bytes, including non-UTF8", () => {
+    const dir = mkdtempSync(join(tmpdir(), "velqu-immutable-bytes-"));
+    const bytes = Buffer.from([0x7b, 0xff, 0xfe, 0x7d]); // malformed UTF-8 payload
+    const file = `att.${sha256Hex(bytes).slice(0, 16)}.json`;
+    writeImmutableFile(join(dir, file), bytes);
+    expect(readFileSync(join(dir, file)).equals(bytes)).toBe(true);
+    expect(artifactDigestOf(file, readFileSync(join(dir, file))).sha256).toBe(sha256Hex(bytes));
+    // A lossy UTF-8 round-trip of the same payload is different bytes: refused.
+    expect(() => writeImmutableFile(join(dir, file), bytes.toString("utf8"))).toThrow(/different bytes/);
   });
 
   test("prune bounds intermediate generations, keeps current + manifest-referenced", () => {

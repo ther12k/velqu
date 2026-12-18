@@ -376,7 +376,7 @@ export function shouldSupersede(
  * the target, fsync the directory. A crash leaves either the old file or the
  * new file, never a torn summary/manifest.
  */
-export function writeFileAtomic(path: string, data: string): void {
+export function writeFileAtomic(path: string, data: string | Uint8Array): void {
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   try {
     writeFileSync(tmp, data, { flag: "wx" });
@@ -428,9 +428,66 @@ export function readManifestChain(path: string): EvidenceEntry[] {
 }
 
 /**
+ * Single-writer lock for one evidence output directory. Two harness
+ * invocations sharing an output dir must never interleave checkpoint
+ * persists and manifest appends — that could bind one run's raw
+ * generation to another run's summary in a single manifest entry. The
+ * lock is an exclusively-created file carrying a random token; a second
+ * acquirer is refused deterministically (never queued, never stealing),
+ * and release only unlinks the file if the token still matches, so a
+ * crashed holder's stale lock is an explicit operator decision to clear,
+ * not silently taken over.
+ */
+export function acquireEvidenceWriterLock(
+  outDir: string,
+  ownerLabel: string,
+): { lockPath: string; release: () => void } {
+  const lockPath = join(outDir, ".evidence-writer.lock");
+  const token = randomBytes(16).toString("hex");
+  let fd: number;
+  try {
+    fd = openSync(lockPath, "wx");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+      let holder = "unknown holder";
+      try {
+        holder = readFileSync(lockPath, "utf8").trim().slice(0, 200);
+      } catch {
+        /* holder unreadable; refusal still stands */
+      }
+      fail(
+        `evidence output ${outDir} already has a writer (${holder}); refusing a second concurrent writer — ` +
+          `wait for it to finish, or clear ${lockPath} only if that process is provably dead`,
+      );
+    }
+    throw err;
+  }
+  try {
+    writeFileSync(fd, JSON.stringify({ pid: process.pid, owner: ownerLabel, token, acquiredAt: new Date().toISOString() }) + "\n");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  let released = false;
+  return {
+    lockPath,
+    release: () => {
+      if (released) return;
+      released = true;
+      try {
+        const current = JSON.parse(readFileSync(lockPath, "utf8")) as { token?: unknown };
+        if (current.token === token) unlinkSync(lockPath);
+      } catch {
+        /* lock already gone or replaced; never unlink another writer's lock */
+      }
+    },
+  };
+}
+
+/**
  * Append one entry to the persisted manifest and return it.
- * Single-writer: concurrent appenders could race read-modify-write; the
- * warm harness appends once per completed run, sequentially.
+ * Caller must hold acquireEvidenceWriterLock for the output directory:
+ * append is read-modify-write and is only safe under that single writer.
  */
 export function appendManifestEntry(path: string, input: EvidenceEntryInput): EvidenceEntry {
   const chain = readManifestChain(path);
@@ -481,10 +538,10 @@ export interface CheckpointSummary {
  * generations and per-run summaries bound by manifest entries, so later
  * runs/checkpoints can never overwrite bytes an entry hashes.
  */
-export function writeImmutableFile(path: string, data: string): void {
+export function writeImmutableFile(path: string, data: string | Uint8Array): void {
   if (existsSync(path)) {
     const existing = readFileSync(path);
-    const incoming = Buffer.from(data);
+    const incoming = typeof data === "string" ? Buffer.from(data) : Buffer.from(data);
     if (!existing.equals(incoming))
       fail(`immutable file ${path} already exists with different bytes`);
     return;

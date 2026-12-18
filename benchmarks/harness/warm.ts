@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, } from "node:fs";
 import { availableParallelism, cpus, hostname, release, type as osType, version as osVersion } from "node:os";
 import {
+  acquireEvidenceWriterLock,
   appendManifestEntry,
   artifactDigestOf,
   canonicalJson,
@@ -301,8 +302,8 @@ function verifyBuildAttestation(
 ): {
   subjectProvenance: SubjectProvenance;
   buildAttestationDigest: string | null;
-  /** Verified attestation bytes, retained immutably with the evidence. */
-  buildAttestationBytes: string | null;
+  /** Verified attestation bytes verbatim, retained immutably with the evidence. */
+  buildAttestationBytes: Buffer | null;
 } {
   const attestationPath = process.env.WARM_BUILD_ATTESTATION?.trim() || null;
   if (!attestationPath)
@@ -316,9 +317,13 @@ function verifyBuildAttestation(
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(bytes.toString("utf8"));
+    // Strict UTF-8: a lossy decode would archive different bytes than the
+    // ones hashed into buildAttestationDigest. Malformed input fails
+    // closed here instead of producing an attestation artifact whose
+    // digest disagrees with the recorded one.
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
-    throw new Error(`WARM_BUILD_ATTESTATION=${attestationPath} is not valid JSON; refusing unattested exact subject claim`);
+    throw new Error(`WARM_BUILD_ATTESTATION=${attestationPath} is not valid UTF-8 JSON; refusing unattested exact subject claim`);
   }
   const att = parsed as { subjectSha?: unknown; artifacts?: unknown };
   if (typeof att?.subjectSha !== "string" || typeof att?.artifacts !== "object" || att.artifacts === null || Array.isArray(att.artifacts))
@@ -365,13 +370,25 @@ function verifyBuildAttestation(
   return {
     subjectProvenance: "build-attested",
     buildAttestationDigest: sha256Hex(bytes),
-    buildAttestationBytes: bytes.toString("utf8"),
+    buildAttestationBytes: bytes,
   };
 }
 
 async function main() {
   const outDir = `${ROOT}/benchmarks/raw/warm`;
   mkdirSync(outDir, { recursive: true });
+  // Single writer per output directory for the whole run: checkpoint
+  // persists and the final manifest append must never interleave with a
+  // second invocation sharing this dir. Refusal is deterministic.
+  const writerLock = acquireEvidenceWriterLock(outDir, `warm pid=${process.pid}`);
+  try {
+    await runWarm(outDir);
+  } finally {
+    writerLock.release();
+  }
+}
+
+async function runWarm(outDir: string) {
 
   const durationSec = Number(process.env.WARM_DURATION ?? "10");
   const requestTimeoutMs = Number(process.env.WARM_REQUEST_TIMEOUT_MS ?? "5000");
@@ -614,6 +631,14 @@ async function main() {
         `benchmarks/raw/warm/${attestationFile}`,
         readFileSync(`${outDir}/${attestationFile}`),
       );
+      // Cross-binding assert: the archived artifact must hash to the exact
+      // buildAttestationDigest the entry records, or the entry would bind
+      // a digest no retained file can reproduce.
+      if (attestationArtifact.sha256 !== provenance.buildAttestationDigest)
+        throw new Error(
+          `archived attestation digest ${attestationArtifact.sha256} does not match buildAttestationDigest ` +
+            `${provenance.buildAttestationDigest}; refusing to append a manifest entry with a broken cross-binding`,
+        );
     }
     const input: EvidenceEntryInput = {
       subjectSha: revision.candidateRevision!,
