@@ -7,7 +7,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync, } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, } from "node:fs";
 import { availableParallelism, cpus, hostname, release, type as osType, version as osVersion } from "node:os";
 import {
   acquireEvidenceWriterLock,
@@ -450,6 +450,7 @@ async function runWarm(outDir: string) {
       const meta = candidateMeta.get(cand.id)!;
       const copyVerified = (rel: string, expected: string | null, exec: boolean) => {
         const dest = cand.buildMode === "bun-runtime" && rel.includes("/") ? `${ROOT}/${rel.split("/").slice(0,-1).join("/")}/.warm-input-${runId}-${rel.split("/").pop()}` : `${inputDir}/${cand.id}-${rel.split("/").pop()}`;
+        try { unlinkSync(dest); } catch { /* first run: no prior read-only copy */ }
         copyFileSync(`${ROOT}/${rel}`, dest);
         chmodSync(dest, exec ? 0o555 : 0o444);
         const actual = createHash("sha256").update(readFileSync(dest)).digest("hex");
