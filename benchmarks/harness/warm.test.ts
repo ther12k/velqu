@@ -184,6 +184,13 @@ test("completed fixture run appends evidence manifest binding actual raw+summary
     expect(summaryArtifact.path).toMatch(/^benchmarks\/raw\/warm\/manifest-fixture\.summary\.[0-9a-f]{16}\.json$/);
     expect(summaryArtifact.sha256).toBe(sha256Hex(readFileSync(join(root, summaryArtifact.path))));
     expect(entry.artifacts.some((a) => a.path === "benchmarks/raw/warm/summary.json")).toBe(false);
+    // Publication invariant: after commit the mutable pointer carries
+    // exactly the immutable final bytes (validated status included);
+    // before commit it stays provisional (see evidence publish test).
+    expect(summary.evidenceStatus).toBe("validated");
+    expect(readFileSync(join(root, "benchmarks/raw/warm/summary.json"), "utf8")).toBe(
+      readFileSync(join(root, summaryArtifact.path), "utf8"),
+    );
     // One canonical comparison record, identical in summary and manifest,
     // binding the effective protocol inputs and OS identity actually used.
     expect(entry.comparisonRecord).toEqual(summary.comparisonRecord);
@@ -593,3 +600,48 @@ test("orchestration runs every cell when all teardowns exit", async () => {
   expect(outcome).toMatchObject({ stoppedEarly: false, stopIndex: null });
   expect(outcome.rows).toHaveLength(2);
 });
+
+test("held writer lock: real warm entrypoint refuses, summary/manifest unchanged", async () => {
+  const root = mkdtempSync(join(tmpdir(), "velqu-warm-held-lock-"));
+  try {
+    const harness = join(root, "benchmarks/harness");
+    const baseline = join(root, "baselines/raw-bun");
+    const outDir = join(root, "benchmarks/raw/warm");
+    mkdirSync(harness, { recursive: true });
+    mkdirSync(baseline, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+    for (const name of ["warm.ts", "warm-stats.ts", "warm-measure.ts", "warm-routes.ts", "warm-process.ts", "evidence.ts"]) {
+      copyFileSync(join(import.meta.dir, name), join(harness, name));
+    }
+    writeFileSync(join(baseline, "server.ts"), `Bun.serve({ hostname: "127.0.0.1", port: Number(process.env.PORT), fetch: () => new Response("ok") });`);
+    const summarySentinel = '{"evidenceStatus":"provisional","sentinel":"summary"}\n';
+    const manifestSentinel = '{"sentinel":"manifest"}\n';
+    writeFileSync(join(outDir, "summary.json"), summarySentinel);
+    writeFileSync(join(outDir, "evidence-manifest.json"), manifestSentinel);
+    // Another writer holds the output directory.
+    writeFileSync(
+      join(outDir, ".evidence-writer.lock"),
+      JSON.stringify({ pid: 424242, owner: "warm pid=424242", token: "held", acquiredAt: "2026-12-18T00:00:00.000Z" }) + "\n",
+    );
+    const proc = Bun.spawn(["bun", join(harness, "warm.ts")], {
+      cwd: root,
+      env: {
+        ...process.env, WARM_CANDIDATES: "raw-bun", WARM_DURATION: "1", WARM_REPETITIONS: "1",
+        WARM_CONCURRENCY: "1", WARM_RUN_ID: "held-lock", WARM_SEED: "42", WARM_SUBJECT_SHA: "",
+      },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const timeout = setTimeout(() => proc.kill("SIGKILL"), 25_000);
+    const [exit, , stderr] = await Promise.all([
+      proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+    ]);
+    clearTimeout(timeout);
+    expect(exit).not.toBe(0);
+    expect(stderr).toContain("already has a writer");
+    // Refusal is total: neither the summary pointer nor the manifest moved.
+    expect(readFileSync(join(outDir, "summary.json"), "utf8")).toBe(summarySentinel);
+    expect(readFileSync(join(outDir, "evidence-manifest.json"), "utf8")).toBe(manifestSentinel);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);

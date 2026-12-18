@@ -11,12 +11,12 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync,
 import { availableParallelism, cpus, hostname, release, type as osType, version as osVersion } from "node:os";
 import {
   acquireEvidenceWriterLock,
-  appendManifestEntry,
   artifactDigestOf,
   candidateIdentityDrift,
   canonicalJson,
   controlIdentityRecord,
   pruneCheckpointGenerations,
+  publishFinalEvidence,
   readManifestChain,
   selectIncumbent,
   sha256Hex,
@@ -544,11 +544,14 @@ async function runWarm(outDir: string) {
   // SHA-256/bytes. An interruption between the writes leaves the previous
   // summary describing the previous raw generation — never a stale summary
   // over newer raw rows.
-  const persist = () => {
+  // Build one checkpoint (raw generation + summary object) for a given
+  // evidence status without publishing anything. persist() publishes it
+  // as the mutable pointer; finalize builds the final-status variant
+  // separately so the pointer can stay provisional until the manifest
+  // entry binding the final bytes is committed and verified.
+  const buildCheckpoint = (status: string) => {
     const rawData = results.map((row) => JSON.stringify(row)).join("\n") + (results.length ? "\n" : "");
     const rawFile = `${runId}.${sha256Hex(rawData).slice(0, 16)}.jsonl`;
-    lastRawPath = `${outDir}/${rawFile}`;
-    lastRawRelative = `benchmarks/raw/warm/${rawFile}`;
     const summary = {
       format: "velqu-warm-load-v6-goodput-accounting",
       methodologyVersion: WARM_METHODOLOGY_VERSION,
@@ -591,7 +594,7 @@ async function runWarm(outDir: string) {
       plannedCells,
       completedCells: results.length,
       partial: results.length < plannedCells,
-      evidenceStatus,
+      evidenceStatus: status,
       stoppedEarly,
       stopReason,
       generatedAt: new Date().toISOString(),
@@ -610,13 +613,19 @@ async function runWarm(outDir: string) {
       evidenceManifest: { path: manifestRelative, identityAvailable: manifestIdentityAvailable },
       results,
     };
+    return { rawData, rawFile, rawRelative: `benchmarks/raw/warm/${rawFile}`, summary };
+  };
+  const persist = () => {
+    const checkpoint = buildCheckpoint(evidenceStatus);
+    lastRawPath = `${outDir}/${checkpoint.rawFile}`;
+    lastRawRelative = checkpoint.rawRelative;
     // raw/rawSha256/rawBytes are bound by writeCheckpoint at commit time.
     writeCheckpoint({
       summaryPath,
       rawPath: lastRawPath,
       rawRelativePath: lastRawRelative,
-      rawData,
-      summary,
+      rawData: checkpoint.rawData,
+      summary: checkpoint.summary,
     });
     // Bound intermediate retention: each persist writes a new full-prefix
     // raw generation, so without pruning retained bytes grow quadratically
@@ -625,7 +634,7 @@ async function runWarm(outDir: string) {
     // evidence is never pruned). If the manifest cannot be read, retain
     // everything — pruning must never guess what history needs.
     try {
-      const keep = new Set<string>([rawFile]);
+      const keep = new Set<string>([checkpoint.rawFile]);
       for (const entry of readManifestChain(manifestPath))
         for (const artifact of entry.artifacts) keep.add(artifact.path.split("/").pop()!);
       pruneCheckpointGenerations(outDir, runId, keep);
@@ -660,23 +669,37 @@ async function runWarm(outDir: string) {
     const incumbent = selectIncumbent(chain, runId);
     const complete =
       !stoppedEarly && results.length === plannedCells && results.every((row) => row.valid === true);
-    // Finalized status is part of the archived summary bytes: set it and
-    // persist BEFORE the immutable summary is read/bound, never rewrite
-    // the mutable pointer to a status the archive does not carry.
     // Dependency-bearing Bun controls resolve live packages, so runs
     // selecting them are descoped from supersession (attempt only).
     const dependencyBearing = candidates.some((c) => c.id === "elysia2" || c.id === "lugas");
-    evidenceStatus = !complete ? "attempt-incomplete" : dependencyBearing ? "attempt-dependency-bearing" : "validated";
+    const finalStatus = !complete ? "attempt-incomplete" : dependencyBearing ? "attempt-dependency-bearing" : "validated";
+    // Publication invariant: the mutable summary.json pointer stays
+    // provisional until the manifest entry binding the final bytes is
+    // appended and verified (publishFinalEvidence). Persist the
+    // provisional checkpoint first (raw generation + provisional
+    // pointer), then build the final-status summary bytes separately —
+    // never persist the final status into the pointer before commit, or
+    // a stop between persist and manifest append would leave a
+    // validated summary no committed entry binds.
+    evidenceStatus = "provisional";
     persist();
+    const finalCheckpoint = buildCheckpoint(finalStatus);
+    const finalSummary = {
+      ...finalCheckpoint.summary,
+      raw: finalCheckpoint.rawRelative,
+      rawSha256: sha256Hex(finalCheckpoint.rawData),
+      rawBytes: Buffer.byteLength(finalCheckpoint.rawData),
+    };
     // Immutable per-run summary for the manifest, separate from the mutable
     // summary.json checkpoint pointer: a later run (or its first partial
     // checkpoint) overwrites summary.json, and this entry must still verify
     // against the exact summary bytes it bound. Content-addressed, so a
-    // rerun with identical bytes reuses the same file.
-    const summaryBytes = readFileSync(summaryPath, "utf8");
+    // rerun with identical bytes reuses the same file. publishFinalEvidence
+    // writes it, appends+verifies the entry, and only then publishes
+    // these exact bytes as the compatibility pointer.
+    const summaryBytes = JSON.stringify(finalSummary, null, 2);
     const immutableSummaryFile = `${runId}.summary.${sha256Hex(summaryBytes).slice(0, 16)}.json`;
     const immutableSummaryRelative = `benchmarks/raw/warm/${immutableSummaryFile}`;
-    writeImmutableFile(`${outDir}/${immutableSummaryFile}`, summaryBytes);
     // Retain the verified build-attestation bytes immutably alongside the
     // evidence and bind them as an entry artifact: an offline reader must
     // be able to recheck the attestation from the archived evidence alone,
@@ -737,7 +760,7 @@ async function runWarm(outDir: string) {
       comparisonRecord,
       artifacts: [
         artifactDigestOf(lastRawRelative, readFileSync(lastRawPath)),
-        artifactDigestOf(immutableSummaryRelative, readFileSync(`${outDir}/${immutableSummaryFile}`)),
+        artifactDigestOf(immutableSummaryRelative, summaryBytes),
         ...(attestationArtifact ? [attestationArtifact] : []),
       ],
       capturedAt: new Date().toISOString(),
@@ -755,7 +778,16 @@ async function runWarm(outDir: string) {
     } else if (!complete || incumbent || dependencyBearing) {
       input.runRole = "attempt";
     }
-    const entry = appendManifestEntry(manifestPath, input);
+    const entry = publishFinalEvidence({
+      summaryPath,
+      immutableSummaryPath: `${outDir}/${immutableSummaryFile}`,
+      immutableSummaryRelativePath: immutableSummaryRelative,
+      immutableSummaryBytes: summaryBytes,
+      manifestPath,
+      input,
+      verifyBaseDir: ROOT,
+    });
+    evidenceStatus = finalStatus;
     console.log(
       `evidence manifest ${manifestRelative}: appended ${entry.entryDigest} (tip anchor)` +
         (entry.runRole === "attempt"

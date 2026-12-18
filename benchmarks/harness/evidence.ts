@@ -724,3 +724,57 @@ export function readCheckpoint(summaryPath: string, baseDir: string): Checkpoint
     );
   return summary;
 }
+
+/**
+ * Publish finalized evidence without ever exposing a final-status summary
+ * that no committed manifest entry binds.
+ *
+ * Order is the invariant:
+ *   1. final summary bytes go to their separate immutable file;
+ *   2. the manifest entry binding those exact bytes is appended;
+ *   3. the committed entry is re-read and every bound artifact re-hashed;
+ *   4. only then is the mutable compatibility pointer (summary.json)
+ *      atomically replaced with the final bytes.
+ * Until step 4 the pointer keeps whatever provisional checkpoint the
+ * caller last persisted, so a stop or failure at any earlier step leaves
+ * no validated/final summary visible without a committed manifest entry.
+ * The immutable final file may remain unreferenced; it is inert.
+ * `afterImmutableWrite` is a test seam for the pre-commit window.
+ * Caller must hold acquireEvidenceWriterLock for the output directory.
+ */
+export function publishFinalEvidence(opts: {
+  /** Mutable compatibility pointer, published last. */
+  summaryPath: string;
+  immutableSummaryPath: string;
+  /** Repo-relative path the manifest entry binds for the immutable summary. */
+  immutableSummaryRelativePath: string;
+  immutableSummaryBytes: string;
+  manifestPath: string;
+  input: EvidenceEntryInput;
+  /** Base dir bound artifact paths resolve against, for verification. */
+  verifyBaseDir: string;
+  afterImmutableWrite?: () => void;
+}): EvidenceEntry {
+  // The entry must bind the exact final bytes being published; refuse
+  // before any write if the caller's digest disagrees with them.
+  const bound = opts.input.artifacts.find((a) => a.path === opts.immutableSummaryRelativePath);
+  const actual = artifactDigestOf(opts.immutableSummaryRelativePath, opts.immutableSummaryBytes);
+  if (!bound || bound.sha256 !== actual.sha256 || bound.bytes !== actual.bytes)
+    fail(
+      `manifest entry does not bind the final summary bytes at ${opts.immutableSummaryRelativePath} ` +
+        `(entry binds ${bound ? `${bound.sha256}/${bound.bytes}` : "nothing"}, final bytes hash ${actual.sha256}/${actual.bytes}); ` +
+        `refusing to publish a final summary no committed entry can verify`,
+    );
+  writeImmutableFile(opts.immutableSummaryPath, opts.immutableSummaryBytes);
+  opts.afterImmutableWrite?.();
+  const entry = appendManifestEntry(opts.manifestPath, opts.input);
+  // Verify the commit, not the intent: the entry must be present in the
+  // re-read chain and every artifact it binds must re-hash to its digest
+  // before the pointer may carry the final status.
+  const chain = readManifestChain(opts.manifestPath);
+  if (!chain.some((e) => e.entryDigest === entry.entryDigest))
+    fail(`manifest entry ${entry.entryDigest} missing after append; refusing to publish final summary`);
+  verifyEntryArtifacts(entry, opts.verifyBaseDir);
+  writeFileAtomic(opts.summaryPath, opts.immutableSummaryBytes);
+  return entry;
+}

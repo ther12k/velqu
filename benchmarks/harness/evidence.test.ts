@@ -12,6 +12,7 @@ import {
   currentEntries,
   entryIsComplete,
   pruneCheckpointGenerations,
+  publishFinalEvidence,
   readCheckpoint,
   readManifestChain,
   selectIncumbent,
@@ -401,6 +402,83 @@ describe("evidence manifest chain", () => {
     expect(artifactDigestOf(file, readFileSync(join(dir, file))).sha256).toBe(sha256Hex(bytes));
     // A lossy UTF-8 round-trip of the same payload is different bytes: refused.
     expect(() => writeImmutableFile(join(dir, file), bytes.toString("utf8"))).toThrow(/different bytes/);
+  });
+
+  test("final publication: failure before manifest commit leaves provisional pointer, no validated summary", () => {
+    const dir = mkdtempSync(join(tmpdir(), "velqu-publish-final-"));
+    const summaryPath = join(dir, "summary.json");
+    const manifestPath = join(dir, "evidence-manifest.json");
+    // Provisional checkpoint is the visible pointer before finalize.
+    const rawData = '{"row":1}\n';
+    const rawFile = `run.${sha256Hex(rawData).slice(0, 16)}.jsonl`;
+    writeCheckpoint({
+      summaryPath,
+      rawPath: join(dir, rawFile),
+      rawRelativePath: rawFile,
+      rawData,
+      summary: { runId: "run", evidenceStatus: "provisional" },
+    });
+    const finalBytes = JSON.stringify(
+      { runId: "run", evidenceStatus: "validated", raw: rawFile, rawSha256: sha256Hex(rawData), rawBytes: rawData.length },
+      null,
+      2,
+    );
+    const immutableFile = `run.summary.${sha256Hex(finalBytes).slice(0, 16)}.json`;
+    const publish = (afterImmutableWrite?: () => void) =>
+      publishFinalEvidence({
+        summaryPath,
+        immutableSummaryPath: join(dir, immutableFile),
+        immutableSummaryRelativePath: immutableFile,
+        immutableSummaryBytes: finalBytes,
+        manifestPath,
+        input: input({
+          label: "run:run",
+          runId: "run",
+          runRole: "primary",
+          artifacts: [artifactDigestOf(rawFile, rawData), artifactDigestOf(immutableFile, finalBytes)],
+        }),
+        verifyBaseDir: dir,
+        afterImmutableWrite,
+      });
+
+    // Stop in the pre-commit window (immutable final bytes written,
+    // manifest not yet appended): pointer must still be provisional and
+    // no manifest entry may exist — never a validated summary without a
+    // committed entry binding it.
+    expect(() =>
+      publish(() => {
+        throw new Error("simulated stop before manifest append");
+      }),
+    ).toThrow(/simulated stop/);
+    expect(existsSync(join(dir, immutableFile))).toBe(true); // inert orphan
+    expect(existsSync(manifestPath)).toBe(false);
+    const pointer = JSON.parse(readFileSync(summaryPath, "utf8"));
+    expect(pointer.evidenceStatus).toBe("provisional");
+    expect(readCheckpoint(summaryPath, dir).evidenceStatus).toBe("provisional");
+
+    // Successful publish: entry committed+verified first, then the
+    // pointer becomes exactly the immutable final bytes.
+    const entry = publish();
+    expect(readManifestChain(manifestPath).map((e) => e.entryDigest)).toEqual([entry.entryDigest]);
+    verifyEntryArtifacts(entry, dir);
+    expect(readFileSync(summaryPath, "utf8")).toBe(finalBytes);
+    expect(JSON.parse(readFileSync(summaryPath, "utf8")).evidenceStatus).toBe("validated");
+
+    // Entry that does not bind the final bytes is refused before any
+    // write: pointer and manifest stay as committed above.
+    expect(() =>
+      publishFinalEvidence({
+        summaryPath,
+        immutableSummaryPath: join(dir, immutableFile),
+        immutableSummaryRelativePath: immutableFile,
+        immutableSummaryBytes: finalBytes.replace("validated", "attempt-incomplete"),
+        manifestPath,
+        input: input({ artifacts: [artifactDigestOf(rawFile, rawData)] }),
+        verifyBaseDir: dir,
+      }),
+    ).toThrow(/does not bind the final summary bytes/);
+    expect(readFileSync(summaryPath, "utf8")).toBe(finalBytes);
+    expect(readManifestChain(manifestPath)).toHaveLength(1);
   });
 
   test("prune bounds intermediate generations, keeps current + manifest-referenced", () => {
