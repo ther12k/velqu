@@ -3896,24 +3896,23 @@ fn install_natives(
     // M27-008-A: Web Crypto getRandomValues & randomUUID native bridges
     {
         // __velquCryptoGetRandomValues(uint8Array) -> void
-        let f_get_random = move |ctx: rquickjs::Ctx,
-                                 target: rquickjs::TypedArray<u8>|
-              -> rquickjs::Result<()> {
-            if let Some(raw) = target.as_raw() {
-                // SAFETY: The rooted view's raw pointer and length cover only
-                // its offset range. No JS or other backing-store access occurs
-                // during the random fill; the mutable slice is view-bounded.
-                let slice = unsafe { &mut *raw.as_ptr() };
-                q_capabilities::CryptoRandom::get_random_values(slice).map_err(|e| {
-                    rquickjs::Exception::throw_message(&ctx, &format!("RangeError: {e}"))
-                })
-            } else {
-                Err(rquickjs::Exception::throw_message(
-                    &ctx,
-                    "TypeError: target buffer is detached or invalid",
-                ))
-            }
-        };
+        let f_get_random =
+            move |ctx: rquickjs::Ctx, target: rquickjs::TypedArray<u8>| -> rquickjs::Result<()> {
+                if let Some(raw) = target.as_raw() {
+                    // SAFETY: The rooted view's raw pointer and length cover only
+                    // its offset range. No JS or other backing-store access occurs
+                    // during the random fill; the mutable slice is view-bounded.
+                    let slice = unsafe { &mut *raw.as_ptr() };
+                    q_capabilities::CryptoRandom::get_random_values(slice).map_err(|e| {
+                        rquickjs::Exception::throw_message(&ctx, &format!("RangeError: {e}"))
+                    })
+                } else {
+                    Err(rquickjs::Exception::throw_message(
+                        &ctx,
+                        "TypeError: target buffer is detached or invalid",
+                    ))
+                }
+            };
         globals.set(
             "__velquCryptoGetRandomValues",
             Function::new(ctx.clone(), f_get_random)?,
