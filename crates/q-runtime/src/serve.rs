@@ -1444,6 +1444,7 @@ pub fn worker_ops_status(state: &ServeState) -> serde_json::Value {
         "detachedFootprintUnits": fleet.detached_footprint_units,
         "replacementDeferredPhysicalCapacity": fleet.replacement_deferred_physical_capacity,
         "saturationTransitions": fleet.saturation_transitions,
+        "quarantineEvents": fleet.quarantine_events,
         "delivery": {
             "delivered": fleet.delivered,
             "suppressedUntrusted": fleet.suppressed_untrusted,

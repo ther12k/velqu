@@ -912,7 +912,9 @@ and native `/metrics` fleet gauges with closed label sets (still no
 engine mutex on the scrape path). Per-worker state divergence is documented in
 `docs/beta/RUNTIME-PROFILES.md`. Honest gaps: circuit-breaker state per
 route and quarantine events by severity/class are not in this snapshot
-(cumulative poison events remain in ops status);
+(cumulative quarantine transitions are in the snapshot as
+`quarantine_events` / `velqu_quarantine_events_total`, repeats not
+counted; cumulative poison events remain in ops status);
 `physical_bound_reduction_deferred` has no bound-reduction API yet;
 stuck-generation count remains on the drain snapshot, not the fleet
 snapshot. Detector/operator wiring landed after Phase 5:
