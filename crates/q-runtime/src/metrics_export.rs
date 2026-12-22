@@ -295,6 +295,13 @@ fn render_slot_and_fleet_gauges(
         "velqu_saturation_transitions_total {}",
         fleet.saturation_transitions
     );
+    out.push_str("# HELP velqu_quarantine_events_total Cumulative transitions into Quarantined.\n");
+    out.push_str("# TYPE velqu_quarantine_events_total counter\n");
+    let _ = writeln!(
+        out,
+        "velqu_quarantine_events_total {}",
+        fleet.quarantine_events
+    );
     out.push_str("# HELP velqu_replacement_deferred_physical_capacity_total Replacement attempts deferred at the physical bound.\n");
     out.push_str("# TYPE velqu_replacement_deferred_physical_capacity_total counter\n");
     let _ = writeln!(

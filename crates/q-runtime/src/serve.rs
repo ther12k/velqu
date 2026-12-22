@@ -1474,6 +1474,15 @@ pub fn worker_ops_status(state: &ServeState) -> serde_json::Value {
             "exhaustedLatched": w.exhausted_latched,
         })).collect::<Vec<_>>(),
     });
+    // Inserted post-macro: one more field inside json! above
+    // exceeds the macro recursion limit.
+    let mut fleet_json = fleet_json;
+    if let Some(obj) = fleet_json.as_object_mut() {
+        obj.insert(
+            "quarantineEvents".to_string(),
+            serde_json::json!(fleet.quarantine_events),
+        );
+    }
     serde_json::json!({
         // Phase 5 same-population fleet truth (one coordinator
         // lock acquisition): counts/capacities/live partitioned

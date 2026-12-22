@@ -892,6 +892,12 @@ pub struct FleetMetricsSnapshot {
     pub detached_footprint_units: u64,
     pub replacement_deferred_physical_capacity: u64,
     pub saturation_transitions: u64,
+    /// Cumulative transitions into Quarantined (spec Metrics:
+    /// quarantine events). Repeat/idempotent quarantine calls
+    /// on an already-quarantined slot do not count; severity/
+    /// class breakdown remains absent (no severity input on
+    /// the quarantine path yet).
+    pub quarantine_events: u64,
     pub delivered: u64,
     pub suppressed_untrusted: u64,
     /// Admission rejections by reason, index =
@@ -1439,6 +1445,7 @@ struct CoordinatorInner {
     /// unconfigured (saturation not driven, capacity unknown).
     slot_capacities: Vec<u64>,
     saturation_transitions: u64,
+    quarantine_events: u64,
     drain_config: DrainConfig,
     drain: Option<DrainRecord>,
     /// Caller-sampled drain signal applied via `apply_gates_locked`
@@ -1580,7 +1587,9 @@ impl CoordinatorInner {
         };
         if matches!(slot.state(), WorkerState::Ready | WorkerState::Saturated) {
             self.apply_stability_reset_locked(idx, now_ms);
-            let _ = self.slots[idx].apply(WorkerEvent::QuarantineFault);
+            if self.slots[idx].apply(WorkerEvent::QuarantineFault).is_ok() {
+                self.quarantine_events = self.quarantine_events.saturating_add(1);
+            }
             if let Some(rec) = self.recovery.get_mut(idx) {
                 rec.healthy_since_ms = None;
             }
@@ -2258,6 +2267,7 @@ impl AdmissionCoordinator {
                 cursor: 0,
                 slot_capacities,
                 saturation_transitions: 0,
+                quarantine_events: 0,
                 drain_config,
                 drain: None,
                 drain_signalled: false,
@@ -2393,6 +2403,7 @@ impl AdmissionCoordinator {
             detached_footprint_units: 0,
             replacement_deferred_physical_capacity: g.replacement_deferred_count,
             saturation_transitions: g.saturation_transitions,
+            quarantine_events: g.quarantine_events,
             delivered: g.delivered_count,
             suppressed_untrusted: g.suppressed_count,
             rejections: g.rejections,
@@ -7244,6 +7255,19 @@ mod tests {
         assert_eq!(m.workers[0].state, WorkerState::Ready);
         assert_eq!(m.saturation_transitions, 2);
         drop(held);
+    }
+
+    #[test]
+    fn quarantine_events_count_transitions_not_repeats() {
+        let c = AdmissionCoordinator::new(2, 100);
+        assert_eq!(c.metrics_snapshot().quarantine_events, 0);
+        c.quarantine(0);
+        c.quarantine(0);
+        assert_eq!(c.metrics_snapshot().quarantine_events, 1);
+        c.quarantine(1);
+        let m = c.metrics_snapshot();
+        assert_eq!(m.quarantine_events, 2);
+        assert_eq!(m.workers_quarantined, 2);
     }
 
     #[test]
