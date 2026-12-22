@@ -3267,16 +3267,14 @@ fn install_natives(
                     m.body.clone().unwrap_or_default()
                 })
                 .map_err(|_| rquickjs::Exception::throw_message(&ctx, "request handle expired"))?;
-            // SAFETY (reviewed FFI boundary): `target` is a live Uint8Array
-            // owned by this native call on this worker thread; its backing
-            // store was pre-allocated from the same body snapshot and nothing
-            // else can alias it while we hold the only reference.
-            unsafe {
-                if let Some(buf) = target.as_bytes() {
-                    let n = body.len().min(buf.len());
-                    if n > 0 {
-                        std::ptr::copy_nonoverlapping(body.as_ptr(), buf.as_ptr() as *mut u8, n);
-                    }
+            if let Some(raw) = target.as_raw() {
+                let n = body.len().min(raw.len());
+                // SAFETY: The raw view pointer includes its offset and length.
+                // The live array stays rooted on this worker thread; no JS or
+                // other access to the backing store occurs during this copy.
+                // The body is independent storage and n is bounded by both.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(body.as_ptr(), raw.as_ptr() as *mut u8, n);
                 }
             }
             Ok(())
@@ -3809,15 +3807,13 @@ fn install_natives(
                                   target: rquickjs::TypedArray<u8>|
               -> rquickjs::Result<()> {
             let bytes = source.as_bytes();
-            // SAFETY: The live typed array belongs to this native call on the
-            // worker thread; no JS re-entry occurs while the slice is live,
-            // and the copy is bounded by buf.len().
-            if let Some(buf) = unsafe { target.as_bytes() } {
-                let n = bytes.len().min(buf.len());
-                if n > 0 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_ptr() as *mut u8, n);
-                    }
+            if let Some(raw) = target.as_raw() {
+                let n = bytes.len().min(raw.len());
+                // SAFETY: The rooted view supplies its offset and length; no JS
+                // or other backing-store access occurs during the bounded copy.
+                // The Rust string is independent of the JS backing store.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), raw.as_ptr() as *mut u8, n);
                 }
                 Ok(())
             } else {
@@ -3837,12 +3833,11 @@ fn install_natives(
                                   source: String,
                                   target: rquickjs::TypedArray<u8>|
               -> rquickjs::Result<Vec<f64>> {
-            // SAFETY: The live typed array belongs to this native call on the
-            // worker thread; no JS re-entry occurs while the slice is live,
-            // and the output slice is bounded by buf.len().
-            if let Some(buf) = unsafe { target.as_bytes() } {
-                let slice =
-                    unsafe { std::slice::from_raw_parts_mut(buf.as_ptr() as *mut u8, buf.len()) };
+            if let Some(raw) = target.as_raw() {
+                // SAFETY: The rooted view's raw pointer and length cover only
+                // its offset range. No JS or other backing-store access occurs
+                // while the mutable slice is live; source is independent Rust data.
+                let slice = unsafe { &mut *raw.as_ptr() };
                 let (read, written) = q_capabilities::TextEncoderModel::encode_into(&source, slice);
                 Ok(vec![read as f64, written as f64])
             } else {
@@ -3904,12 +3899,11 @@ fn install_natives(
         let f_get_random = move |ctx: rquickjs::Ctx,
                                  target: rquickjs::TypedArray<u8>|
               -> rquickjs::Result<()> {
-            // SAFETY: The live typed array belongs to this native call on the
-            // worker thread; no JS re-entry occurs while the slice is live,
-            // and the output slice is bounded by buf.len().
-            if let Some(buf) = unsafe { target.as_bytes() } {
-                let slice =
-                    unsafe { std::slice::from_raw_parts_mut(buf.as_ptr() as *mut u8, buf.len()) };
+            if let Some(raw) = target.as_raw() {
+                // SAFETY: The rooted view's raw pointer and length cover only
+                // its offset range. No JS or other backing-store access occurs
+                // during the random fill; the mutable slice is view-bounded.
+                let slice = unsafe { &mut *raw.as_ptr() };
                 q_capabilities::CryptoRandom::get_random_values(slice).map_err(|e| {
                     rquickjs::Exception::throw_message(&ctx, &format!("RangeError: {e}"))
                 })
@@ -4455,6 +4449,23 @@ mod tests {
                 )
                 .unwrap());
 
+            // Direct native fill respects offset, guard bytes, and an empty view.
+            assert!(ctx.eval::<bool, _>(r#"(() => {
+                const dst = new Uint8Array([9, 9, 9, 9, 9]);
+                __velquTextEncodeFill('abc', dst.subarray(1, 3));
+                __velquTextEncodeFill('x', dst.subarray(3, 3));
+                return dst.join(',') === '9,97,98,9,9';
+            })()"#).unwrap());
+            // Partial UTF-8 writes report UTF-16 input units and preserve guards.
+            assert!(ctx.eval::<bool, _>(r#"(() => {
+                const dst = new Uint8Array([9, 9, 9, 9, 9]);
+                const result = new TextEncoder().encodeInto('AéZ', dst.subarray(1, 3));
+                const empty = new TextEncoder().encodeInto('x', dst.subarray(3, 3));
+                return result.read === 1 && result.written === 1 &&
+                    empty.read === 0 && empty.written === 0 &&
+                    dst.join(',') === '9,65,9,9,9';
+            })()"#).unwrap());
+
             // Test TextDecoder decode
             assert!(ctx
                 .eval::<bool, _>(
@@ -4629,6 +4640,16 @@ mod tests {
                 return u.some(b => b !== 0);
             })()";
             assert!(ctx.eval::<bool, _>(code1).unwrap());
+
+            // Subview and empty fill leave deterministic guard bytes untouched.
+            assert!(ctx.eval::<bool, _>(r#"(() => {
+                const dst = new Uint8Array([71, 72, 73, 74, 75, 76]);
+                const view = dst.subarray(2, 4);
+                const empty = dst.subarray(4, 4);
+                return crypto.getRandomValues(view) === view &&
+                    crypto.getRandomValues(empty) === empty &&
+                    dst[0] === 71 && dst[1] === 72 && dst[4] === 75 && dst[5] === 76;
+            })()"#).unwrap());
 
             // Test crypto.randomUUID generates valid RFC 4122 v4 UUID
             let code2 = "(() => {

@@ -48,7 +48,13 @@ def classify_target_mismatch(name, drift, dirty):
         return ("note", f"{name}: hash mismatch is expected staleness — runtime build inputs changed since the capture commit; refresh via scripts/benchmark + scripts/refresh-benchmark-manifest.py at the next evidence checkpoint")
     return ("error", f"manifest: hash mismatch for {name} with no runtime-input drift since the capture — reproducibility failure on this host (toolchain or flag divergence; docs/production/REBUILD.md)")
 
-def artifact_hash_finding(root, name, artifact):
+# This one capture predates the engine upgrade; never extend this exception to
+# new manifests without retaining and validating their own captured artifacts.
+HISTORICAL_PROOF_CAPTURE = "cf1490383fe5696e72a95165ee3ef8820e38d55e"
+HISTORICAL_PROOF_SHA256 = "9ca122bd5e448c7cfd643dc96e4587db551fff84858fabb2b2037787bf1c2f28"
+
+
+def artifact_hash_finding(root, name, artifact, captured_commit=""):
     """Check retained evidence strictly; label ignored generated outputs as historical.
 
     Git's normal check-ignore respects the index: a tracked file remains strict
@@ -63,7 +69,9 @@ def artifact_hash_finding(root, name, artifact):
         return ("ok", "")
     # verify regenerates this CLI output in place; other ignored paths are not
     # automatically evidence-free generated outputs and remain hash-strict.
-    if name == "proofPack" and rel == "examples/proof/dist/app.qpack" and is_sha256(expected):
+    if (name == "proofPack" and rel == "examples/proof/dist/app.qpack"
+            and captured_commit == HISTORICAL_PROOF_CAPTURE
+            and expected == HISTORICAL_PROOF_SHA256):
         ignored = subprocess.run(["git", "check-ignore", "-q", "--", rel], cwd=root,
                                  capture_output=True)
         if ignored.returncode == 0:
@@ -386,7 +394,7 @@ if manifest:
                 else:
                     errors.append(message)
                 continue
-            kind, message = artifact_hash_finding(ROOT, name, artifact)
+            kind, message = artifact_hash_finding(ROOT, name, artifact, captured_commit)
             if kind == "note":
                 print(f"note: {message}", file=sys.stderr)
             elif kind == "error":
