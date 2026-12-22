@@ -18,7 +18,7 @@ fails closed on missing external license metadata
 verdict `PASS_WITH_DISCLOSURE`); the network stack is pinned to a minimal
 feature set with an existing upgrade rule and CVE reviewer checklist
 (`docs/reports/m28-002-d-maintenance-security.md`); the engine and binding
-are pinned (quickjs-ng 0.15.1 via rquickjs =0.12.2, AGENTS.md constraint 1);
+are pinned (quickjs-ng 0.18.0 via rquickjs =0.15.0, AGENTS.md constraint 1);
 `Cargo.lock` and `bun.lock` are committed and CI installs frozen. What was
 missing is the *policy*: admission rules, upgrade cadence, and
 audit-triggering events, stated normatively in one place.

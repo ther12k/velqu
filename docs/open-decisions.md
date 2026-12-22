@@ -25,7 +25,7 @@ status: active
 | ID | Decision | Default chosen | Rationale / ADR |
 |---|---|---|---|
 | ID-001 | HTTP stack | hyper 1.x + hyper-util + tokio | master prompt §9: mature libraries, custom transport out of thesis |
-| ID-002 | Engine binding | rquickjs =0.12.2 vendoring quickjs-ng 0.15.1, single worker OS thread | ADR-0006/0008; pinned exactly; bytecode optional and version-matched if enabled |
+| ID-002 | Engine binding | rquickjs =0.15.0 vendoring quickjs-ng 0.18.0, single worker OS thread | ADR-0006/0008; pinned exactly; bytecode optional and version-matched if enabled |
 | ID-003 | Worker model | one dedicated OS thread owning the JS runtime; commands via channels; native ops complete back onto the worker loop | deterministic, no cross-thread JS value leakage, easy generation checks |
 | ID-004 | Pack format | single-file JSON `app.qpack` v1 (`docs/specs/pack-format-v1.md`) with embedded bundle + sourcemap + sha256 integrity | simple, inspectable, deterministic hashing |
 | ID-005 | Compiler strategy | TypeScript compiler API static analysis + Bun.build bundling; bundle registers handlers at runtime load | no app dry-run; handler table verified at load |

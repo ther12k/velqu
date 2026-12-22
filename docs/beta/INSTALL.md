@@ -21,8 +21,8 @@ source-distributed — this page covers building it.
 
 - Linux x86_64 with glibc (beta target).
 - Rust stable (`cargo`) and Bun 1.4 (build/dev tooling only — production
-  execution is the Rust binary and its embedded quickjs-ng 0.15.1 engine
-  via rquickjs 0.12.2).
+  execution is the Rust binary and its embedded quickjs-ng 0.18.0 engine
+  via rquickjs 0.15.0).
 - A trusted build: authenticity checks live in your deployment pipeline,
   not in the pack (ADR-0026).
 

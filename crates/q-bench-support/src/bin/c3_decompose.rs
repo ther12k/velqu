@@ -352,7 +352,6 @@ fn main() {
         checked: 0,
         counts: None,
     };
-    let mut jobs_pumped: u64 = 0;
     ctx.with(|ctx| -> rquickjs::Result<()> {
         ctx.eval::<(), _>(RAW_SCRIPT)?;
         let sync_fn: rquickjs::Function = ctx.globals().get("__tierASync")?;
@@ -377,9 +376,7 @@ fn main() {
             .call::<_, rquickjs::Value>((wrapper_value.clone(),))?
             .get()
             .unwrap();
-        while ctx.execute_pending_job() {
-            jobs_pumped += 1;
-        }
+        ctx.drain_jobs().expect("pending job failed");
         let obj = promise
             .result::<rquickjs::Object>()
             .expect("settled")
@@ -395,7 +392,7 @@ fn main() {
                 .call::<_, rquickjs::Value>((wrapper_value.clone(),))?
                 .get()
                 .unwrap();
-            while ctx.execute_pending_job() {}
+            ctx.drain_jobs().expect("pending job failed");
         }
         // timed: A_sync — call, read field (boundary: result consumed)
         for _ in 0..batches {
@@ -412,8 +409,6 @@ fn main() {
         }
         // timed: A_async — call, pump jobs to settlement, read field
         // (boundary: promise result consumed — same logical boundary)
-        let jobs_before = jobs_pumped;
-        let mut ops_done = 0u64;
         for _ in 0..batches {
             let t0 = Instant::now();
             let mut sink = 0u64;
@@ -422,21 +417,17 @@ fn main() {
                     .call::<_, rquickjs::Value>((wrapper_value.clone(),))?
                     .get()
                     .unwrap();
-                while ctx.execute_pending_job() {
-                    jobs_pumped += 1;
-                }
+                ctx.drain_jobs().expect("pending job failed");
                 let obj = p.result::<rquickjs::Object>().expect("settled").expect("fulfilled");
                 sink += obj.get::<_, String>("message")?.len() as u64;
-                ops_done += 1;
             }
             assert!(sink > 0);
             tier_a_async
                 .samples
                 .push(t0.elapsed().as_secs_f64() * 1e6 / a_ops as f64);
         }
-        tier_a_async.counts = Some(json!({
-            "jobs_pumped": ((jobs_pumped - jobs_before) as f64 / ops_done as f64 * 100.0).round() / 100.0,
-        }));
+        // rquickjs 0.15 drains the queue without exposing a job count.
+        tier_a_async.counts = Some(json!({ "jobs_pumped": null }));
         Ok(())
     })
     .expect("tier A evaluation");

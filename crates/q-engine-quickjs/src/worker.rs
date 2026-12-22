@@ -1025,7 +1025,7 @@ impl WorkerInner {
                         // Drain the promise job(s) bounded.
                         let mut drained = false;
                         for _ in 0..100 {
-                            match self.rt.execute_pending_job() {
+                            match self.execute_one_job() {
                                 Ok(true) => continue,
                                 Ok(false) => {
                                     drained = true;
@@ -2102,6 +2102,31 @@ impl WorkerInner {
         }
     }
 
+    /// Execute at most one job, retaining the scheduler's per-job budget checks.
+    fn execute_one_job(&self) -> Result<bool, ()> {
+        self.ctx.with(|ctx| {
+            // SAFETY: The worker owns this runtime and context on its worker
+            // thread. Context::with holds the runtime lock, as for drain_jobs.
+            // QuickJS reports a borrowed failing context; clear and free its
+            // exception while the lock is held so it cannot remain pending.
+            unsafe {
+                let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                let mut failed_ctx = std::ptr::null_mut();
+                match rquickjs::qjs::JS_ExecutePendingJob(rt, &mut failed_ctx) {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    _ => {
+                        if !failed_ctx.is_null() {
+                            let exception = rquickjs::qjs::JS_GetException(failed_ctx);
+                            rquickjs::qjs::JS_FreeValue(failed_ctx, exception);
+                        }
+                        Err(())
+                    }
+                }
+            }
+        })
+    }
+
     /// Drain queued QuickJS jobs under an explicit invocation-scoped budget.
     /// This function owns deadline arming and cleanup on every path — callers
     /// must not touch sync_deadline around it (M2.2.1-r2).
@@ -2160,7 +2185,7 @@ impl WorkerInner {
                 };
             }
             *self.sync_deadline.lock().unwrap() = Some(effective_deadline);
-            let result = self.rt.execute_pending_job();
+            let result = self.execute_one_job();
             *self.sync_deadline.lock().unwrap() = None;
             executed += 1;
             let job_interrupted = self.shared.interrupted.swap(false, Ordering::SeqCst);
@@ -2203,7 +2228,7 @@ impl WorkerInner {
                 return DrainOutcome::RuntimeQuarantined;
             }
             *self.sync_deadline.lock().unwrap() = Some(deadline);
-            let result = self.rt.execute_pending_job();
+            let result = self.execute_one_job();
             *self.sync_deadline.lock().unwrap() = None;
             executed += 1;
             if result.is_err() {
@@ -2231,7 +2256,7 @@ impl WorkerInner {
         const MAX_KILL_ROUND: usize = 1_000;
         while self.rt.is_job_pending() && handled < MAX_KILL_ROUND {
             *self.sync_deadline.lock().unwrap() = Some(past);
-            let result = self.rt.execute_pending_job();
+            let result = self.execute_one_job();
             *self.sync_deadline.lock().unwrap() = None;
             handled += 1;
             if result.is_err() {

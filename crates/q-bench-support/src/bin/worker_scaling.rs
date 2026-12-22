@@ -672,7 +672,7 @@ fn main() {
     }
     let summary = json!({
         "format": "velqu-worker-scaling-v4",
-        "engine": "quickjs-ng/0.15.1 via rquickjs 0.12.2",
+        "engine": "quickjs-ng/0.18.0 via rquickjs 0.15.0",
         "workloads": workloads_out,
         "workerCounts": WORKER_COUNTS,
         "repetitionsPerConfig": REPETITIONS,

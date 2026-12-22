@@ -10,8 +10,8 @@ only after local gates pass.
 
 ## Non-negotiable architectural constraints
 
-1. Production execution is Rust + a QuickJS-family engine (quickjs-ng 0.15.1 via
-   rquickjs =0.12.2, pinned). Bun is dev/package/test tooling only.
+1. Production execution is Rust + a QuickJS-family engine (quickjs-ng 0.18.0 via
+   rquickjs =0.15.0, pinned). Bun is dev/package/test tooling only.
 2. Rust routes by method/path before JavaScript handler execution.
 3. Exactly one QuickJS worker for M1/M2.
 4. The compiler never dry-runs the application: no service factories, no side

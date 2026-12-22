@@ -14,13 +14,13 @@ lock.**
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![bun](https://img.shields.io/badge/Bun-1.4.0-black)
 ![typescript](https://img.shields.io/badge/TypeScript-5.9.3-3178C6)
-![engine](https://img.shields.io/badge/quickjs--ng-0.15.1-8A2BE2)
+![engine](https://img.shields.io/badge/quickjs--ng-0.18.0-8A2BE2)
 ![rust](https://img.shields.io/badge/Rust-1.96-DEA584)
 
 The Rust host routes by method/path and enforces bounded queues, bodies,
 heap, stack, and deadlines **before any JavaScript runs**. Handlers are
-authored in TypeScript and executed by quickjs-ng 0.15.1 (via
-rquickjs 0.12.2) embedded in the host. A single schema contract produces
+authored in TypeScript and executed by quickjs-ng 0.18.0 (via
+rquickjs 0.15.0) embedded in the host. A single schema contract produces
 generated types, runtime validation, the Treaty client, OpenAPI, and the
 contract lock — one source of truth, no drift.
 
@@ -181,7 +181,7 @@ Verified against the pinned toolchain on Linux x86_64:
 | Rust (release builds) | 1.96.0 |
 | Bun (dev/package/test tooling only) | 1.4.0 |
 | TypeScript | 5.9.3 |
-| quickjs-ng (embedded, pinned) | 0.15.1 |
+| quickjs-ng (embedded, pinned) | 0.18.0 |
 | wasm-bindgen (browser kernel ABI) | 0.2.108 |
 
 Beta deployment target is Linux x86_64

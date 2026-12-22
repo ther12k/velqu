@@ -11,7 +11,7 @@ matched raw evidence under `benchmarks/raw/` (none is implied here).
 |---|---|
 | schema contract (your `app.ts` + `defineApp/defineModule`) | single source of truth: types, runtime validation, Treaty clients, OpenAPI, contract lock, RoutePlan |
 | `app.qpack` (QPack) | verified deployment unit: QuickJS bytecode + route plan + schema manifest + capability inventory, hash-bound and signed-checkable |
-| `velqu-runtime` / `velqu-standalone` | static Rust binary embedding quickjs-ng 0.15.1 via rquickjs =0.12.2 (pinned) |
+| `velqu-runtime` / `velqu-standalone` | static Rust binary embedding quickjs-ng 0.18.0 via rquickjs =0.15.0 (pinned) |
 
 The compiler derives everything from the contract without dry-running
 the application: route discovery has no side effects, no service

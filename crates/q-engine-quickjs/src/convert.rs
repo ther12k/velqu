@@ -107,5 +107,7 @@ pub fn engine_stringify<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Result
 /// Read a JS Uint8Array as bytes (pre-serialized response path).
 pub fn js_to_bytes(v: &Value<'_>) -> Option<Vec<u8>> {
     let ta: TypedArray<'_, u8> = v.clone().get().ok()?;
-    Some(ta.as_bytes()?.to_vec())
+    // SAFETY: Copy immediately without entering JS or allowing the buffer to be
+    // detached, resized, or mutated while the borrowed slice is live.
+    Some(unsafe { ta.as_bytes()? }.to_vec())
 }

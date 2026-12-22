@@ -37,7 +37,7 @@ bench-direct = ["q-engine-quickjs/bench-direct"]
 
 [dependencies]
 # tier-A of q-c3-decompose drives a bare quickjs context directly
-rquickjs = { version = "=0.12.2", features = ["full-async"] }
+rquickjs = { version = "=0.15.0", features = ["full-async"] }
 q-capabilities = { workspace = true }
 q-engine = { workspace = true }
 q-engine-quickjs = { workspace = true }

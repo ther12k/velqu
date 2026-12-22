@@ -393,7 +393,7 @@ fn main() {
         "{}",
         json!({
             "format": "velqu-bridge-bench-v1",
-            "engine": format!("{}/{}", q_pack_engine(), "0.15.1"),
+            "engine": format!("{}/{}", q_pack_engine(), "0.18.0"),
             "iters": iters,
             "warmup": warmup,
             "cases": summary,

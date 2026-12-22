@@ -434,7 +434,7 @@ fn main() {
     let summary = json!({
         "format": "velqu-codec-bench-v2",
         "runId": run_id,
-        "engine": "quickjs-ng/0.15.1",
+        "engine": "quickjs-ng/0.18.0",
         "iters": iters,
         "warmup": WARMUP,
         "packet": PACKET,
