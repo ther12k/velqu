@@ -310,7 +310,7 @@ if manifest:
             # until gc. Non-ancestry is therefore the expected post-squash
             # state and is unprovable, not invalid (ADR-0040); PR review while
             # the capture ref lived is the compensating control.
-            print(f"note: capture commit {captured_commit} is not an ancestor of HEAD {head} (squash-merged delivery); provenance enforced at PR review, per ADR-0040")
+            print(f"note: capture commit {captured_commit} is not an ancestor of HEAD {head} (squash-merged delivery); provenance enforced at PR review, per ADR-0040", file=sys.stderr)
         in_ci = os.environ.get("CI") == "true"
         drift = runtime_input_drift(ROOT, captured_commit)
         dirty = runtime_inputs_dirty(ROOT)
@@ -327,12 +327,12 @@ if manifest:
                 # holds only on the capture host. CI verifies presence and
                 # leaves byte identity to the capture host's canonical gate
                 # (ADR-0040).
-                print(f"note: CI: presence-only check for host-built artifact {name} ({rel}) per ADR-0040")
+                print(f"note: CI: presence-only check for host-built artifact {name} ({rel}) per ADR-0040", file=sys.stderr)
                 continue
             if rel.startswith("target/"):
                 kind, message = classify_target_mismatch(name, drift, dirty)
                 if kind == "note":
-                    print(f"note: {message} (manifest captured {manifest.get('generatedAt', '?')} at {captured_commit[:12] or '?'})")
+                    print(f"note: {message} (manifest captured {manifest.get('generatedAt', '?')} at {captured_commit[:12] or '?'})", file=sys.stderr)
                 else:
                     errors.append(message)
                 continue
@@ -354,7 +354,7 @@ if manifest:
                                             (summary.get("binaryHashes") or {}).get("target/release/velqu-runtime"),
                                             manifest_runtime, rel)
             if kind == "note":
-                print(f"note: {message}")
+                print(f"note: {message}", file=sys.stderr)
             elif kind == "error":
                 errors.append(message)
 
