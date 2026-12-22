@@ -3809,7 +3809,10 @@ fn install_natives(
                                   target: rquickjs::TypedArray<u8>|
               -> rquickjs::Result<()> {
             let bytes = source.as_bytes();
-            if let Some(buf) = target.as_bytes() {
+            // SAFETY: The live typed array belongs to this native call on the
+            // worker thread; no JS re-entry occurs while the slice is live,
+            // and the copy is bounded by buf.len().
+            if let Some(buf) = unsafe { target.as_bytes() } {
                 let n = bytes.len().min(buf.len());
                 if n > 0 {
                     unsafe {
@@ -3834,7 +3837,10 @@ fn install_natives(
                                   source: String,
                                   target: rquickjs::TypedArray<u8>|
               -> rquickjs::Result<Vec<f64>> {
-            if let Some(buf) = target.as_bytes() {
+            // SAFETY: The live typed array belongs to this native call on the
+            // worker thread; no JS re-entry occurs while the slice is live,
+            // and the output slice is bounded by buf.len().
+            if let Some(buf) = unsafe { target.as_bytes() } {
                 let slice =
                     unsafe { std::slice::from_raw_parts_mut(buf.as_ptr() as *mut u8, buf.len()) };
                 let (read, written) = q_capabilities::TextEncoderModel::encode_into(&source, slice);
@@ -3857,9 +3863,6 @@ fn install_natives(
                              fatal: bool,
                              ignore_bom: bool|
               -> rquickjs::Result<String> {
-            let slice = input.as_bytes().ok_or_else(|| {
-                rquickjs::Exception::throw_message(&ctx, "TypeError: input must be a Uint8Array")
-            })?;
             let decoder = match q_capabilities::TextDecoderModel::new(
                 Some("utf-8"),
                 q_capabilities::TextDecoderOptions { fatal, ignore_bom },
@@ -3872,9 +3875,13 @@ fn install_natives(
                     ))
                 }
             };
-            decoder
-                .decode(slice)
-                .map_err(|e| rquickjs::Exception::throw_message(&ctx, &format!("TypeError: {e}")))
+            // SAFETY: The live typed array belongs to this native call on the
+            // worker thread; decoding does not re-enter JS or mutate the buffer.
+            let slice = unsafe { input.as_bytes() }.ok_or_else(|| {
+                rquickjs::Exception::throw_message(&ctx, "TypeError: input must be a Uint8Array")
+            })?;
+            let result = decoder.decode(slice);
+            result.map_err(|e| rquickjs::Exception::throw_message(&ctx, &format!("TypeError: {e}")))
         };
         globals.set("__velquTextDecode", Function::new(ctx.clone(), f_decode)?)?;
     }
@@ -3897,7 +3904,10 @@ fn install_natives(
         let f_get_random = move |ctx: rquickjs::Ctx,
                                  target: rquickjs::TypedArray<u8>|
               -> rquickjs::Result<()> {
-            if let Some(buf) = target.as_bytes() {
+            // SAFETY: The live typed array belongs to this native call on the
+            // worker thread; no JS re-entry occurs while the slice is live,
+            // and the output slice is bounded by buf.len().
+            if let Some(buf) = unsafe { target.as_bytes() } {
                 let slice =
                     unsafe { std::slice::from_raw_parts_mut(buf.as_ptr() as *mut u8, buf.len()) };
                 q_capabilities::CryptoRandom::get_random_values(slice).map_err(|e| {
