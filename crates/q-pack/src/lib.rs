@@ -6204,17 +6204,30 @@ mod tests {
         old_pack.engine.version = "0.15.1".into();
         old_pack.engine.binding = "rquickjs-0.12.2".into();
         old_pack.engine.rquickjs = "0.12.2".into();
-        assert!(old_pack.verify().unwrap_err().to_string().contains("engine mismatch"));
+        assert!(old_pack
+            .verify()
+            .unwrap_err()
+            .to_string()
+            .contains("engine mismatch"));
 
         let mut old_bytecode = minimal_pack();
         old_bytecode.bundle_bytecode = Some(BundleBytecode {
             quickjs: "0.15.1".into(),
             binding: "rquickjs-0.12.2".into(),
-            endianness: if cfg!(target_endian = "big") { "big" } else { "little" }.into(),
+            endianness: if cfg!(target_endian = "big") {
+                "big"
+            } else {
+                "little"
+            }
+            .into(),
             target: None,
             data: String::new(),
         });
-        assert!(old_bytecode.verify().unwrap_err().to_string().contains("bytecode engine mismatch"));
+        assert!(old_bytecode
+            .verify()
+            .unwrap_err()
+            .to_string()
+            .contains("bytecode engine mismatch"));
     }
 
     #[test]

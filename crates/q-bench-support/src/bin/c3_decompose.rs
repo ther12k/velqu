@@ -418,7 +418,10 @@ fn main() {
                     .get()
                     .unwrap();
                 ctx.drain_jobs().expect("pending job failed");
-                let obj = p.result::<rquickjs::Object>().expect("settled").expect("fulfilled");
+                let obj = p
+                    .result::<rquickjs::Object>()
+                    .expect("settled")
+                    .expect("fulfilled");
                 sink += obj.get::<_, String>("message")?.len() as u64;
             }
             assert!(sink > 0);
