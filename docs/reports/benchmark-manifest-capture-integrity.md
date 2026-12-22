@@ -141,7 +141,16 @@ dirty inputs, canonical rebuild, summary binding), `binaryHashes` in
 warm v6 + cold-start summaries, and the drift-aware validator.
 One deliberate softening vs #1437: a summary with NO recorded
 binaryHashes is a validator *note*, not an error — committed warm/cold
-evidence predates harness recording and cannot retroactively bind;
-`refresh-benchmark-manifest.py` refuses any new capture without it, so
-the note self-extinguishes at the next canonical capture. A recorded
-hash that mismatches (including a 1-byte tamper) remains a v3 error.
+evidence predates harness recording and cannot retroactively bind.
+Because the committed manifest is already v3 (2026-12-02, warm/cold
+unrecorded), v3 alone cannot distinguish that historical capture from a
+new one. New captures therefore emit **manifest v4** with explicit
+`binding: {mode: "runtime-bound", runtimeArtifact: "qRuntimeRelease",
+suites: [route-count, cold-start, warm]}`; the validator requires a
+valid recorded digest matching `qRuntimeRelease` for every suite under
+v4 (missing/malformed/mismatch/wrong mode = error), while v2/v3 stay
+labeled **legacy-unbound** notes for missing/malformed recordings. A
+recorded hash that mismatches (including a 1-byte tamper) remains an
+error under v3 and v4. `refresh-benchmark-manifest.py` refuses any new
+capture without valid matching digests, so the legacy-unbound note
+self-extinguishes at the next canonical capture.

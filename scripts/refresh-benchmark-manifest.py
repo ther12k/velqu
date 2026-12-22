@@ -103,9 +103,10 @@ _runtime_hash = sha256(ROOT / "target/release/velqu-runtime")
 for _rel in SUMMARIES:
     if not (ROOT / _rel).is_file():
         die(f"missing {_rel} — run scripts/benchmark to capture the full suite first")
-    _recorded = (read_json(_rel).get("binaryHashes") or {}).get("target/release/velqu-runtime")
-    if not _recorded:
-        die(f"{_rel} does not record binaryHashes — rerun scripts/benchmark with the updated harness")
+    _hashes = read_json(_rel).get("binaryHashes")
+    _recorded = _hashes.get("target/release/velqu-runtime") if isinstance(_hashes, dict) else None
+    if not (isinstance(_recorded, str) and re.fullmatch(r'[0-9a-f]{64}', _recorded)):
+        die(f"{_rel} does not record a valid binaryHashes runtime digest — rerun scripts/benchmark with the updated harness")
     if _recorded != _runtime_hash:
         die(f"{_rel} records harness binary {_recorded[:12]}... but canonical build hashes "
             f"{_runtime_hash[:12]}... — evidence was produced by a different binary; recapture required")
@@ -120,7 +121,14 @@ def artifact(rel):
     return {'path': rel, 'sha256': sha256(path)}
 
 manifest = {
-    'format': 'velqu-benchmark-manifest-v3',
+    # v4 = first format claiming runtime binding (committed v3 predates
+    # warm/cold recording and stays legacy-unbound in the validator).
+    'format': 'velqu-benchmark-manifest-v4',
+    'binding': {
+        'mode': 'runtime-bound',
+        'runtimeArtifact': 'qRuntimeRelease',
+        'suites': SUMMARIES,
+    },
     'generatedAt': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
     'commit': commit,
     'environment': {

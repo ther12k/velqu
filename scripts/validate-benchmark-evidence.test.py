@@ -10,8 +10,9 @@ pure-function cases:
   - runtime_inputs_dirty: clean tree vs uncommitted runtime-input change
   - classify_target_mismatch: expected-staleness note under drift, undecidable
     notes, reproducibility ERROR when a mismatch has no drift
-  - binding_finding: v3 strict error on mismatched/tampered binary, note on pre-binding missing recording,
-    v2 loud notes, agreement passes everywhere
+  - binding_finding: v4 runtime-bound strict on missing/malformed/mismatched
+    recording and wrong binding mode; v2/v3 legacy-unbound notes on
+    missing/malformed, v3 error on mismatch, agreement passes
 
 Run: python3 scripts/validate-benchmark-evidence.test.py  (exit 0 = all pass)
 """
@@ -130,23 +131,50 @@ def test_binding():
     print("binding_finding:")
     h1 = "a" * 64
     h2 = "b" * 64
+    v4 = "velqu-benchmark-manifest-v4"
     v3 = "velqu-benchmark-manifest-v3"
     v2 = "velqu-benchmark-manifest-v2"
+    bound = "runtime-bound"
 
+    check("agreement passes (v4 bound)", validator.binding_finding(v4, h1, h1, "s.json", bound) == ("ok", ""))
     check("agreement passes (v3)", validator.binding_finding(v3, h1, h1, "s.json") == ("ok", ""))
     check("agreement passes (v2)", validator.binding_finding(v2, h1, h1, "s.json") == ("ok", ""))
-    check("absent recording notes (pre-binding)", validator.binding_finding(v2, None, h1, "s.json")[0] == "note")
+
+    # v4 runtime-bound: missing/malformed/mismatch/wrong-mode all fail closed.
+    for name, recorded in (("missing", None), ("empty", ""), ("short", "abc"),
+                           ("non-hex", "z" * 64), ("uppercase", "A" * 64),
+                           ("non-string", 123)):
+        kind, msg = validator.binding_finding(v4, recorded, h1, "s.json", bound)
+        check(f"v4 {name} recording errors", kind == "error" and "valid binaryHashes" in msg)
+    kind, msg = validator.binding_finding(v4, h2, h1, "s.json", bound)
+    check("v4 mismatch errors", kind == "error" and "recapture" in msg)
+    kind, _msg = validator.binding_finding(v4, h1, "not-a-digest", "s.json", bound)
+    check("v4 malformed manifest digest errors", kind == "error")
+    for mode in (None, "", "legacy", "runtime_bound"):
+        kind, _msg = validator.binding_finding(v4, h1, h1, "s.json", mode)
+        check(f"v4 binding mode {mode!r} errors", kind == "error")
+    check("unknown format errors",
+          validator.binding_finding("velqu-benchmark-manifest-v9", h1, h1, "s.json", bound)[0] == "error")
+
+    # Legacy v2/v3: missing/malformed is a labeled unbound note, never bound.
+    for fmt in (v2, v3):
+        kind, msg = validator.binding_finding(fmt, None, h1, "s.json")
+        check(f"missing recording notes legacy-unbound ({fmt[-2:]})",
+              kind == "note" and "legacy-unbound" in msg)
+        kind, msg = validator.binding_finding(fmt, "abc", h1, "s.json")
+        check(f"malformed recording notes legacy-unbound ({fmt[-2:]})",
+              kind == "note" and "legacy-unbound" in msg)
 
     kind, msg = validator.binding_finding(v3, h2, h1, "s.json")
     check("mismatch errors (v3)", kind == "error" and "recapture" in msg)
     kind, msg = validator.binding_finding(v2, h2, h1, "s.json")
-    check("mismatch notes (v2)", kind == "note" and "predates binding-integrity" in msg)
-    kind, msg = validator.binding_finding(v3, None, h1, "s.json")
-    check("missing recording notes (pre-binding, refresh refuses new)", kind == "note" and "binaryHashes" in msg)
-    # 1-byte tamper of the recorded hash must fail closed (v3)
+    check("mismatch notes (v2)", kind == "note" and "legacy-unbound" in msg)
+    # 1-byte tamper of the recorded hash must fail closed (v3 and v4)
     tampered = ("0" if h1[0] != "0" else "1") + h1[1:]
     kind, msg = validator.binding_finding(v3, tampered, h1, "s.json")
     check("1-byte tamper errors (v3)", kind == "error" and "does not describe" in msg)
+    kind, msg = validator.binding_finding(v4, tampered, h1, "s.json", bound)
+    check("1-byte tamper errors (v4)", kind == "error" and "does not describe" in msg)
 
 
 def test_real_tree_smoke():
@@ -165,7 +193,8 @@ def test_real_tree_smoke():
     recorded = (summary.get("binaryHashes") or {}).get("target/release/velqu-runtime")
     manifest_runtime = (manifest.get("artifacts", {}).get("qRuntimeRelease") or {}).get("sha256") or ""
     kind, _msg = validator.binding_finding(manifest.get("format"), recorded, manifest_runtime,
-                                           "benchmarks/raw/route-count/summary.json")
+                                           "benchmarks/raw/route-count/summary.json",
+                                           (manifest.get("binding") or {}).get("mode"))
     check("live binding decision is a known kind", kind in ("ok", "note", "error"), f"got {kind!r}")
 
 

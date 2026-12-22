@@ -48,28 +48,56 @@ def classify_target_mismatch(name, drift, dirty):
         return ("note", f"{name}: hash mismatch is expected staleness — runtime build inputs changed since the capture commit; refresh via scripts/benchmark + scripts/refresh-benchmark-manifest.py at the next evidence checkpoint")
     return ("error", f"manifest: hash mismatch for {name} with no runtime-input drift since the capture — reproducibility failure on this host (toolchain or flag divergence; docs/production/REBUILD.md)")
 
-def binding_finding(manifest_format, recorded, manifest_runtime, summary_rel):
+MANIFEST_V2 = "velqu-benchmark-manifest-v2"
+MANIFEST_V3 = "velqu-benchmark-manifest-v3"
+# v4 is the first format that *claims* runtime binding. The committed v3
+# manifest (2026-12-02) predates harness recording in warm/cold, so v3
+# cannot distinguish a historical capture from a new one; new captures
+# therefore emit v4 with an explicit binding mode and are strict.
+MANIFEST_V4 = "velqu-benchmark-manifest-v4"
+BOUND_MODE = "runtime-bound"
+
+def is_sha256(value):
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value))
+
+def binding_finding(manifest_format, recorded, manifest_runtime, summary_rel,
+                    binding_mode=None):
     """Evidence-binding decision for one suite summary.
 
     recorded is the binaryHashes["target/release/velqu-runtime"] the summary
     self-recorded (None when absent). Returns (kind, message) with kind in
-    "ok" / "note" / "error": v3 manifests are strict; v2 manifests predate
-    the binding guarantee and report notes.
+    "ok" / "note" / "error". v4 (explicit runtime-bound mode) requires a
+    valid recorded digest matching the manifest for every suite; v2/v3 are
+    legacy-unbound and report missing/malformed recordings as notes.
     """
-    if not recorded:
-        # Committed evidence captured before the harness recorded
-        # binaryHashes (warm/cold pre-#1429) cannot retroactively bind;
-        # refresh now refuses new captures without it, so this note
-        # self-extinguishes at the next canonical capture.
-        return ("note", f"manifest: {summary_rel} does not record binaryHashes (pre-binding capture; next scripts/benchmark recapture binds it)")
+    if manifest_format == MANIFEST_V4:
+        if binding_mode != BOUND_MODE:
+            return ("error", f"manifest: v4 manifest must declare binding.mode={BOUND_MODE!r} (got {binding_mode!r}); refusing to treat it as bound evidence")
+        if not is_sha256(recorded):
+            return ("error", f"manifest: {summary_rel} does not record a valid binaryHashes runtime digest (missing or malformed); runtime-bound v4 captures require it — recapture via scripts/benchmark")
+        if not is_sha256(manifest_runtime):
+            return ("error", "manifest: qRuntimeRelease sha256 is missing or malformed; runtime-bound v4 manifest cannot bind evidence")
+        if recorded == manifest_runtime:
+            return ("ok", "")
+        return ("error", f"manifest: {summary_rel} records harness binary {recorded[:12]}... "
+                f"but manifest qRuntimeRelease is {manifest_runtime[:12]}... — "
+                "the manifest does not describe the binary that produced the evidence; recapture via scripts/benchmark required")
+    if manifest_format not in (MANIFEST_V2, MANIFEST_V3):
+        return ("error", f"manifest: unsupported format {manifest_format!r}; refusing to guess its binding semantics")
+    if not is_sha256(recorded):
+        # Historical evidence captured before the harness recorded
+        # binaryHashes (committed warm/cold) cannot retroactively bind.
+        # Label it unbound; only v4 captures claim binding.
+        return ("note", f"manifest: {summary_rel} is legacy-unbound — no valid binaryHashes runtime digest recorded (historical pre-binding capture; next canonical capture emits runtime-bound v4)")
     if recorded == manifest_runtime:
         return ("ok", "")
     detail = (f"manifest: {summary_rel} records harness binary {recorded[:12]}... "
               f"but manifest qRuntimeRelease is {str(manifest_runtime)[:12]}... — "
               "the manifest does not describe the binary that produced the evidence")
-    if manifest_format == "velqu-benchmark-manifest-v3":
+    if manifest_format == MANIFEST_V3:
         return ("error", detail + "; recapture via scripts/benchmark required")
-    return ("note", detail + " (v2 manifest predates binding-integrity capture; the next canonical capture upgrades to v3)")
+    return ("note", detail + " (legacy-unbound v2 manifest predates binding-integrity capture; the next canonical capture upgrades to runtime-bound v4)")
 
 def load(rel):
     path = ROOT / rel
@@ -338,21 +366,30 @@ if manifest:
                 continue
             errors.append(f"manifest: hash mismatch for {name}")
 
-        # #1429 evidence binding: every suite summary that records the binary
-        # it ran must agree with the manifest's recorded runtime. v3
-        # manifests are strict (the refresh flow refuses to bind mismatches);
-        # v2 manifests predate the binding guarantee and report a note.
+        # #1429 evidence binding: v4 runtime-bound manifests require every
+        # suite summary to record a valid digest matching qRuntimeRelease.
+        # v2/v3 are legacy-unbound: missing/malformed recordings are notes.
         manifest_runtime = (manifest.get("artifacts", {}).get("qRuntimeRelease") or {}).get("sha256") or ""
-        for rel in ("benchmarks/raw/route-count/summary.json",
-                    "benchmarks/raw/cold-start/summary.json",
-                    "benchmarks/raw/warm/summary.json"):
+        binding = manifest.get("binding") if isinstance(manifest.get("binding"), dict) else {}
+        bound_suites = ("benchmarks/raw/route-count/summary.json",
+                        "benchmarks/raw/cold-start/summary.json",
+                        "benchmarks/raw/warm/summary.json")
+        if manifest.get("format") == MANIFEST_V4 and (
+                binding.get("runtimeArtifact") != "qRuntimeRelease"
+                or binding.get("suites") != list(bound_suites)):
+            errors.append("manifest: v4 binding must name runtimeArtifact=qRuntimeRelease and exactly the route-count/cold-start/warm suites")
+        for rel in bound_suites:
             try:
                 summary = json.loads((ROOT / rel).read_text())
             except Exception:
+                if manifest.get("format") == MANIFEST_V4:
+                    errors.append(f"manifest: runtime-bound v4 suite summary unreadable: {rel}")
                 continue  # missing/broken summaries are reported by their own checks below
-            kind, message = binding_finding(manifest.get("format"),
-                                            (summary.get("binaryHashes") or {}).get("target/release/velqu-runtime"),
-                                            manifest_runtime, rel)
+            recorded = summary.get("binaryHashes")
+            kind, message = binding_finding(
+                manifest.get("format"),
+                recorded.get("target/release/velqu-runtime") if isinstance(recorded, dict) else None,
+                manifest_runtime, rel, binding.get("mode"))
             if kind == "note":
                 print(f"note: {message}", file=sys.stderr)
             elif kind == "error":
@@ -363,7 +400,7 @@ if manifest:
             errors.append("manifest: startup profile reference mismatch")
         if startup.get("allocation", {}).get("status") != "captured":
             errors.append("manifest: allocation profile is not captured")
-        if manifest.get("format") == "velqu-benchmark-manifest-v3":
+        if manifest.get("format") in (MANIFEST_V3, MANIFEST_V4):
             warm = load("benchmarks/raw/warm/summary.json")
             if warm and (warm.get("format") not in (WARM_V4, WARM_V5) or manifest.get("runs", {}).get("warm") != {
                 "runId": warm.get("runId"), "raw": warm.get("raw"),
