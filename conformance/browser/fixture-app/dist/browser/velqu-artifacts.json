@@ -34,12 +34,12 @@
     }
   ],
   "appId": "app",
-  "packSha256": "34d789da9507acef2fde00a4d74b463afed29c275dcd2acec4c550af6c7aaeb6",
+  "packSha256": "67f4cd00872ff96f587bb9be9a2219a3425c59b3ff18ccab3aefbe3e444decb1",
   "artifacts": {
     "pack": {
       "role": "pack",
       "url": "app.qpack",
-      "sha256": "34d789da9507acef2fde00a4d74b463afed29c275dcd2acec4c550af6c7aaeb6",
+      "sha256": "67f4cd00872ff96f587bb9be9a2219a3425c59b3ff18ccab3aefbe3e444decb1",
       "bytes": 19265,
       "mediaType": "application/x-velqu-qpack"
     },
@@ -60,7 +60,7 @@
     "manifest": {
       "role": "manifest",
       "url": "browser-manifest.json",
-      "sha256": "0d7280fbdd9a178ccf0cb1f915e4b9d532bea17d5f8ba67f3619747be049c75f",
+      "sha256": "911905ab493ca940a8ef7d34fef185ef41c89998e81dfbe210f24f98a3cc486e",
       "bytes": 1095,
       "mediaType": "application/json"
     },
@@ -86,5 +86,5 @@
       "mediaType": "application/json"
     }
   },
-  "buildId": "b0cea02502101642ea0bfaf2dede8b584674cf2bb589ab32d4956984af813e59"
+  "buildId": "89fdefc4f33b2626d3521808fcfd9a46fd8b0197dcdc76e5a23039338891c8c0"
 }

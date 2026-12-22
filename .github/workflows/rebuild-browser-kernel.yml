@@ -1,0 +1,73 @@
+name: Rebuild browser kernel artifacts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+          targets: wasm32-unknown-unknown
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - name: Install pinned wasm-bindgen CLI
+        run: cargo install wasm-bindgen-cli --version 0.2.108 --locked
+      - name: Build kernel and glue
+        run: |
+          set -euxo pipefail
+          rustc --version
+          wasm-bindgen --version
+          cargo build --locked --release -p q-browser-kernel --features bindgen --target wasm32-unknown-unknown
+          mkdir -p /tmp/velqu-kernel
+          wasm-bindgen --target nodejs --out-dir /tmp/velqu-kernel target/wasm32-unknown-unknown/release/q_browser_kernel.wasm
+          cp /tmp/velqu-kernel/q_browser_kernel_bg.wasm packages/browser-runtime/kernel/q_browser_kernel_bg.wasm
+          cp /tmp/velqu-kernel/q_browser_kernel.js packages/browser-runtime/kernel/q_browser_kernel.nodejs-glue.js
+      - name: Update kernel pins and provenance
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          directory = Path('packages/browser-runtime/kernel')
+          manifest_path = directory / 'kernel.json'
+          manifest = json.loads(manifest_path.read_text())
+          for key in ('wasm', 'glue'):
+              data = (directory / manifest[key]['file']).read_bytes()
+              manifest[key]['sha256'] = hashlib.sha256(data).hexdigest()
+              manifest[key]['bytes'] = len(data)
+          manifest['provenance']['verifiedAtCommit'] = 'unverified; built from ' + os.environ['SOURCE_SHA']
+          manifest['provenance']['refreshedBy'] = 'Workflow rebuild for rquickjs 0.15 / quickjs-ng 0.18 engine identity; build artifacts only, verification remains pending.'
+          manifest['provenance']['verificationEvidence'] = 'Pending exact-head CI verification after artifact refresh'
+          manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+          PY
+      - name: Regenerate fixture browser deployment
+        run: |
+          bun install --frozen-lockfile
+          bun packages/cli/src/index.ts build --target browser-wasm --project conformance/browser/fixture-app/src/app.ts
+      - name: Record build provenance
+        run: |
+          mkdir -p browser-kernel-build
+          git rev-parse HEAD > browser-kernel-build/source-commit.txt
+          rustc --version --verbose > browser-kernel-build/rustc.txt
+          wasm-bindgen --version > browser-kernel-build/wasm-bindgen.txt
+          bun --version > browser-kernel-build/bun.txt
+          sha256sum packages/browser-runtime/kernel/kernel.json packages/browser-runtime/kernel/q_browser_kernel_bg.wasm packages/browser-runtime/kernel/q_browser_kernel.nodejs-glue.js conformance/browser/fixture-app/dist/app.qpack conformance/browser/fixture-app/dist/browser/app.qpack conformance/browser/fixture-app/dist/browser/kernel.wasm conformance/browser/fixture-app/dist/browser/velqu-artifacts.json > browser-kernel-build/sha256sums.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-kernel-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            packages/browser-runtime/kernel/kernel.json
+            packages/browser-runtime/kernel/q_browser_kernel_bg.wasm
+            packages/browser-runtime/kernel/q_browser_kernel.nodejs-glue.js
+            conformance/browser/fixture-app/dist/
+            browser-kernel-build/
