@@ -63,7 +63,8 @@ function validationErrors(
     }
 
     const proc = Bun.spawnSync(["python3", "-I", script], { cwd: dir, stderr: "pipe" });
-    expect(proc.stderr.toString()).toBe("");
+    // Validator contract (#1429): stdout is JSON-only; human notes go to stderr.
+    expect(proc.stderr.toString().split("\n").filter((l) => l && !l.startsWith("note: "))).toEqual([]);
     const { errors }: { errors: string[] } = JSON.parse(proc.stdout.toString());
     return errors;
   } finally {
