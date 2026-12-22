@@ -598,6 +598,8 @@ async function runWarm(outDir: string) {
       stoppedEarly,
       stopReason,
       generatedAt: new Date().toISOString(),
+      // #1429: summary self-identifies the runtime binary it measured.
+      binaryHashes: { "target/release/velqu-runtime": (() => { try { return createHash("sha256").update(readFileSync(`${ROOT}/target/release/velqu-runtime`)).digest("hex"); } catch { return "missing"; } })() },
       runId,
       seed,
       repetitions,

@@ -23,11 +23,17 @@ if [[ "$(bun --version)" != 1.4.0 || "$(rustc --version)" != 'rustc 1.96.0 '* ]]
 fi
 
 # Match release hashes across checkout paths; rquickjs-sys embeds C OUT_DIR.
+if [ -n "${RUSTFLAGS:-}" ] || [ -n "${CFLAGS:-}" ]; then
+  echo "note: ambient RUSTFLAGS/CFLAGS detected — they will be composed into this build; canonical byte identity (benchmark manifest, release packets) requires a clean flag environment (#1429)"
+fi
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$(pwd)=/velqu-src"
 export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$(pwd)=/velqu-src -fdebug-prefix-map=$(pwd)=/velqu-src"
 
 bun install --frozen-lockfile --silent
 cargo build --locked --release --workspace --quiet
+# Canonical binary mode LAST (#1429): harness + manifest must hash the
+# package-pair build release packets use, not the workspace-mode binary.
+cargo build --locked --release -p velqu-runtime -p q-bytecode-tool --quiet
 (cd baselines/raw-rust && cargo build --locked --release --quiet)
 # These baselines have their own lockfiles outside the root workspace.
 (cd baselines/elysia2 && bun install --frozen-lockfile --silent)
