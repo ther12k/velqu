@@ -5,14 +5,15 @@
 # declaration-order response-encoding fix (schema-runtime propertyOrder):
 # vendored kernel wasm rebuilt from current crates; fixture-app browser set
 # regenerated. All other digests remain the original candidate bytes.
-# Refreshed 2026-12-22 for the regenerated fixture pack and artifact manifest;
-# the kernel remains the old build pending the rquickjs 0.15 kernel rebuild.
+# Refreshed 2026-12-22 for rquickjs 0.15 identity: kernel rebuilt in CI
+# run 51124500676 from 561253ee240129c94e022e9a8cc10d8fc4270bb2;
+# fixture browser artifacts regenerated. Historical evidence is not revalidated.
 # See evidence/gate/gate-record.md.
 67f4cd00872ff96f587bb9be9a2219a3425c59b3ff18ccab3aefbe3e444decb1  conformance/browser/fixture-app/dist/browser/app.qpack
-bea82fc73370ede9c7d9b72c1e4913c37545e86366026d2f6b304f757aa2f94d  conformance/browser/fixture-app/dist/browser/kernel.wasm
-e3b54728ad5ce82a0687a539ca41b31b94ce515a287a4c31c82648b47fbec0d9  conformance/browser/fixture-app/dist/browser/velqu-artifacts.json
+0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43  conformance/browser/fixture-app/dist/browser/kernel.wasm
+37bca0ac23ab29013140558e06cbeae8556e8972084ca57e2ca8496cfaed75cd  conformance/browser/fixture-app/dist/browser/velqu-artifacts.json
 bf64f0a51ac6557459aa7f516b5bdda7425c3a625cf3f0a1df0f917823590dce  docs/beta/BROWSER_WASM.md
 74b892ecbe0e32644155ac9b0885e357cfa480b126d6264225fb86bd270f0390  docs/specs/browser-support-matrix.md
-10f5a6a177a92a006dc4a1ea7d5ae0f5bc235a1bad0c05315392479d1c7b411b  packages/browser-runtime/kernel/kernel.json
-bea82fc73370ede9c7d9b72c1e4913c37545e86366026d2f6b304f757aa2f94d  packages/browser-runtime/kernel/q_browser_kernel_bg.wasm
+e8a52eb4e38566103803593cb348d5af20b6eea107c7d149267c0ef47db2bb71  packages/browser-runtime/kernel/kernel.json
+0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43  packages/browser-runtime/kernel/q_browser_kernel_bg.wasm
 8434c8575f330c8ae666cf7a57afef5c49fd3d02d8f5f3216c0b7eb9d302e5de  packages/browser-runtime/kernel/q_browser_kernel.nodejs-glue.js

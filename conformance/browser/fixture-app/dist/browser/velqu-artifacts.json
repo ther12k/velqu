@@ -46,8 +46,8 @@
     "kernelWasm": {
       "role": "kernelWasm",
       "url": "kernel.wasm",
-      "sha256": "bea82fc73370ede9c7d9b72c1e4913c37545e86366026d2f6b304f757aa2f94d",
-      "bytes": 1736605,
+      "sha256": "0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43",
+      "bytes": 1735005,
       "mediaType": "application/wasm"
     },
     "handlerBundle": {
@@ -86,5 +86,5 @@
       "mediaType": "application/json"
     }
   },
-  "buildId": "89fdefc4f33b2626d3521808fcfd9a46fd8b0197dcdc76e5a23039338891c8c0"
+  "buildId": "09d5ecb73b9ecf3177a9af61b77085e9600f5f61738716cbe497b73ba1f7a285"
 }
