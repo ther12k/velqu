@@ -9,7 +9,7 @@ fn pack_without_map() -> q_pack::QPack {
         runtime_abi: 1,
         engine: q_pack::EngineRef {
             name: "quickjs-ng".into(),
-            version: "0.15.1".into(),
+            version: "0.18.0".into(),
             binding: "rquickjs".into(),
             rquickjs: "0.6".into(),
             build_hash: "hash".into(),

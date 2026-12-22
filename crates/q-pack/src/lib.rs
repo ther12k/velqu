@@ -43,12 +43,12 @@ pub const PACK_FORMAT_VERSION: u32 = PACK_FORMAT_CURRENT;
 pub const RUNTIME_ABI: u32 = 1;
 pub const SCHEMA_IR_VERSION: u32 = 2;
 pub const CONTRACT_VERSION: u32 = 1;
-/// Engine this runtime build embeds (quickjs-ng vendored by rquickjs =0.12.2).
+/// Engine this runtime build embeds (quickjs-ng vendored by rquickjs =0.15.0).
 pub const ENGINE_NAME: &str = "quickjs-ng";
-pub const ENGINE_VERSION: &str = "0.15.1";
+pub const ENGINE_VERSION: &str = "0.18.0";
 /// M26-002-A: the rquickjs binding version pinned by the workspace
-/// (rquickjs =0.12.2, AGENTS.md constraint 1).
-pub const RQUICKJS_VERSION: &str = "0.12.2";
+/// (rquickjs =0.15.0, AGENTS.md constraint 1).
+pub const RQUICKJS_VERSION: &str = "0.15.0";
 
 /// M26-002-A: deterministic runtime build fingerprint — the runtime
 /// identity tuple (ABI, engine, version, rquickjs, binding). A binary-level
@@ -69,7 +69,7 @@ pub fn runtime_build_hash() -> String {
     );
     hex(&Sha256::digest(tuple.as_bytes()))
 }
-pub const ENGINE_BINDING: &str = "rquickjs-0.12.2";
+pub const ENGINE_BINDING: &str = "rquickjs-0.15.0";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PackError {
@@ -2494,7 +2494,7 @@ pub mod qpack2 {
 
         fn bytecode_meta(with_target: bool) -> BytecodeMeta {
             BytecodeMeta {
-                quickjs: "0.15.1".into(),
+                quickjs: "0.18.0".into(),
                 binding: "sha256:abcd0123".into(),
                 endianness: "little".into(),
                 target: with_target.then(|| super::super::BytecodeTarget {
@@ -6196,6 +6196,38 @@ mod tests {
         drifted.engine.build_hash = fp.build_hash.clone();
         drifted.engine.version = "0.0.0".into();
         assert!(drifted.verify().is_err());
+    }
+
+    #[test]
+    fn old_engine_and_bytecode_are_rejected() {
+        let mut old_pack = minimal_pack();
+        old_pack.engine.version = "0.15.1".into();
+        old_pack.engine.binding = "rquickjs-0.12.2".into();
+        old_pack.engine.rquickjs = "0.12.2".into();
+        assert!(old_pack
+            .verify()
+            .unwrap_err()
+            .to_string()
+            .contains("engine mismatch"));
+
+        let mut old_bytecode = minimal_pack();
+        old_bytecode.bundle_bytecode = Some(BundleBytecode {
+            quickjs: "0.15.1".into(),
+            binding: "rquickjs-0.12.2".into(),
+            endianness: if cfg!(target_endian = "big") {
+                "big"
+            } else {
+                "little"
+            }
+            .into(),
+            target: None,
+            data: String::new(),
+        });
+        assert!(old_bytecode
+            .verify()
+            .unwrap_err()
+            .to_string()
+            .contains("bytecode engine mismatch"));
     }
 
     #[test]

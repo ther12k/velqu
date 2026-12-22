@@ -5,7 +5,7 @@
   "target": "browser",
   "ok": true,
   "problems": [],
-  "buildId": "374a63d0f0af408383bb7f6c5f43d7cc7b7be5292a9602811ea74c357900d36d",
+  "buildId": "aee08ac8a81ccae44716f18987b0e16035528d91908b36a78447ea2e23f91631",
   "browserDir": "examples/browser-demo/dist/browser",
   "declaredCapabilityAdapters": [
     {
@@ -80,13 +80,13 @@
     {
       "file": "app.qpack",
       "bytes": 9599,
-      "sha256": "63acea410c18dd280d940685661612d5c9a43cf29a7f0c30e65aaacc5964b237",
+      "sha256": "5993fb3dfcf2169ed64413ee22b008924809341b49b3cb5349c4083a0e1b5373",
       "role": "pack"
     },
     {
       "file": "browser-manifest.json",
       "bytes": 499,
-      "sha256": "cce4f5c4dfd717c5e616703dffa216c33a2948a8e69a1103debdbf8d4ad0603b",
+      "sha256": "bcd76db8b36c59b549192e271cda0063f78e1f41afc3d4cdc78f152a81391f3c",
       "role": "manifest"
     },
     {
@@ -115,8 +115,8 @@
     },
     {
       "file": "kernel.wasm",
-      "bytes": 1736605,
-      "sha256": "bea82fc73370ede9c7d9b72c1e4913c37545e86366026d2f6b304f757aa2f94d",
+      "bytes": 1735005,
+      "sha256": "0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43",
       "role": "kernelWasm"
     },
     {
@@ -134,13 +134,13 @@
     {
       "file": "service-worker.js",
       "bytes": 11152,
-      "sha256": "973aabd77696baa03c2990ae12b1c40f49d5d79eb33efc6a241dba5132ec2aa5",
+      "sha256": "cb6461ba278772413d508f3926eb526205e62315dcf6b462fbf97d8b511e6656",
       "role": "shell"
     },
     {
       "file": "velqu-artifacts.json",
       "bytes": 2370,
-      "sha256": "05e28b1f60d135eb7c2aeb82fcf14f3a74e22c782b461796cf9e8fe55ea60f62",
+      "sha256": "77d058a0ad861e4c5045e38db5f593728f3f4337b035c817cd5a78cc31e4fcd2",
       "role": "artifact-manifest"
     },
     {

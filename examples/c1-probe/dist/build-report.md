@@ -28,5 +28,5 @@
 - contract.meta.json: 887 B
 - openapi.json: 2901 B
 - build-report.json: 7376 B
-- app.qpack.sources.json: 36092 B
+- app.qpack.sources.json: 36452 B
 - published-manifest.json: 784 B

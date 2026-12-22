@@ -212,7 +212,13 @@
       "type": "file",
       "bom-ref": "velqu:browser-kernel-wasm",
       "name": "q_browser_kernel_bg.wasm",
-      "version": "b0485be753c93e7763e5d3d93dba4d3d081b8ace1ba238dbb11893334b626133"
+      "version": "b0485be753c93e7763e5d3d93dba4d3d081b8ace1ba238dbb11893334b626133",
+      "properties": [
+        {
+          "name": "velqu:subsequentKernelRefresh",
+          "value": "CI run 51124500676, source 561253ee240129c94e022e9a8cc10d8fc4270bb2, sha256 0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43; historical candidate evidence not revalidated"
+        }
+      ]
     }
   ]
 }

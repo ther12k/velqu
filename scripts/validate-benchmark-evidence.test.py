@@ -127,6 +127,28 @@ def test_classify():
     check("dirty tree never errors", validator.classify_target_mismatch("x", True, True)[0] == "note")
 
 
+def test_artifact_hash(root):
+    print("historical generated artifact policy:")
+    repo, _ = make_repo(root / "artifacts")
+    (repo / ".gitignore").write_text("examples/proof/dist/\n")
+    generated = repo / "examples/proof/dist/app.qpack"
+    generated.parent.mkdir(parents=True)
+    generated.write_bytes(b"current output")
+    artifact = {"path": "examples/proof/dist/app.qpack", "sha256": validator.HISTORICAL_PROOF_SHA256}
+    capture = validator.HISTORICAL_PROOF_CAPTURE
+    kind, msg = validator.artifact_hash_finding(repo, "proofPack", artifact, capture)
+    check("ignored historical generated mismatch notes", kind == "note" and "historical" in msg)
+    check("other capture remains strict", validator.artifact_hash_finding(repo, "proofPack", artifact, "a" * 40)[0] == "error")
+    check("altered historical digest remains strict", validator.artifact_hash_finding(repo, "proofPack", {**artifact, "sha256": "b" * 64}, capture)[0] == "error")
+    check("other ignored artifact remains strict", validator.artifact_hash_finding(repo, "other", artifact, capture)[0] == "error")
+    check("malformed digest remains strict", validator.artifact_hash_finding(repo, "proofPack", {**artifact, "sha256": "bad"}, capture)[0] == "error")
+    git(repo, "add", "-f", str(generated.relative_to(repo)))
+    check("tracked mismatch errors despite ignore pattern", validator.artifact_hash_finding(repo, "proofPack", artifact, capture)[0] == "error")
+    generated.unlink()
+    check("missing artifact errors", validator.artifact_hash_finding(repo, "proofPack", artifact, capture)[0] == "error")
+    check("tracked evidence mismatch errors", validator.artifact_hash_finding(repo, "evidence", {"path": "docs/note.md", "sha256": "a" * 64})[0] == "error")
+
+
 def test_binding():
     print("binding_finding:")
     h1 = "a" * 64
@@ -203,6 +225,7 @@ def main():
         root = Path(tmp)
         test_drift(root)
         test_dirty(root)
+        test_artifact_hash(root)
     test_classify()
     test_binding()
     test_real_tree_smoke()

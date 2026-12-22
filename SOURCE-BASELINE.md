@@ -12,7 +12,7 @@ Reviewed commit:    4e69049 (G0-001-A verified the archive zip and the velqu
 - Rust: pinned stable for release builds (see `.github/workflows/verify.yml`)
 - Bun: 1.4.0 (dev/package/test tooling only)
 - TypeScript: 5.9.3
-- Engine: quickjs-ng 0.15.1 via `rquickjs =0.12.2` (pinned exactly)
+- Engine: quickjs-ng 0.18.0 via `rquickjs =0.15.0` (pinned exactly)
 
 ## Known M2.3-r1 gaps carried by the baseline
 

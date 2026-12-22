@@ -98,8 +98,8 @@ describe("pack contents (COMP-001/005)", () => {
     const pack = JSON.parse(readFileSync("examples/proof/dist/app.qpack", "utf8"));
     expect(pack.formatVersion).toBe(1);
     expect(pack.runtimeAbi).toBe(1);
-    expect(pack.engine.version).toBe("0.15.1");
-    expect(pack.engine.binding).toBe("rquickjs-0.12.2");
+    expect(pack.engine.version).toBe("0.18.0");
+    expect(pack.engine.binding).toBe("rquickjs-0.15.0");
     for (const r of pack.routes) {
       expect(Array.isArray(r.pathSegments)).toBe(true);
       expect(r.pathSegments.length).toBeGreaterThan(0);
@@ -491,7 +491,7 @@ describe("strategy selection (M25-002-D: evidence-driven codec selection)", () =
     const pack = JSON.parse(readFileSync(`${out}/app.qpack`, "utf8"));
 
     // engine fingerprint: rquickjs version + runtime build hash
-    expect(pack.engine.rquickjs).toBe("0.12.2");
+    expect(pack.engine.rquickjs).toBe("0.15.0");
     expect(pack.engine.buildHash).toMatch(/^[0-9a-f]{64}$/);
 
     // capability hash: sha256 over the sorted, newline-joined names
@@ -502,8 +502,8 @@ describe("strategy selection (M25-002-D: evidence-driven codec selection)", () =
     // the fingerprint the runtime verifies must agree with this build —
     // proven by the pack actually loading (runtime-local suites) and the
     // identical constants asserted here
-    expect(pack.engine.version).toBe("0.15.1");
-    expect(pack.engine.binding).toBe("rquickjs-0.12.2");
+    expect(pack.engine.version).toBe("0.18.0");
+    expect(pack.engine.binding).toBe("rquickjs-0.15.0");
     expect(pack.runtimeAbi).toBe(1);
   });
 

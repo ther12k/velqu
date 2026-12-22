@@ -138,7 +138,7 @@ manifest = {
         'bunVersion': version(['bun', '--version']),
         'typescriptVersion': '5.9.3',
         'rustcVersion': version(['rustc', '--version']),
-        'pinnedEngine': 'quickjs-ng 0.15.1 via rquickjs 0.12.2',
+        'pinnedEngine': 'quickjs-ng 0.18.0 via rquickjs 0.15.0',
         # #1429: the release binary's build mode is part of its identity —
         # workspace-wide feature unification produces a different binary.
         'buildCommand': ' '.join(CANONICAL_BUILD),

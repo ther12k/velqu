@@ -581,7 +581,7 @@ fn main() {
 
         let summary = json!({
             "format": "velqu-soak-v2",
-            "engine": "quickjs-ng/0.15.1 via rquickjs 0.12.2",
+            "engine": "quickjs-ng/0.18.0 via rquickjs 0.15.0",
             "workers": workers,
             "chaos": {
                 "enabled": chaos_secs > 0,

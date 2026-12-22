@@ -4,14 +4,14 @@
   "provenance": {
     "crate": "q-browser-kernel",
     "builtWith": "rustc 1.96.0 (ac68faa20 2026-05-25), wasm-bindgen 0.2.108 (nodejs-target glue)",
-    "verifiedAtCommit": "worktree bwasm-q-007 (grant-name authorization + plan.capabilities, D5)",
-    "refreshedBy": "declaration-order fix 2026-09-16: q-schema-runtime SchemaIr::Object gained propertyOrder (encoder-side declaration order); kernel rebuilt so browser-side encoders match native declared-order response bytes. Same recipe as K-005/Q-007 (cargo build --release -p q-browser-kernel --features bindgen --target wasm32-unknown-unknown; wasm-bindgen --target nodejs).",
-    "verificationEvidence": "docs/codex-spark-browser-wasm/evidence/kernel-verification/01-consolidated-runs.txt"
+    "verifiedAtCommit": "unverified; built from 561253ee240129c94e022e9a8cc10d8fc4270bb2",
+    "refreshedBy": "Workflow rebuild for rquickjs 0.15 / quickjs-ng 0.18 engine identity; build artifacts only, verification remains pending.",
+    "verificationEvidence": "Pending exact-head CI verification after artifact refresh"
   },
   "wasm": {
     "file": "q_browser_kernel_bg.wasm",
-    "sha256": "bea82fc73370ede9c7d9b72c1e4913c37545e86366026d2f6b304f757aa2f94d",
-    "bytes": 1736605
+    "sha256": "0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43",
+    "bytes": 1735005
   },
   "glue": {
     "file": "q_browser_kernel.nodejs-glue.js",

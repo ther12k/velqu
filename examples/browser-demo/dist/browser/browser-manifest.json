@@ -5,7 +5,7 @@
   "handlerAbiVersion": 1,
   "kernelAbiVersion": 1,
   "appId": "app",
-  "packSha256": "63acea410c18dd280d940685661612d5c9a43cf29a7f0c30e65aaacc5964b237",
+  "packSha256": "5993fb3dfcf2169ed64413ee22b008924809341b49b3cb5349c4083a0e1b5373",
   "handlers": [
     {
       "handlerKey": "echo.post",

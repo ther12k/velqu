@@ -27,7 +27,7 @@ different working directories and requires byte-identical outputs
 | --- | --- | --- |
 | Rust | 1.96.0 | `rust-toolchain.toml` (rustup honors it automatically) |
 | Bun | 1.4.0 | CI setup (`oven-sh/setup-bun@v2`, `bun-version: 1.4.0`) |
-| Engine | quickjs-ng 0.15.1 via rquickjs =0.12.2 | `Cargo.lock` (AGENTS.md constraint 1) |
+| Engine | quickjs-ng 0.18.0 via rquickjs =0.15.0 | `Cargo.lock` (AGENTS.md constraint 1) |
 | C compiler | gcc-13 13.3.0 (`13.3.0-6ubuntu2~24.04.1`) | ga-native-repro lane (apt version pin inside a digest-pinned `ubuntu:24.04` builder container) |
 | Linker/binutils | GNU ld 2.42 (`binutils 2.42-4ubuntu2.10`) | ga-native-repro lane (same) |
 | Lockfiles | `Cargo.lock`, `bun.lock` committed; installs frozen | CI + scripts |

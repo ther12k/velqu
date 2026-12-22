@@ -1324,8 +1324,8 @@ fn fingerprint_flag_reports_exact_tuple_and_verifies_without_serving() {
     let j: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(j["event"], "runtime.fingerprint");
     assert_eq!(j["runtime"]["engineName"], "quickjs-ng");
-    assert_eq!(j["runtime"]["engineVersion"], "0.15.1");
-    assert_eq!(j["runtime"]["rquickjs"], "0.12.2");
+    assert_eq!(j["runtime"]["engineVersion"], "0.18.0");
+    assert_eq!(j["runtime"]["rquickjs"], "0.15.0");
     assert_eq!(j["runtime"]["runtimeAbi"], 1);
     assert_eq!(j["runtime"]["pointerWidth"], 64);
     assert_eq!(j["pack"]["verdict"], "compatible");

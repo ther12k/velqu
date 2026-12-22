@@ -198,9 +198,9 @@
   },
   "versions": {
     "name": "quickjs-ng",
-    "version": "0.15.1",
-    "binding": "rquickjs-0.12.2",
-    "rquickjs": "0.12.2",
-    "buildHash": "dcdbfe8a8cde33a842176eb5378e4338f44d48a9f9c99280533bf0afffae1e52"
+    "version": "0.18.0",
+    "binding": "rquickjs-0.15.0",
+    "rquickjs": "0.15.0",
+    "buildHash": "771c922157cb392f55ac3ebe6a35b63f4c16ede09460716ce750a1c13559ce73"
   }
 }

@@ -262,7 +262,7 @@ function sha256Hex(input: string): string {
 
 /** Runtime identity tuple hash — MUST equal q_pack::runtime_build_hash(). */
 function runtimeBuildHash(): string {
-  return sha256Hex("abi=1:engine=quickjs-ng:version=0.15.1:rquickjs=0.12.2:binding=rquickjs-0.12.2");
+  return sha256Hex("abi=1:engine=quickjs-ng:version=0.18.0:rquickjs=0.15.0:binding=rquickjs-0.15.0");
 }
 
 /** Capability-set hash — MUST equal q_pack::capability_hash(). */
@@ -618,9 +618,9 @@ export function buildPack(
     // runtime identity tuple, mirroring q-pack runtime_build_hash)
     engine: {
       name: "quickjs-ng",
-      version: "0.15.1",
-      binding: "rquickjs-0.12.2",
-      rquickjs: "0.12.2",
+      version: "0.18.0",
+      binding: "rquickjs-0.15.0",
+      rquickjs: "0.15.0",
       buildHash: runtimeBuildHash(),
     },
     schemaIrVersion: 2,

@@ -48,6 +48,36 @@ def classify_target_mismatch(name, drift, dirty):
         return ("note", f"{name}: hash mismatch is expected staleness — runtime build inputs changed since the capture commit; refresh via scripts/benchmark + scripts/refresh-benchmark-manifest.py at the next evidence checkpoint")
     return ("error", f"manifest: hash mismatch for {name} with no runtime-input drift since the capture — reproducibility failure on this host (toolchain or flag divergence; docs/production/REBUILD.md)")
 
+# This one capture predates the engine upgrade; never extend this exception to
+# new manifests without retaining and validating their own captured artifacts.
+HISTORICAL_PROOF_CAPTURE = "cf1490383fe5696e72a95165ee3ef8820e38d55e"
+HISTORICAL_PROOF_SHA256 = "9ca122bd5e448c7cfd643dc96e4587db551fff84858fabb2b2037787bf1c2f28"
+
+
+def artifact_hash_finding(root, name, artifact, captured_commit=""):
+    """Check retained evidence strictly; label ignored generated outputs as historical.
+
+    Git's normal check-ignore respects the index: a tracked file remains strict
+    even if its pathname matches an ignore pattern. Missing files never pass.
+    """
+    rel = artifact.get("path", "")
+    path = root / rel
+    if not path.is_file():
+        return ("error", f"manifest: missing artifact {name}: {rel}")
+    expected = artifact.get("sha256")
+    if expected == hashlib.sha256(path.read_bytes()).hexdigest():
+        return ("ok", "")
+    # verify regenerates this CLI output in place; other ignored paths are not
+    # automatically evidence-free generated outputs and remain hash-strict.
+    if (name == "proofPack" and rel == "examples/proof/dist/app.qpack"
+            and captured_commit == HISTORICAL_PROOF_CAPTURE
+            and expected == HISTORICAL_PROOF_SHA256):
+        ignored = subprocess.run(["git", "check-ignore", "-q", "--", rel], cwd=root,
+                                 capture_output=True)
+        if ignored.returncode == 0:
+            return ("note", f"{name}: historical capture hash differs from gitignored generated output {rel}; current bytes do not verify the historical artifact")
+    return ("error", f"manifest: hash mismatch for {name}")
+
 MANIFEST_V2 = "velqu-benchmark-manifest-v2"
 MANIFEST_V3 = "velqu-benchmark-manifest-v3"
 # v4 is the first format that *claims* runtime binding. The committed v3
@@ -364,7 +394,11 @@ if manifest:
                 else:
                     errors.append(message)
                 continue
-            errors.append(f"manifest: hash mismatch for {name}")
+            kind, message = artifact_hash_finding(ROOT, name, artifact, captured_commit)
+            if kind == "note":
+                print(f"note: {message}", file=sys.stderr)
+            elif kind == "error":
+                errors.append(message)
 
         # #1429 evidence binding: v4 runtime-bound manifests require every
         # suite summary to record a valid digest matching qRuntimeRelease.

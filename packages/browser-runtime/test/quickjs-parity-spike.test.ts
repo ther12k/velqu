@@ -3,7 +3,7 @@
  *
  * Verifies that the parity spike satisfies all atomic acceptance criteria:
  * 1. Reproducible source and toolchain references documented without masquerading as production.
- * 2. Engine-version mismatch (0.15.1 native vs 0.12.1 wasm) measured and explicitly classified.
+ * 2. Historical engine-version mismatch at capture (0.15.1 native vs 0.12.1 wasm) measured and explicitly classified; this is not the current native pin.
  * 3. Payload (+242 KB brotli), startup (1,475x slower), and latency (310x slower) costs compared using raw evidence.
  * 4. Infinite loop/cancellation/recovery behavior analyzed and demonstrated.
  * 5. Scored decision matrix proves an unambiguous NO-GO verdict (9/30 vs 24/30 threshold).
@@ -39,7 +39,7 @@ describe("BWASM-X-001 QuickJS-NG-in-WASM parity spike qualification", () => {
     }
   });
 
-  it("toolchain inventory accurately classifies the engine version gap and build blockers", () => {
+  it("historical toolchain inventory records the version gap and build blockers at capture", () => {
     const inventoryRaw = readFileSync(join(evidenceDir, "01-toolchain-inventory.json"), "utf8");
     const inventory = JSON.parse(inventoryRaw);
 

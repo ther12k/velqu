@@ -468,10 +468,10 @@ function buildPack(routes: Route[], schemas: Record<string, unknown>, bundle: st
     // compiler-built packs or verify() rejects them before ready).
     engine: {
       name: "quickjs-ng",
-      version: "0.15.1",
-      binding: "rquickjs-0.12.2",
-      rquickjs: "0.12.2",
-      buildHash: sha("abi=1:engine=quickjs-ng:version=0.15.1:rquickjs=0.12.2:binding=rquickjs-0.12.2"),
+      version: "0.18.0",
+      binding: "rquickjs-0.15.0",
+      rquickjs: "0.15.0",
+      buildHash: sha("abi=1:engine=quickjs-ng:version=0.18.0:rquickjs=0.15.0:binding=rquickjs-0.15.0"),
     },
     schemaIrVersion: 2,
     contractVersion: 1,

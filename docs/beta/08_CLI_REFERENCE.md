@@ -5,7 +5,7 @@ compilation, inspection, contract difference auditing, testing, and pack
 migration for Velqu applications.
 
 Production execution uses the native `velqu-runtime` binary with pinned
-QuickJS (`quickjs-ng 0.15.1`). The `velqu` CLI is developer and build tooling
+QuickJS (`quickjs-ng 0.18.0`). The `velqu` CLI is developer and build tooling
 running on Bun.
 
 ## Command Overview

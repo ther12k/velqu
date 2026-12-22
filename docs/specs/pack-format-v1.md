@@ -24,7 +24,7 @@ startup; everything below is consumed as-is.
   "formatVersion": 1,                 // velqu.qpack format
   "kind": "velqu.qpack",
   "runtimeAbi": 1,                    // q-runtime ABI this pack targets
-  "engine": { "name": "quickjs-ng", "version": "0.15.1", "binding": "rquickjs-0.12.2" },
+  "engine": { "name": "quickjs-ng", "version": "0.18.0", "binding": "rquickjs-0.15.0" },
   "schemaIrVersion": 2,
   "contractVersion": 1,
   "contractHash": "sha256:<hex of contract.json canonicalization>",
