@@ -1,11 +1,16 @@
 # Browser kernel refresh (manual, no release authorization)
 
-`.github/workflows/rebuild-browser-kernel.yml` is a manual artifact-building
-workflow. GitHub requires a `workflow_dispatch` workflow to exist on the
-repository's default branch before it can be dispatched; if it has not yet
-been merged there, run the same commands in an authorized CI environment or
-arrange an equivalent default-branch dispatcher. Select the intended branch
-and verify the uploaded `browser-kernel-build/source-commit.txt` matches the
+The manual job in `.github/workflows/verify.yml` builds artifacts only.
+After pushing the branch, dispatch it with:
+
+```sh
+gh workflow run verify.yml --ref <branch>
+```
+
+GitHub requires the workflow to be present on the default branch, and the
+selected ref must include the `workflow_dispatch` trigger and rebuild job.
+A manual dispatch runs only the rebuild job, not the verification jobs. Verify
+that the uploaded `browser-kernel-build/source-commit.txt` matches the
 requested SHA. No publishing or deployment is implied.
 
 The job builds `q-browser-kernel` for `wasm32-unknown-unknown` with Rust
