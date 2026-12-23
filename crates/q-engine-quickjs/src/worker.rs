@@ -4416,6 +4416,55 @@ mod tests {
         });
     }
 
+    #[test]
+    fn response_body_bytes_respect_offset_subview() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let view: Value = ctx
+                .eval("new Uint8Array([0xaa, 0xbb, 0x00, 0xff, 0xcc]).subarray(2, 4)")
+                .unwrap();
+            assert_eq!(
+                body_from_value(&ctx, ResponseStrategy::Js, &view, None),
+                BodyOut::Bytes(vec![0x00, 0xff]),
+            );
+        });
+    }
+
+    #[test]
+    fn request_body_fill_respects_offset_subview() {
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let store = Rc::new(RequestStore::with_capacity(1));
+            let request = store.insert(q_engine::RequestMeta {
+                body: Some(bytes::Bytes::from_static(b"ABC")),
+                ..Default::default()
+            });
+            let shared = Arc::new(WorkerShared::new());
+            let ops = Arc::new(OpRegistry::new(1024, Duration::from_millis(5000)));
+            let handle = tokio_rt.handle().clone();
+            install_natives(&ctx, store, shared, ops, handle, 64, None, None).unwrap();
+
+            let fill: Function = ctx
+                .eval(
+                    r#"(slot, gen) => {
+                        const dst = new Uint8Array([11, 0, 0, 22, 33]);
+                        __velquFillBytes(slot, gen, dst.subarray(1, 3));
+                        return Array.from(dst);
+                    }"#,
+                )
+                .unwrap();
+            let (slot, generation) = request.js_pair();
+            let actual: Vec<u8> = fill.call((slot as f64, generation as f64)).unwrap();
+            // The body is longer than the view; neither guard may change.
+            assert_eq!(actual, [11, b'A', b'B', 22, 33]);
+        });
+    }
+
     /// M27-006-A: TextEncoder and TextDecoder in JS context.
     #[test]
     fn text_encoder_and_decoder_in_js_environment() {
