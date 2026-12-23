@@ -45,6 +45,8 @@ jobs:
               - "packages/**"
               - "examples/proof/**"
               - "scripts/cold-start-gate.ts"
+              - "scripts/measure-first-handler.py"
+              - "scripts/measure-first-handler.test.py"
               - "scripts/throughput-latency-gate.ts"
               - "scripts/throughput-latency-gate.test.ts"
               - "benchmarks/gate-thresholds.json"
@@ -79,6 +81,11 @@ jobs:
         run: cargo build --release -p velqu-runtime
       - name: Cold-start regression gate
         run: bun scripts/cold-start-gate.ts --samples 20
+      - name: Test first-handler diagnostic
+        run: python3 -B scripts/measure-first-handler.test.py
+      # Reuse the compiler-built proof pack from the cold-start gate above.
+      - name: Report first proof handler, RSS, and artifact sizes (no thresholds)
+        run: python3 scripts/measure-first-handler.py target/release/velqu-runtime examples/proof/dist/app.qpack
 
   throughput-latency:
     needs: [changes]
