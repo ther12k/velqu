@@ -134,6 +134,14 @@ def vm_rss(pid):
     raise ValueError("child has no valid VmRSS in /proc status")
 
 
+def phase_ms(started, ready_at, finished):
+    # readyMs includes parent scheduling and log-pipe delivery/parsing, not just runtime startup.
+    # replyMs includes remaining log processing, connect, request and the first handler reply.
+    return {"firstHandlerMs": round((finished - started) * 1000, 3),
+            "readyMs": round((ready_at - started) * 1000, 3),
+            "replyMs": round((finished - ready_at) * 1000, 3)}
+
+
 def sample(binary, pack, identity):
     # The runtime reports its configured port and does not support port 0.
     # Select a free port without sending any probe; a bind race fails closed.
@@ -165,17 +173,20 @@ def sample(binary, pack, identity):
             child.stderr.close()
     if exit_code != -signal.SIGKILL:
         raise ValueError(f"child exited unexpectedly (exit={exit_code})")
-    # readyMs includes parent scheduling and log-pipe delivery/parsing, not just runtime startup.
-    # replyMs includes remaining log processing, connect, request and the first handler reply.
-    return {"firstHandlerMs": round((finished - started) * 1000, 3),
+    phases = phase_ms(started, ready_at, finished)
+    return {"firstHandlerMs": phases["firstHandlerMs"],
             "startupMs": round(startup_ms, 3), "vmRssKiB": rss,
-            "readyMs": round((ready_at - started) * 1000, 3),
-            "replyMs": round((finished - ready_at) * 1000, 3)}
+            "readyMs": phases["readyMs"], "replyMs": phases["replyMs"]}
 
 
 def percentiles(values):
     ordered = sorted(values)
     return {f"p{p}": ordered[math.ceil(p * len(ordered) / 100) - 1] for p in (50, 95, 99)}
+
+
+def source_receipt():
+    return {"gitSha": os.environ.get("GITHUB_SHA"),
+            "workflowRunId": os.environ.get("GITHUB_RUN_ID")}
 
 
 def measure(binary, pack):
@@ -198,8 +209,7 @@ def measure(binary, pack):
         "verdict": "diagnostic-only",
         "environment": {"platform": sys.platform, "machine": platform.machine(),
                         "python": platform.python_version(), "cpuCount": os.cpu_count()},
-        "source": {"gitSha": os.environ.get("GITHUB_SHA"),
-                   "workflowRunId": os.environ.get("GITHUB_RUN_ID")},
+        "source": source_receipt(),
         "flags": {"samples": SAMPLES, "sampleTimeoutSeconds": SAMPLE_TIMEOUT},
         "diagnostic": "linux-proof-first-handler",
         "request": f"GET {REQUEST}",
