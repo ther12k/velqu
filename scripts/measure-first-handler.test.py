@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,24 @@ server.serve_forever()
 '''
 
 
+class ReceiptHelpersTest(unittest.TestCase):
+    def test_phase_ms(self):
+        self.assertEqual(probe.phase_ms(10.0, 10.004, 10.0095),
+                         {"firstHandlerMs": 9.5, "readyMs": 4.0, "replyMs": 5.5})
+
+    def test_phase_percentiles(self):
+        ready_ms = [6.0, 4.0, 8.0, 2.0]
+        reply_ms = [5.5, 1.5, 3.5, 2.5]
+        self.assertEqual(probe.percentiles(ready_ms), {"p50": 4.0, "p95": 8.0, "p99": 8.0})
+        self.assertEqual(probe.percentiles(reply_ms), {"p50": 2.5, "p95": 5.5, "p99": 5.5})
+
+    def test_source_receipt(self):
+        with patch.dict(os.environ, {"GITHUB_SHA": "71275a9e", "GITHUB_RUN_ID": "123456"}, clear=True):
+            self.assertEqual(probe.source_receipt(), {"gitSha": "71275a9e", "workflowRunId": "123456"})
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(probe.source_receipt(), {"gitSha": None, "workflowRunId": None})
+
+
 @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
 class FirstHandlerTest(unittest.TestCase):
     def setUp(self):
@@ -85,18 +104,33 @@ class FirstHandlerTest(unittest.TestCase):
 
     def test_measure_success_and_exact_artifact_identity(self):
         binary = self.child("success")
-        with patch.object(probe, "SAMPLES", 3):
+        with patch.object(probe, "SAMPLES", 3), patch.dict(os.environ):
+            os.environ.pop("GITHUB_SHA", None)
+            os.environ.pop("GITHUB_RUN_ID", None)
             report = probe.measure(binary, self.pack)
         self.check_child(binary, ["/hello/Rafi"] * 3)
+        self.assertEqual(report["schema"], "velqu-first-handler-receipt/1")
+        self.assertEqual(report["verdict"], "diagnostic-only")
+        self.assertEqual(report["environment"], {"platform": sys.platform, "machine": platform.machine(),
+                                                 "python": platform.python_version(), "cpuCount": os.cpu_count()})
+        self.assertEqual(report["source"], {"gitSha": None, "workflowRunId": None})
+        self.assertEqual(report["flags"], {"samples": 3, "sampleTimeoutSeconds": probe.SAMPLE_TIMEOUT})
+        self.assertEqual(report["request"], "GET /hello/Rafi")
         for key, path in (("runtime", binary), ("qpack", self.pack)):
             self.assertEqual(report[key], {"bytes": path.stat().st_size,
                                            "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
         self.assertEqual(len(report["samples"]), 3)
         for sample in report["samples"]:
             self.assertGreater(sample["firstHandlerMs"], 0)
+            self.assertGreater(sample["readyMs"], 0)
+            self.assertGreaterEqual(sample["replyMs"], 0)
+            self.assertLessEqual(abs(sample["readyMs"] + sample["replyMs"] - sample["firstHandlerMs"]), 0.002)
             self.assertGreater(sample["vmRssKiB"], 0)
             self.assertEqual(sample["startupMs"], 0.25)
         self.assertEqual(report["percentiles"]["startupMs"], {"p50": 0.25, "p95": 0.25, "p99": 0.25})
+        for phase in ("readyMs", "replyMs"):
+            self.assertEqual(report["percentiles"][phase],
+                             probe.percentiles([sample[phase] for sample in report["samples"]]))
         self.assertEqual(probe.percentiles(range(1, 33)), {"p50": 16, "p95": 31, "p99": 32})
 
     def test_native_or_shadowed_route_is_rejected(self):
