@@ -6,6 +6,7 @@ import http.client
 import json
 import math
 import os
+import platform
 import selectors
 import signal
 import socket
@@ -46,6 +47,7 @@ def remaining(deadline):
 def wait_ready(child, addr, identity, deadline):
     total = 0
     ready = None
+    ready_at = None
     with selectors.DefaultSelector() as selector:
         selector.register(child.stdout, selectors.EVENT_READ, bytearray())
         selector.register(child.stderr, selectors.EVENT_READ, bytearray())
@@ -81,11 +83,14 @@ def wait_ready(child, addr, identity, deadline):
                     startup_ms = event.get("startupMs")
                     if type(startup_ms) not in (int, float) or not 0 <= startup_ms < math.inf:
                         raise ValueError("child ready line has invalid startupMs")
+                    if ready_at is None:
+                        ready_at = time.monotonic()
+                    # Keep validating the rest of the batch and preserve startupMs selection.
                     ready = startup_ms
             if child.poll() is not None:
                 break
-            if ready is not None:
-                return ready
+            if ready_at is not None:
+                return ready, ready_at
     raise ValueError(f"child closed its logs or exited before readiness (exit={child.poll()})")
 
 
@@ -142,7 +147,7 @@ def sample(binary, pack, identity):
     )
     try:
         deadline = started + SAMPLE_TIMEOUT
-        startup_ms = wait_ready(child, f"{HOST}:{port}", identity, deadline)
+        startup_ms, ready_at = wait_ready(child, f"{HOST}:{port}", identity, deadline)
         body, finished = first_reply(port, deadline)
         rss = vm_rss(child.pid)
         if json.loads(body, object_pairs_hook=list) != [("message", "Hello Rafi")]:
@@ -160,8 +165,12 @@ def sample(binary, pack, identity):
             child.stderr.close()
     if exit_code != -signal.SIGKILL:
         raise ValueError(f"child exited unexpectedly (exit={exit_code})")
+    # readyMs includes parent scheduling and log-pipe delivery/parsing, not just runtime startup.
+    # replyMs includes remaining log processing, connect, request and the first handler reply.
     return {"firstHandlerMs": round((finished - started) * 1000, 3),
-            "startupMs": round(startup_ms, 3), "vmRssKiB": rss}
+            "startupMs": round(startup_ms, 3), "vmRssKiB": rss,
+            "readyMs": round((ready_at - started) * 1000, 3),
+            "replyMs": round((finished - ready_at) * 1000, 3)}
 
 
 def percentiles(values):
@@ -185,6 +194,13 @@ def measure(binary, pack):
         except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
             raise ValueError(f"sample {i + 1}/{SAMPLES}: {exc}") from exc
     return {
+        "schema": "velqu-first-handler-receipt/1",
+        "verdict": "diagnostic-only",
+        "environment": {"platform": sys.platform, "machine": platform.machine(),
+                        "python": platform.python_version(), "cpuCount": os.cpu_count()},
+        "source": {"gitSha": os.environ.get("GITHUB_SHA"),
+                   "workflowRunId": os.environ.get("GITHUB_RUN_ID")},
+        "flags": {"samples": SAMPLES, "sampleTimeoutSeconds": SAMPLE_TIMEOUT},
         "diagnostic": "linux-proof-first-handler",
         "request": f"GET {REQUEST}",
         "runtime": runtime_artifact,

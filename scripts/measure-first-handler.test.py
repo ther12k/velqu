@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import tempfile
@@ -85,18 +86,32 @@ class FirstHandlerTest(unittest.TestCase):
 
     def test_measure_success_and_exact_artifact_identity(self):
         binary = self.child("success")
-        with patch.object(probe, "SAMPLES", 3):
+        with patch.object(probe, "SAMPLES", 3), patch.dict(os.environ):
+            os.environ.pop("GITHUB_SHA", None)
+            os.environ.pop("GITHUB_RUN_ID", None)
             report = probe.measure(binary, self.pack)
         self.check_child(binary, ["/hello/Rafi"] * 3)
+        self.assertEqual(report["schema"], "velqu-first-handler-receipt/1")
+        self.assertEqual(report["verdict"], "diagnostic-only")
+        self.assertEqual(report["environment"], {"platform": sys.platform, "machine": platform.machine(),
+                                                 "python": platform.python_version(), "cpuCount": os.cpu_count()})
+        self.assertEqual(report["source"], {"gitSha": None, "workflowRunId": None})
+        self.assertEqual(report["flags"], {"samples": 3, "sampleTimeoutSeconds": probe.SAMPLE_TIMEOUT})
+        self.assertEqual(report["request"], "GET /hello/Rafi")
         for key, path in (("runtime", binary), ("qpack", self.pack)):
             self.assertEqual(report[key], {"bytes": path.stat().st_size,
                                            "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
         self.assertEqual(len(report["samples"]), 3)
         for sample in report["samples"]:
             self.assertGreater(sample["firstHandlerMs"], 0)
+            self.assertGreater(sample["readyMs"], 0)
+            self.assertGreaterEqual(sample["replyMs"], 0)
+            self.assertLessEqual(abs(sample["readyMs"] + sample["replyMs"] - sample["firstHandlerMs"]), 0.002)
             self.assertGreater(sample["vmRssKiB"], 0)
             self.assertEqual(sample["startupMs"], 0.25)
         self.assertEqual(report["percentiles"]["startupMs"], {"p50": 0.25, "p95": 0.25, "p99": 0.25})
+        self.assertIn("readyMs", report["percentiles"])
+        self.assertIn("replyMs", report["percentiles"])
         self.assertEqual(probe.percentiles(range(1, 33)), {"p50": 16, "p95": 31, "p99": 32})
 
     def test_native_or_shadowed_route_is_rejected(self):
