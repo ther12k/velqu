@@ -142,6 +142,11 @@ def phase_ms(started, ready_at, finished):
             "replyMs": round((finished - ready_at) * 1000, 3)}
 
 
+def ready_gap_ms(ready_ms, startup_ms):
+    # Parent spawn and runtime startup use different clock origins; keep negative gaps.
+    return round(ready_ms - startup_ms, 3)
+
+
 def sample(binary, pack, identity):
     # The runtime reports its configured port and does not support port 0.
     # Select a free port without sending any probe; a bind race fails closed.
@@ -176,7 +181,8 @@ def sample(binary, pack, identity):
     phases = phase_ms(started, ready_at, finished)
     return {"firstHandlerMs": phases["firstHandlerMs"],
             "startupMs": round(startup_ms, 3), "vmRssKiB": rss,
-            "readyMs": phases["readyMs"], "replyMs": phases["replyMs"]}
+            "readyMs": phases["readyMs"], "replyMs": phases["replyMs"],
+            "readyGapMs": ready_gap_ms(phases["readyMs"], round(startup_ms, 3))}
 
 
 def percentiles(values):

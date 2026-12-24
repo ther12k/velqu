@@ -65,6 +65,11 @@ class ReceiptHelpersTest(unittest.TestCase):
         self.assertEqual(probe.phase_ms(10.0, 10.004, 10.0095),
                          {"firstHandlerMs": 9.5, "readyMs": 4.0, "replyMs": 5.5})
 
+    def test_ready_gap_ms(self):
+        self.assertEqual(probe.ready_gap_ms(6.709, 5.742), 0.967)
+        self.assertEqual(probe.ready_gap_ms(4.0, 4.0), 0.0)
+        self.assertEqual(probe.ready_gap_ms(1.0, 1.25), -0.25)
+
     def test_phase_percentiles(self):
         ready_ms = [6.0, 4.0, 8.0, 2.0]
         reply_ms = [5.5, 1.5, 3.5, 2.5]
@@ -104,16 +109,15 @@ class FirstHandlerTest(unittest.TestCase):
 
     def test_measure_success_and_exact_artifact_identity(self):
         binary = self.child("success")
-        with patch.object(probe, "SAMPLES", 3), patch.dict(os.environ):
-            os.environ.pop("GITHUB_SHA", None)
-            os.environ.pop("GITHUB_RUN_ID", None)
+        source_env = {"GITHUB_SHA": "71275a9e", "GITHUB_RUN_ID": "123456"}
+        with patch.object(probe, "SAMPLES", 3), patch.dict(os.environ, source_env):
             report = probe.measure(binary, self.pack)
         self.check_child(binary, ["/hello/Rafi"] * 3)
         self.assertEqual(report["schema"], "velqu-first-handler-receipt/1")
         self.assertEqual(report["verdict"], "diagnostic-only")
         self.assertEqual(report["environment"], {"platform": sys.platform, "machine": platform.machine(),
                                                  "python": platform.python_version(), "cpuCount": os.cpu_count()})
-        self.assertEqual(report["source"], {"gitSha": None, "workflowRunId": None})
+        self.assertEqual(report["source"], {"gitSha": "71275a9e", "workflowRunId": "123456"})
         self.assertEqual(report["flags"], {"samples": 3, "sampleTimeoutSeconds": probe.SAMPLE_TIMEOUT})
         self.assertEqual(report["request"], "GET /hello/Rafi")
         for key, path in (("runtime", binary), ("qpack", self.pack)):
@@ -127,8 +131,9 @@ class FirstHandlerTest(unittest.TestCase):
             self.assertLessEqual(abs(sample["readyMs"] + sample["replyMs"] - sample["firstHandlerMs"]), 0.002)
             self.assertGreater(sample["vmRssKiB"], 0)
             self.assertEqual(sample["startupMs"], 0.25)
+            self.assertEqual(sample["readyGapMs"], round(sample["readyMs"] - sample["startupMs"], 3))
         self.assertEqual(report["percentiles"]["startupMs"], {"p50": 0.25, "p95": 0.25, "p99": 0.25})
-        for phase in ("readyMs", "replyMs"):
+        for phase in ("readyMs", "replyMs", "readyGapMs"):
             self.assertEqual(report["percentiles"][phase],
                              probe.percentiles([sample[phase] for sample in report["samples"]]))
         self.assertEqual(probe.percentiles(range(1, 33)), {"p50": 16, "p95": 31, "p99": 32})
