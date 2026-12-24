@@ -230,6 +230,17 @@ thread_local! {
         const { std::cell::Cell::new(ExecutionPhase::Idle) };
 }
 
+// Test-only sequencing probe for quarantine ordering (Dot P2, #1468):
+// invoked on the worker thread after native ops are cancelled/drained
+// and the pending_ops gauge is reset, immediately before pending
+// EngineFailure replies are handed off. Lets a test prove no terminal
+// reply is observable ahead of physical cancellation, without JS.
+#[cfg(test)]
+thread_local! {
+    static QUARANTINE_REPLY_PROBE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) struct PhaseScope {
     previous: ExecutionPhase,
 }
@@ -2182,7 +2193,14 @@ impl WorkerInner {
             });
         }
 
-        // 1. Fail all pending invocations with EngineFailure and settle slots.
+        // 1. Settle all pending invocation slots and collect their reply
+        //    senders. The EngineFailure handoff is deferred to step 4:
+        //    a waiting caller must never observe the terminal result
+        //    before the invocation's native ops are physically
+        //    cancelled/drained below (Dot P2 ordering, #1468). On the
+        //    panic path reject_ops_of is skipped (it would re-enter JS),
+        //    so step 2 is the only cancellation those ops get.
+        let mut replies: Vec<tokio::sync::oneshot::Sender<Outcome>> = Vec::new();
         let pending_ids: Vec<u64> = self.pending.keys().copied().collect();
         for id in pending_ids {
             if let Some(mut p) = self.pending.remove(&id) {
@@ -2192,10 +2210,7 @@ impl WorkerInner {
                     self.reject_ops_of(id);
                 }
                 if let Some(reply) = p.reply.take() {
-                    let _ = reply.send(Outcome::EngineFailure {
-                        detail: format!("runtime quarantined: {reason}"),
-                        source: None,
-                    });
+                    replies.push(reply);
                 }
             }
         }
@@ -2229,6 +2244,23 @@ impl WorkerInner {
         //    invocation currently executing when the poison triggered); it is
         //    idempotent against the per-handle settles above.
         self.store.settle_all();
+
+        // 4. Only now hand off the terminal EngineFailure replies:
+        //    native ops are cancelled/drained, the gauge is reset and
+        //    every slot is settled, so no caller can observe failure
+        //    ahead of cancellation (Dot P2 ordering, #1468).
+        #[cfg(test)]
+        QUARANTINE_REPLY_PROBE.with(|probe| {
+            if let Some(probe) = probe.borrow_mut().as_mut() {
+                probe();
+            }
+        });
+        for reply in replies {
+            let _ = reply.send(Outcome::EngineFailure {
+                detail: format!("runtime quarantined: {reason}"),
+                source: None,
+            });
+        }
 
         // Flush remaining console logs on quarantine
         for record in self.ops.log_sink.drain() {
@@ -4177,11 +4209,22 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker_tx = tx.clone();
+        // Dot P2 sequencing probe (#1468): the pending invocation's reply
+        // receiver is parked in this slot so the quarantine probe, running
+        // on the worker thread after native-op cancellation and before
+        // reply handoff, can prove the EngineFailure was not yet
+        // observable and the pending_ops gauge was already reset.
+        let pending_reply_slot: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<Outcome>>>> =
+            Arc::new(Mutex::new(None));
+        let probe_observation: Arc<Mutex<Option<(bool, u64)>>> = Arc::new(Mutex::new(None));
         let worker = {
             let markers = Arc::clone(&markers);
             let shared = Arc::clone(&shared);
             let bridge = Arc::clone(&bridge);
             let last_error = Arc::clone(&last_error);
+            let pending_reply_slot = Arc::clone(&pending_reply_slot);
+            let probe_observation = Arc::clone(&probe_observation);
+            let probe_shared = Arc::clone(&shared);
             std::thread::spawn(move || {
                 // This runtime is not driven: the timer remains pending until aborted.
                 let native = tokio::runtime::Builder::new_current_thread()
@@ -4240,6 +4283,23 @@ mod tests {
                         },
                     )
                     .unwrap();
+                QUARANTINE_REPLY_PROBE.with(|probe| {
+                    *probe.borrow_mut() = Some(Box::new(move || {
+                        let delivered = pending_reply_slot
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .map(|rx| {
+                                !matches!(
+                                    rx.try_recv(),
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                                )
+                            })
+                            .unwrap_or(true);
+                        *probe_observation.lock().unwrap() =
+                            Some((delivered, probe_shared.pending_ops.load(Ordering::SeqCst)));
+                    }));
+                });
                 worker.run(rx, worker_tx);
                 drop(native);
                 done_tx.send(()).unwrap();
@@ -4282,7 +4342,10 @@ mod tests {
             .unwrap();
             outcome
         };
-        let mut pending = invoke(1, "pending");
+        // Park invocation 1's receiver for the sequencing probe before
+        // invocation 2 triggers the panic quarantine; invocation 1 owns
+        // the active timer op that must be cancelled before its reply.
+        *pending_reply_slot.lock().unwrap() = Some(invoke(1, "pending"));
         let mut panicking = invoke(2, "panic");
         let mut next = invoke(3, "next");
         tx.send(WorkerMsg::TimerFired {
@@ -4304,6 +4367,21 @@ mod tests {
             .expect("quarantined worker should reply and shut down without hanging or unwinding");
         shutdown.unwrap();
         worker.join().unwrap();
+
+        // Sequencing at handoff (Dot P2): when the probe ran — after
+        // native ops were cancelled/drained and the gauge reset,
+        // immediately before reply handoff — invocation 1's
+        // EngineFailure must not have been delivered yet.
+        assert_eq!(
+            *probe_observation.lock().unwrap(),
+            Some((false, 0)),
+            "pending EngineFailure must not be observable before native-op cancellation"
+        );
+        let mut pending = pending_reply_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("pending reply receiver parked for probe");
 
         let detail = format!("runtime quarantined: {PENDING_JOB_PANIC}");
         for reply in [&mut pending, &mut panicking] {
