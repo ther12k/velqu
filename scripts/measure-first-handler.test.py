@@ -55,7 +55,8 @@ server = http.server.HTTPServer((host, port), Handler)
 print(json.dumps({"event": "ready", "addr": f"{host}:{port if mode != 'wrong-addr' else 0}",
                   "appId": "proof", "bundleSha256": "bundle",
                   "routesSha256": "routes" if mode != "wrong-pack" else "different",
-                  "startupMs": 0.25}), file=sys.stderr if mode == "stderr-ready" else sys.stdout, flush=True)
+                  "startupMs": 1000.0 if mode == "negative-gap" else 0.25}),
+      file=sys.stderr if mode == "stderr-ready" else sys.stdout, flush=True)
 server.serve_forever()
 '''
 
@@ -137,6 +138,23 @@ class FirstHandlerTest(unittest.TestCase):
             self.assertEqual(report["percentiles"][phase],
                              probe.percentiles([sample[phase] for sample in report["samples"]]))
         self.assertEqual(probe.percentiles(range(1, 33)), {"p50": 16, "p95": 31, "p99": 32})
+
+    def test_sample_preserves_negative_ready_gap(self):
+        binary = self.child("negative-gap")
+        sample = probe.sample(binary, self.pack, self.identity)
+        self.check_child(binary, ["/hello/Rafi"])
+        self.assertEqual(sample["startupMs"], 1000.0)
+        self.assertLess(sample["readyGapMs"], 0)
+        self.assertEqual(sample["readyGapMs"], round(sample["readyMs"] - sample["startupMs"], 3))
+
+    def test_measure_without_github_source(self):
+        binary = self.child("success")
+        with patch.object(probe, "SAMPLES", 1), patch.dict(os.environ):
+            os.environ.pop("GITHUB_SHA", None)
+            os.environ.pop("GITHUB_RUN_ID", None)
+            report = probe.measure(binary, self.pack)
+        self.check_child(binary, ["/hello/Rafi"])
+        self.assertEqual(report["source"], {"gitSha": None, "workflowRunId": None})
 
     def test_native_or_shadowed_route_is_rejected(self):
         pack = copy.deepcopy(PACK)
