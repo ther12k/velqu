@@ -55,7 +55,7 @@ server = http.server.HTTPServer((host, port), Handler)
 print(json.dumps({"event": "ready", "addr": f"{host}:{port if mode != 'wrong-addr' else 0}",
                   "appId": "proof", "bundleSha256": "bundle",
                   "routesSha256": "routes" if mode != "wrong-pack" else "different",
-                  "startupMs": 1000.0 if mode == "negative-gap" else 0.25}),
+                  "startupMs": 100000.0 if mode == "negative-gap" else 0.25}),
       file=sys.stderr if mode == "stderr-ready" else sys.stdout, flush=True)
 server.serve_forever()
 '''
@@ -139,11 +139,24 @@ class FirstHandlerTest(unittest.TestCase):
                              probe.percentiles([sample[phase] for sample in report["samples"]]))
         self.assertEqual(probe.percentiles(range(1, 33)), {"p50": 16, "p95": 31, "p99": 32})
 
+    def test_measure_aggregates_paired_ready_gaps(self):
+        binary = self.child("success")
+        samples = [
+            {"firstHandlerMs": 10.5, "readyMs": 10.0, "startupMs": 9.0,
+             "readyGapMs": 1.0, "vmRssKiB": 1024, "replyMs": 0.5},
+            {"firstHandlerMs": 2.5, "readyMs": 2.0, "startupMs": 0.0,
+             "readyGapMs": 2.0, "vmRssKiB": 1024, "replyMs": 0.5},
+        ]
+        with patch.object(probe, "SAMPLES", 2), patch.object(probe, "sample", side_effect=samples):
+            report = probe.measure(binary, self.pack)
+        # The p50 of the paired gaps is 1.0; subtracting the separate p50s gives 2.0.
+        self.assertEqual(report["percentiles"]["readyGapMs"]["p50"], 1.0)
+
     def test_sample_preserves_negative_ready_gap(self):
         binary = self.child("negative-gap")
         sample = probe.sample(binary, self.pack, self.identity)
         self.check_child(binary, ["/hello/Rafi"])
-        self.assertEqual(sample["startupMs"], 1000.0)
+        self.assertEqual(sample["startupMs"], 100000.0)
         self.assertLess(sample["readyGapMs"], 0)
         self.assertEqual(sample["readyGapMs"], round(sample["readyMs"] - sample["startupMs"], 3))
 
