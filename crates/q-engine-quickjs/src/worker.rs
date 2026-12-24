@@ -230,6 +230,17 @@ thread_local! {
         const { std::cell::Cell::new(ExecutionPhase::Idle) };
 }
 
+// Test-only sequencing probe for quarantine ordering (Dot P2, #1468):
+// invoked on the worker thread after native ops are cancelled/drained
+// and the pending_ops gauge is reset, immediately before pending
+// EngineFailure replies are handed off. Lets a test prove no terminal
+// reply is observable ahead of physical cancellation, without JS.
+#[cfg(test)]
+thread_local! {
+    static QUARANTINE_REPLY_PROBE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) struct PhaseScope {
     previous: ExecutionPhase,
 }
@@ -295,7 +306,7 @@ pub(crate) enum DrainOutcome {
     /// queue reached empty inside the budget (a final job finishing after
     /// the deadline or at the exact job cap still counts as quiesced)
     Quiesced,
-    /// queue could not be emptied; the unified terminal path ran
+    /// the unified terminal path ran; the runtime cannot execute more jobs
     RuntimeQuarantined,
 }
 
@@ -303,6 +314,67 @@ pub(crate) enum DrainOutcome {
 pub(crate) struct DrainReport {
     pub outcome: DrainOutcome,
     pub interrupted: bool,
+    pub panicked: bool,
+}
+
+impl DrainReport {
+    const QUIESCED: Self = Self {
+        outcome: DrainOutcome::Quiesced,
+        interrupted: false,
+        panicked: false,
+    };
+
+    fn timed_out(self, interrupted: bool) -> bool {
+        !self.panicked
+            && (interrupted || self.interrupted || self.outcome == DrainOutcome::RuntimeQuarantined)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobStep {
+    NoJob,
+    Executed,
+    JobException,
+    PanicSentinel,
+}
+
+const PENDING_JOB_PANIC: &str = "rust callback panic in pending job (payload resume unsupported)";
+
+/// Execute one job without rquickjs's private panic-payload access. If a job
+/// fails with the Rust panic sentinel, the worker must quarantine the runtime
+/// instead of resuming the payload or draining more jobs. This applies when
+/// Rust unwinds; `panic = "abort"` terminates before a sentinel can be thrown.
+/// A panic caught in JS does not surface a failed job and does not quarantine.
+/// The payload stays stashed: a later fallible rquickjs call (unlike this raw
+/// job step) can resume it on a JS exception. That pre-existing behavior is
+/// outside this sentinel path.
+fn execute_one_pending_job(ctx: &rquickjs::Ctx<'_>) -> JobStep {
+    use rquickjs::qjs;
+
+    // SAFETY: Ctx gives access to a live runtime under its lock. The failing
+    // context is borrowed from QuickJS; clear and free its exception under
+    // the same lock without taking ownership of the context.
+    unsafe {
+        let rt = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+        let mut failed_ctx = std::ptr::null_mut();
+        match qjs::JS_ExecutePendingJob(rt, &mut failed_ctx) {
+            0 => JobStep::NoJob,
+            1 => JobStep::Executed,
+            // Match rquickjs: a failed job without a context still counts as
+            // executed, but there is no exception we can inspect.
+            _ if failed_ctx.is_null() => JobStep::Executed,
+            _ => {
+                let exception = qjs::JS_GetException(failed_ctx);
+                let is_panic = qjs::JS_VALUE_GET_NORM_TAG(exception) == qjs::JS_TAG_EXCEPTION;
+                qjs::JS_FreeValue(failed_ctx, exception);
+                if is_panic {
+                    JobStep::PanicSentinel
+                } else {
+                    JobStep::JobException
+                }
+            }
+        }
+    }
 }
 
 /// Stats shared between the handle and the worker (Send-safe atomics only).
@@ -998,8 +1070,11 @@ impl WorkerInner {
                     // Rust (`Persistent`), so no global is
                     // created, overwritten, or deleted; the one
                     // handler-table entry touched is restored
-                    // from the box on EVERY outcome.
+                    // from the box unless the runtime is quarantined.
                     let probe: Option<Persistent<Object<'static>>> = self.ctx.with(|ctx| {
+                        if self.shared.queue_poisoned.load(Ordering::Acquire) {
+                            return None;
+                        }
                         let obj: Object = ctx
                             .eval(
                                 "(() => { \
@@ -1026,20 +1101,26 @@ impl WorkerInner {
                         let mut drained = false;
                         for _ in 0..100 {
                             match self.execute_one_job() {
-                                Ok(true) => continue,
-                                Ok(false) => {
+                                JobStep::Executed => continue,
+                                JobStep::NoJob => {
                                     drained = true;
                                     break;
                                 }
-                                Err(_) => break,
+                                JobStep::JobException => break,
+                                JobStep::PanicSentinel => {
+                                    self.quarantine_runtime_after_panic();
+                                    break;
+                                }
                             }
                         }
                         drained
                     };
-                    // Cleanup/restore runs even when setup or the
-                    // drain failed; the captured value is read
-                    // from the box before restoration.
+                    // Restore even after an ordinary failure, but do not run
+                    // the probe cleanup in a quarantined runtime.
                     let value = self.ctx.with(|ctx| -> i32 {
+                        if self.shared.queue_poisoned.load(Ordering::Acquire) {
+                            return 0;
+                        }
                         let Some(probe) = probe else { return 0 };
                         let Ok(box_obj) = probe.restore(&ctx) else {
                             return 0;
@@ -1098,18 +1179,21 @@ impl WorkerInner {
             .store(u64::MAX, Ordering::SeqCst);
         {
             let _phase = PhaseScope::enter(ExecutionPhase::Shutdown);
-            // M4A-007-C: queued-but-undrained best-effort callbacks are
-            // discarded here — count them so shutdown reports the drop.
-            let dropped: usize = self.ctx.with(|ctx| -> usize {
-                let f: Option<rquickjs::Function> = ctx.globals().get("__velquDeferredLen").ok();
-                let Some(f) = f else { return 0 };
-                f.call(()).unwrap_or(0)
-            });
-            self.shared
-                .defers_dropped_at_shutdown
-                .fetch_add(dropped as u64, Ordering::Relaxed);
-            // orphaned rejection continuations unwind under the bounded watchdog
-            self.drain_jobs_watchdog();
+            if !self.shared.queue_poisoned.load(Ordering::Acquire) {
+                // M4A-007-C: count queued best-effort callbacks discarded at
+                // shutdown, but do not probe a quarantined runtime.
+                let dropped: usize = self.ctx.with(|ctx| -> usize {
+                    let f: Option<rquickjs::Function> =
+                        ctx.globals().get("__velquDeferredLen").ok();
+                    let Some(f) = f else { return 0 };
+                    f.call(()).unwrap_or(0)
+                });
+                self.shared
+                    .defers_dropped_at_shutdown
+                    .fetch_add(dropped as u64, Ordering::Relaxed);
+                // orphaned rejection continuations unwind under the bounded watchdog
+                self.drain_jobs_watchdog();
+            }
             // M2.2.1-r3: physically abort every remaining native task —
             // clear() alone would leave sleeping Tokio tasks alive with
             // retained channel senders.
@@ -1149,6 +1233,9 @@ impl WorkerInner {
         bytecode: Option<&[u8]>,
         plan: &q_engine::EngineLoadPlan,
     ) -> Result<LoadStats, String> {
+        if self.shared.queue_poisoned.load(Ordering::Acquire) {
+            return Err("runtime quarantined: worker quarantined".into());
+        }
         let t0 = Instant::now();
         let embedded = self.embedded_prelude;
         let (register_calls, cache, vec_fns, embedded_handles): (
@@ -1564,30 +1651,27 @@ impl WorkerInner {
         }; // cancelled before start
         match step {
             Step::Failed(o) => {
-                // only a CONFIRMED interrupt (flag set by the handler) maps to
-                // Timeout; a genuine error near the deadline stays an error
+                // A genuine error near the deadline stays an error unless
+                // the interrupt fired or the drain hit a terminal budget.
                 let drain_report = if self.rt.is_job_pending() {
                     self.drain_jobs_for(
                         cleanup_budget(budget.invocation_id),
                         ExecutionPhase::Cleanup,
                     )
                 } else {
-                    DrainReport {
-                        outcome: DrainOutcome::Quiesced,
-                        interrupted: false,
-                    }
+                    DrainReport::QUIESCED
                 };
-                let o = if self.shared.interrupted.swap(false, Ordering::SeqCst)
-                    || drain_report.interrupted
-                    || matches!(drain_report.outcome, DrainOutcome::RuntimeQuarantined)
-                {
+                let interrupted = self.shared.interrupted.swap(false, Ordering::SeqCst);
+                let panicked = self.abort_floating_ops(spec.id) || drain_report.panicked;
+                let o = if panicked {
+                    self.pending_job_panic_outcome()
+                } else if drain_report.timed_out(interrupted) {
                     self.shared.timeouts.fetch_add(1, Ordering::Relaxed);
                     Outcome::Timeout
                 } else {
                     self.shared.engine_failures.fetch_add(1, Ordering::Relaxed);
                     o
                 };
-                self.abort_floating_ops(spec.id);
                 self.settle_request(handle);
                 let _ = reply.send(o);
                 // M4A-007-V: uniform handoff-first ordering — the Failed path
@@ -1600,12 +1684,6 @@ impl WorkerInner {
                 self.shared
                     .immediate_results
                     .fetch_add(1, Ordering::Relaxed);
-                if matches!(
-                    outcome,
-                    Outcome::EngineFailure { .. } | Outcome::ContractViolation(_)
-                ) {
-                    self.shared.engine_failures.fetch_add(1, Ordering::Relaxed);
-                }
                 // Microtask checkpoint (M2.2.1): if the sync handler scheduled
                 // microtasks, execute them under THIS invocation's deadline —
                 // still in the Invocation phase (ops permitted) and before
@@ -1613,23 +1691,27 @@ impl WorkerInner {
                 let drain_report = if self.rt.is_job_pending() {
                     self.drain_jobs_for(budget, ExecutionPhase::Invocation)
                 } else {
-                    DrainReport {
-                        outcome: DrainOutcome::Quiesced,
-                        interrupted: false,
+                    DrainReport::QUIESCED
+                };
+                let interrupted = self.shared.interrupted.swap(false, Ordering::SeqCst);
+                // Cancel native ops not awaited by the returned Promise before handoff.
+                let panicked = self.abort_floating_ops(spec.id) || drain_report.panicked;
+                let final_outcome = if panicked {
+                    self.pending_job_panic_outcome()
+                } else {
+                    if matches!(
+                        outcome,
+                        Outcome::EngineFailure { .. } | Outcome::ContractViolation(_)
+                    ) {
+                        self.shared.engine_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if drain_report.timed_out(interrupted) {
+                        self.shared.timeouts.fetch_add(1, Ordering::Relaxed);
+                        Outcome::Timeout
+                    } else {
+                        outcome
                     }
                 };
-                let final_outcome = if self.shared.interrupted.swap(false, Ordering::SeqCst)
-                    || drain_report.interrupted
-                    || matches!(drain_report.outcome, DrainOutcome::RuntimeQuarantined)
-                {
-                    self.shared.timeouts.fetch_add(1, Ordering::Relaxed);
-                    Outcome::Timeout
-                } else {
-                    outcome
-                };
-                // native ops not awaited by the returned Promise are cancelled
-                // at settlement (until an explicit defer() mechanism exists)
-                self.abort_floating_ops(spec.id);
                 self.settle_request(handle);
                 let _ = reply.send(final_outcome);
                 self.drain_deferred();
@@ -1709,6 +1791,21 @@ impl WorkerInner {
     /// Attribution follows the op's family, not the completion path, so
     /// settlement aborts are never miscounted as timer completions.
     fn complete_op(
+        &mut self,
+        op_id: u64,
+        completion: OpCompletion,
+    ) -> Option<(JobBudget, ExecutionPhase)> {
+        if self.shared.queue_poisoned.load(Ordering::Acquire) {
+            self.shared
+                .late_completions_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.complete_op_inner(op_id, completion)
+    }
+
+    // Also used by non-panic terminal cleanup after it sets queue_poisoned.
+    fn complete_op_inner(
         &mut self,
         op_id: u64,
         completion: OpCompletion,
@@ -1810,6 +1907,9 @@ impl WorkerInner {
     }
 
     fn clear_settled_entry(&mut self, invocation_id: u64) {
+        if self.shared.queue_poisoned.load(Ordering::Acquire) {
+            return;
+        }
         let _ = self.ctx.with(|ctx| -> rquickjs::Result<()> {
             if let Ok(table) = ctx.globals().get::<_, Object>("__velquSettled") {
                 let _ = table.remove(invocation_id.to_string().as_str());
@@ -1834,6 +1934,10 @@ impl WorkerInner {
     /// the two budgets and guards stay independent — and is bounded by the
     /// armed `defer_deadline` interrupt and the queue cap.
     fn drain_deferred(&mut self) {
+        // A response handoff can follow quarantine; it must not run deferred JS.
+        if self.shared.queue_poisoned.load(Ordering::Acquire) {
+            return;
+        }
         let deadline = Instant::now() + self.defer_deadline;
         let cap = self.defer_queue_capacity;
         {
@@ -1933,6 +2037,7 @@ impl WorkerInner {
         p.reply.take();
     }
 
+    // Called only for live pending entries or non-panic terminal cleanup.
     fn reject_ops_of(&mut self, invocation_id: u64) {
         let ids: Vec<u64> = self
             .ops
@@ -1944,15 +2049,19 @@ impl WorkerInner {
             .map(|(k, _)| *k)
             .collect();
         for op_id in ids {
-            self.complete_timer(op_id, Err("aborted".into()));
+            self.complete_op_inner(op_id, OpCompletion::Timer(Err("aborted".into())));
         }
     }
 
     /// Cancel native operations still owned by a settled invocation and unwind
     /// their rejection continuations under the fresh cleanup budget (M2.2.1-r4.2).
     /// Runs in the Cleanup phase so reactions cannot spawn second-generation
-    /// native ops (M2.2.1-r3).
-    fn abort_floating_ops(&mut self, invocation_id: u64) {
+    /// native ops (M2.2.1-r3). Returns true only if the cleanup drain detected
+    /// a panic sentinel.
+    fn abort_floating_ops(&mut self, invocation_id: u64) -> bool {
+        if self.shared.queue_poisoned.load(Ordering::Acquire) {
+            return false;
+        }
         let ids: Vec<u64> = self
             .ops
             .ops
@@ -1963,34 +2072,54 @@ impl WorkerInner {
             .map(|(k, _)| *k)
             .collect();
         if ids.is_empty() {
-            return;
+            return false;
         }
         let _phase = PhaseScope::enter(ExecutionPhase::Cleanup);
         for op_id in ids {
             self.complete_op(op_id, OpCompletion::Aborted);
         }
-        if self.rt.is_job_pending() {
-            self.drain_jobs_for(cleanup_budget(invocation_id), ExecutionPhase::Cleanup);
-        }
+        self.rt.is_job_pending()
+            && self
+                .drain_jobs_for(cleanup_budget(invocation_id), ExecutionPhase::Cleanup)
+                .panicked
     }
 
     /// M2.3-r1/r2: Unified terminal timeout cleanup helper.
-    /// Clears any settled promise table entry, aborts floating ops under a bounded cleanup budget,
-    /// clears any entry created by rejection reactions, settles the request slot, increments the timeout
-    /// counter once, and sends Outcome::Timeout.
-    fn finish_timeout(&mut self, id: u64, mut pending: PendingInvocation) {
+    /// Clear settlement state, abort floating ops, and settle the request.
+    /// A panic detected during cleanup takes precedence over the timeout.
+    fn finish_timeout(&mut self, id: u64, pending: PendingInvocation) {
+        self.finish_timeout_after_drain(id, pending, false);
+    }
+
+    fn finish_timeout_after_drain(&mut self, id: u64, pending: PendingInvocation, panicked: bool) {
         self.clear_settled_entry(id);
-        self.abort_floating_ops(id);
+        let panicked = self.abort_floating_ops(id) || panicked;
         self.clear_settled_entry(id);
         self.settle_request(pending.handle);
-        self.shared.timeouts.fetch_add(1, Ordering::Relaxed);
-        if let Some(reply) = pending.reply.take() {
-            let _ = reply.send(Outcome::Timeout);
+        let outcome = if panicked {
+            self.pending_job_panic_outcome()
+        } else {
+            self.shared.timeouts.fetch_add(1, Ordering::Relaxed);
+            Outcome::Timeout
+        };
+        if let Some(reply) = pending.reply {
+            let _ = reply.send(outcome);
+        }
+    }
+
+    fn pending_job_panic_outcome(&self) -> Outcome {
+        self.shared.engine_failures.fetch_add(1, Ordering::Relaxed);
+        Outcome::EngineFailure {
+            detail: format!("runtime quarantined: {PENDING_JOB_PANIC}"),
+            source: None,
         }
     }
 
     #[doc(hidden)]
     pub(crate) fn settlement_table_len(&self) -> usize {
+        if self.shared.queue_poisoned.load(Ordering::Acquire) {
+            return 0;
+        }
         self.ctx.with(|ctx| -> usize {
             let table: Object = match ctx.globals().get("__velquSettled") {
                 Ok(t) => t,
@@ -2016,52 +2145,72 @@ impl WorkerInner {
                 invocation_id: p.spec.id,
                 deadline: Instant::now() + SETTLEMENT_GRACE,
             };
-            {
+            let panicked = {
                 let _phase = PhaseScope::enter(ExecutionPhase::Cleanup);
                 self.reject_ops_of(id);
-                if self.rt.is_job_pending() {
-                    self.drain_jobs_for(cleanup_budget, ExecutionPhase::Cleanup);
-                }
-            }
-            self.finish_timeout(id, p);
+                self.rt.is_job_pending()
+                    && self
+                        .drain_jobs_for(cleanup_budget, ExecutionPhase::Cleanup)
+                        .panicked
+            };
+            self.finish_timeout_after_drain(id, p, panicked);
         }
     }
 
     /// M2.2.1-r4.1/M2.3-r2: THE single terminal operation. Only this function may set
     /// `queue_poisoned = true`. Idempotent. Fails every pending invocation,
     /// settles all request slots, aborts and removes every native operation
-    /// (correcting the `pending_ops` gauge), wholesale clears the settlement table,
-    /// rejects all later dynamic JS invocations, and emits exactly one terminal event.
+    /// (correcting the `pending_ops` gauge), rejects all later dynamic JS
+    /// invocations, and emits exactly one terminal event.
     fn quarantine_runtime(&mut self, reason: &str) {
+        self.quarantine_runtime_inner(reason, true);
+    }
+
+    fn quarantine_runtime_after_panic(&mut self) {
+        self.quarantine_runtime_inner(PENDING_JOB_PANIC, false);
+    }
+
+    fn quarantine_runtime_inner(&mut self, reason: &str, allow_js_cleanup: bool) {
         if self.shared.queue_poisoned.swap(true, Ordering::SeqCst) {
             return; // already quarantined — exactly one terminal event
         }
         self.shared.poison_events.fetch_add(1, Ordering::Relaxed);
         *self.last_error.lock().unwrap() = Some(format!("runtime quarantined: {reason}"));
 
-        // Wholesale clear the settlement table
-        self.ctx.with(|ctx| {
-            if let Ok(table) = ctx.globals().get::<_, Object>("__velquSettled") {
-                let keys: Vec<String> = table.keys::<String>().filter_map(|k| k.ok()).collect();
-                for k in keys {
-                    table.remove(k.as_str()).ok();
+        // After a panic, even an unrelated JS exception could resume the
+        // stashed payload. Leave the settlement table and JS promises to
+        // teardown; never enter the context. The shared cleanup below is
+        // Rust-only: RequestStore settlement, oneshots, NativeOp and timer
+        // lifecycle state transitions, Tokio aborts, counters and JSON logs.
+        if allow_js_cleanup {
+            self.ctx.with(|ctx| {
+                if let Ok(table) = ctx.globals().get::<_, Object>("__velquSettled") {
+                    let keys: Vec<String> = table.keys::<String>().filter_map(|k| k.ok()).collect();
+                    for k in keys {
+                        table.remove(k.as_str()).ok();
+                    }
                 }
-            }
-        });
+            });
+        }
 
-        // 1. Fail all pending invocations with EngineFailure; settle their
-        //    slots; reject their operations through the normal abort path.
+        // 1. Settle all pending invocation slots and collect their reply
+        //    senders. The EngineFailure handoff is deferred to step 4:
+        //    a waiting caller must never observe the terminal result
+        //    before the invocation's native ops are physically
+        //    cancelled/drained below (Dot P2 ordering, #1468). On the
+        //    panic path reject_ops_of is skipped (it would re-enter JS),
+        //    so step 2 is the only cancellation those ops get.
+        let mut replies: Vec<tokio::sync::oneshot::Sender<Outcome>> = Vec::new();
         let pending_ids: Vec<u64> = self.pending.keys().copied().collect();
         for id in pending_ids {
             if let Some(mut p) = self.pending.remove(&id) {
                 self.shared.engine_failures.fetch_add(1, Ordering::Relaxed);
                 self.settle_request(p.handle);
-                self.reject_ops_of(id);
+                if allow_js_cleanup {
+                    self.reject_ops_of(id);
+                }
                 if let Some(reply) = p.reply.take() {
-                    let _ = reply.send(Outcome::EngineFailure {
-                        detail: format!("runtime quarantined: {reason}"),
-                        source: None,
-                    });
+                    replies.push(reply);
                 }
             }
         }
@@ -2096,6 +2245,23 @@ impl WorkerInner {
         //    idempotent against the per-handle settles above.
         self.store.settle_all();
 
+        // 4. Only now hand off the terminal EngineFailure replies:
+        //    native ops are cancelled/drained, the gauge is reset and
+        //    every slot is settled, so no caller can observe failure
+        //    ahead of cancellation (Dot P2 ordering, #1468).
+        #[cfg(test)]
+        QUARANTINE_REPLY_PROBE.with(|probe| {
+            if let Some(probe) = probe.borrow_mut().as_mut() {
+                probe();
+            }
+        });
+        for reply in replies {
+            let _ = reply.send(Outcome::EngineFailure {
+                detail: format!("runtime quarantined: {reason}"),
+                source: None,
+            });
+        }
+
         // Flush remaining console logs on quarantine
         for record in self.ops.log_sink.drain() {
             eprintln!("{}", record.to_json_value());
@@ -2103,28 +2269,8 @@ impl WorkerInner {
     }
 
     /// Execute at most one job, retaining the scheduler's per-job budget checks.
-    fn execute_one_job(&self) -> Result<bool, ()> {
-        self.ctx.with(|ctx| {
-            // SAFETY: The worker owns this runtime and context on its worker
-            // thread. Context::with holds the runtime lock, as for drain_jobs.
-            // QuickJS reports a borrowed failing context; clear and free its
-            // exception while the lock is held so it cannot remain pending.
-            unsafe {
-                let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
-                let mut failed_ctx = std::ptr::null_mut();
-                match rquickjs::qjs::JS_ExecutePendingJob(rt, &mut failed_ctx) {
-                    0 => Ok(false),
-                    1 => Ok(true),
-                    _ => {
-                        if !failed_ctx.is_null() {
-                            let exception = rquickjs::qjs::JS_GetException(failed_ctx);
-                            rquickjs::qjs::JS_FreeValue(failed_ctx, exception);
-                        }
-                        Err(())
-                    }
-                }
-            }
-        })
+    fn execute_one_job(&self) -> JobStep {
+        self.ctx.with(|ctx| execute_one_pending_job(&ctx))
     }
 
     /// Drain queued QuickJS jobs under an explicit invocation-scoped budget.
@@ -2132,8 +2278,8 @@ impl WorkerInner {
     /// must not touch sync_deadline around it (M2.2.1-r2).
     ///
     /// M2.2.1-r4.2.1 contract:
-    /// - Returns `DrainReport { outcome, interrupted }` where `interrupted` is
-    ///   DRAIN-LOCAL (never leaks to another invocation).
+    /// - Reports drain-local interruption and whether this drain quarantined
+    ///   on a panic sentinel.
     /// - Quiescence is checked BEFORE any budget enforcement.
     /// - Single-assignment settlement grace: `grace_deadline` is set at most
     ///   ONCE per drain, preventing repeated error jobs from renewing the grace.
@@ -2141,14 +2287,11 @@ impl WorkerInner {
         if self.shared.queue_poisoned.load(Ordering::SeqCst) {
             return DrainReport {
                 outcome: DrainOutcome::RuntimeQuarantined,
-                interrupted: false,
+                ..DrainReport::QUIESCED
             };
         }
         if !self.rt.is_job_pending() {
-            return DrainReport {
-                outcome: DrainOutcome::Quiesced,
-                interrupted: false,
-            };
+            return DrainReport::QUIESCED;
         }
         self.shared.job_queue_drains.fetch_add(1, Ordering::Relaxed);
         let _scope = InvocationScope::enter(budget.invocation_id, Some(budget.deadline));
@@ -2161,8 +2304,8 @@ impl WorkerInner {
             // close to (or past) the budget we are
             if !self.rt.is_job_pending() {
                 return DrainReport {
-                    outcome: DrainOutcome::Quiesced,
                     interrupted: was_interrupted,
+                    ..DrainReport::QUIESCED
                 };
             }
             let now = Instant::now();
@@ -2175,6 +2318,7 @@ impl WorkerInner {
                 return DrainReport {
                     outcome: DrainOutcome::RuntimeQuarantined,
                     interrupted: was_interrupted,
+                    panicked: false,
                 };
             }
             if executed >= self.max_invocation_jobs {
@@ -2182,6 +2326,7 @@ impl WorkerInner {
                 return DrainReport {
                     outcome: DrainOutcome::RuntimeQuarantined,
                     interrupted: was_interrupted,
+                    panicked: false,
                 };
             }
             *self.sync_deadline.lock().unwrap() = Some(effective_deadline);
@@ -2196,8 +2341,19 @@ impl WorkerInner {
                     grace_deadline = Some(Instant::now() + SETTLEMENT_GRACE);
                 }
             }
-            if let Err(_job_exc) = result {
-                *self.last_error.lock().unwrap() = Some("pending job exception".into());
+            match result {
+                JobStep::PanicSentinel => {
+                    self.quarantine_runtime_after_panic();
+                    return DrainReport {
+                        outcome: DrainOutcome::RuntimeQuarantined,
+                        interrupted: was_interrupted,
+                        panicked: true,
+                    };
+                }
+                JobStep::JobException => {
+                    *self.last_error.lock().unwrap() = Some("pending job exception".into());
+                }
+                JobStep::NoJob | JobStep::Executed => {}
             }
         }
     }
@@ -2231,14 +2387,22 @@ impl WorkerInner {
             let result = self.execute_one_job();
             *self.sync_deadline.lock().unwrap() = None;
             executed += 1;
-            if result.is_err() {
-                *self.last_error.lock().unwrap() = Some("pending job exception".into());
-                if self.shared.interrupted.swap(false, Ordering::SeqCst) {
-                    // deadline kill inside a job: remaining queued work (if
-                    // any) still must not escape — kill round + quarantine
-                    self.kill_remaining_jobs();
+            match result {
+                JobStep::PanicSentinel => {
+                    self.shared.interrupted.swap(false, Ordering::SeqCst);
+                    self.quarantine_runtime_after_panic();
                     return DrainOutcome::RuntimeQuarantined;
                 }
+                JobStep::JobException => {
+                    *self.last_error.lock().unwrap() = Some("pending job exception".into());
+                    if self.shared.interrupted.swap(false, Ordering::SeqCst) {
+                        // Deadline kill inside a job: remaining queued work (if
+                        // any) still must not escape — kill round + quarantine.
+                        self.kill_remaining_jobs();
+                        return DrainOutcome::RuntimeQuarantined;
+                    }
+                }
+                JobStep::NoJob | JobStep::Executed => {}
             }
         }
     }
@@ -2246,8 +2410,8 @@ impl WorkerInner {
     /// Force-terminate queued jobs by arming an already-expired deadline so
     /// every interrupt poll fires. Chains with poll points (loops) die at the
     /// killed reaction's rejection; tiny poll-less chains survive, which is
-    /// why the caller ALWAYS quarantines afterwards when work remains. This
-    /// function never poisons on its own (M2.2.1-r4.1).
+    /// why this quarantines afterwards if work remains. A panic sentinel
+    /// quarantines immediately even if it came from the last queued job.
     fn kill_remaining_jobs(&mut self) {
         let past = Instant::now()
             .checked_sub(Duration::from_millis(1))
@@ -2259,9 +2423,17 @@ impl WorkerInner {
             let result = self.execute_one_job();
             *self.sync_deadline.lock().unwrap() = None;
             handled += 1;
-            if result.is_err() {
-                // a poll-fired kill; clear the flag so later arming works
-                self.shared.interrupted.swap(false, Ordering::SeqCst);
+            match result {
+                JobStep::PanicSentinel => {
+                    self.shared.interrupted.swap(false, Ordering::SeqCst);
+                    self.quarantine_runtime_after_panic();
+                    return;
+                }
+                JobStep::JobException => {
+                    // A poll-fired kill; clear the flag so later arming works.
+                    self.shared.interrupted.swap(false, Ordering::SeqCst);
+                }
+                JobStep::NoJob | JobStep::Executed => {}
             }
         }
         if self.rt.is_job_pending() {
@@ -2290,6 +2462,9 @@ impl WorkerInner {
     }
 
     pub(crate) fn settle_background(&mut self) {
+        if self.shared.queue_poisoned.load(Ordering::Acquire) {
+            return;
+        }
         if self.rt.is_job_pending() {
             if let Some(budget) = self
                 .pending
@@ -2317,7 +2492,7 @@ impl WorkerInner {
     /// and reply. All JS access stays inside `with` scopes; only 'static
     /// Outcomes leave them.
     fn finish_resolved(&mut self) {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() || self.shared.queue_poisoned.load(Ordering::Acquire) {
             return;
         }
         self.shared.settlement_scans.fetch_add(1, Ordering::Relaxed);
@@ -2432,17 +2607,14 @@ impl WorkerInner {
                     self.drain_jobs_for(budget, ExecutionPhase::Invocation)
                 }
             } else {
-                DrainReport {
-                    outcome: DrainOutcome::Quiesced,
-                    interrupted: false,
-                }
+                DrainReport::QUIESCED
             };
 
-            // Single terminal timeout classification (P1 fix: never double-count)
-            let timed_out = conversion_interrupted
-                || drain_report.interrupted
-                || matches!(drain_report.outcome, DrainOutcome::RuntimeQuarantined);
-            let final_outcome = if timed_out {
+            // Single terminal classification, including panics during cleanup.
+            let panicked = self.abort_floating_ops(id) || drain_report.panicked;
+            let final_outcome = if panicked {
+                self.pending_job_panic_outcome()
+            } else if drain_report.timed_out(conversion_interrupted) {
                 self.shared.timeouts.fetch_add(1, Ordering::Relaxed);
                 Outcome::Timeout
             } else {
@@ -2455,7 +2627,6 @@ impl WorkerInner {
                 raw_outcome
             };
 
-            self.abort_floating_ops(id);
             self.settle_request(p.handle);
             if let Some(reply) = p.reply {
                 let _ = reply.send(final_outcome);
@@ -3988,6 +4159,293 @@ pub(crate) fn create_context(
 mod tests {
     use super::*;
     use crate::ContextProfile;
+
+    #[cfg(panic = "unwind")]
+    fn register_panicking_callback(ctx: &rquickjs::Ctx<'_>) {
+        fn boom() {
+            panic!("pending job test panic");
+        }
+        ctx.globals()
+            .set("boom", rquickjs::function::Func::from(boom))
+            .unwrap();
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn pending_job_panic_sentinel_leaves_fresh_runtime_usable() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            {
+                let rt = Runtime::new().unwrap();
+                let ctx = Context::full(&rt).unwrap();
+                ctx.with(|ctx| {
+                    register_panicking_callback(&ctx);
+                    ctx.eval::<(), _>("queueMicrotask(boom)").unwrap();
+                    assert_eq!(execute_one_pending_job(&ctx), JobStep::PanicSentinel);
+                    assert!(!ctx.has_exception());
+                });
+                // The payload is still stashed in the opaque. Drop this
+                // runtime without executing another job in it.
+            }
+            {
+                let rt = Runtime::new().unwrap();
+                let ctx = Context::full(&rt).unwrap();
+                ctx.with(|ctx| assert_eq!(ctx.eval::<i32, _>("6 * 7").unwrap(), 42));
+            }
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("panic job and fresh runtime should complete without hanging");
+        worker.join().unwrap();
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn worker_panic_quarantine_replies_and_never_reenters_js() {
+        let markers = Arc::new(AtomicU64::new(0));
+        let shared = Arc::new(WorkerShared::new());
+        let bridge = Arc::new(BridgeCounters::default());
+        let last_error = Arc::new(Mutex::new(None));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_tx = tx.clone();
+        // Dot P2 sequencing probe (#1468): the pending invocation's reply
+        // receiver is parked in this slot so the quarantine probe, running
+        // on the worker thread after native-op cancellation and before
+        // reply handoff, can prove the EngineFailure was not yet
+        // observable and the pending_ops gauge was already reset.
+        let pending_reply_slot: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<Outcome>>>> =
+            Arc::new(Mutex::new(None));
+        let probe_observation: Arc<Mutex<Option<(bool, u64)>>> = Arc::new(Mutex::new(None));
+        let worker = {
+            let markers = Arc::clone(&markers);
+            let shared = Arc::clone(&shared);
+            let bridge = Arc::clone(&bridge);
+            let last_error = Arc::clone(&last_error);
+            let pending_reply_slot = Arc::clone(&pending_reply_slot);
+            let probe_observation = Arc::clone(&probe_observation);
+            let probe_shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                // This runtime is not driven: the timer remains pending until aborted.
+                let native = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let mut worker = WorkerInner::new(
+                    QuickJsConfig::default(),
+                    bridge,
+                    native.handle().clone(),
+                    Arc::new(crate::IdentityMapper),
+                    shared,
+                    last_error,
+                )
+                .unwrap();
+                worker.ctx.with(|ctx| {
+                    register_panicking_callback(&ctx);
+                    ctx.globals()
+                        .set(
+                            "markUnexpectedJs",
+                            rquickjs::function::Func::from(move || {
+                                markers.fetch_add(1, Ordering::Relaxed);
+                            }),
+                        )
+                        .unwrap();
+                });
+                worker
+                    .load(
+                        r#"
+                        __velquRegister('pending', async (ctx) => {
+                            await ctx.native.timer.delay(60000);
+                            return { ok: true };
+                        });
+                        __velquRegister('panic', () => {
+                            __velquDefer(markUnexpectedJs);
+                            const fail = () => {
+                                markUnexpectedJs();
+                                throw new Error('entered JS after panic');
+                            };
+                            for (const key of ['__velquSettled', '__velquOps']) {
+                                Object.defineProperty(globalThis, key, { get: fail });
+                            }
+                            globalThis.__velquDeferredLen = fail;
+                            queueMicrotask(boom);
+                            queueMicrotask(markUnexpectedJs);
+                            return { ok: true };
+                        });
+                        __velquRegister('next', markUnexpectedJs);
+                        "#,
+                        None,
+                        &q_engine::EngineLoadPlan::Legacy {
+                            expected_handlers: BTreeMap::from([
+                                ("pending".into(), String::new()),
+                                ("panic".into(), String::new()),
+                                ("next".into(), String::new()),
+                            ]),
+                        },
+                    )
+                    .unwrap();
+                QUARANTINE_REPLY_PROBE.with(|probe| {
+                    *probe.borrow_mut() = Some(Box::new(move || {
+                        let delivered = pending_reply_slot
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .map(|rx| {
+                                !matches!(
+                                    rx.try_recv(),
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                                )
+                            })
+                            .unwrap_or(true);
+                        *probe_observation.lock().unwrap() =
+                            Some((delivered, probe_shared.pending_ops.load(Ordering::SeqCst)));
+                    }));
+                });
+                worker.run(rx, worker_tx);
+                drop(native);
+                done_tx.send(()).unwrap();
+            })
+        };
+        let invoke = |id, handler: &str| {
+            let (reply, outcome) = tokio::sync::oneshot::channel();
+            let spec = InvocationSpec {
+                id,
+                request_id: format!("req-{id}"),
+                route_id: handler.into(),
+                route_id_num: None,
+                handler_key: handler.into(),
+                policy_key: None,
+                handler_id: None,
+                policy_id_num: None,
+                policy_handler_id: None,
+                params_schema_id: None,
+                query_schema_id: None,
+                headers_schema_id: None,
+                body_schema_id: None,
+                request: Some(q_engine::RequestMeta::default()),
+                slot: 0,
+                generation: 0,
+                params: None,
+                query: None,
+                headers: None,
+                body: None,
+                allowed_statuses: vec![200],
+                default_status: 200,
+                response_strategy: ResponseStrategy::Js,
+                raw_response: false,
+                context_plan: q_engine::ContextPlan::RequestBacked,
+                deadline: Instant::now() + Duration::from_secs(30),
+            };
+            tx.send(WorkerMsg::Invoke(Box::new(InvokeJob {
+                spec,
+                reply: Some(reply),
+            })))
+            .unwrap();
+            outcome
+        };
+        // Park invocation 1's receiver for the sequencing probe before
+        // invocation 2 triggers the panic quarantine; invocation 1 owns
+        // the active timer op that must be cancelled before its reply.
+        *pending_reply_slot.lock().unwrap() = Some(invoke(1, "pending"));
+        let mut panicking = invoke(2, "panic");
+        let mut next = invoke(3, "next");
+        tx.send(WorkerMsg::TimerFired {
+            op_id: 1,
+            result: Ok(60000),
+        })
+        .unwrap();
+        let (table_reply, table_len) = std::sync::mpsc::channel();
+        tx.send(WorkerMsg::QuerySettlementTableSize { reply: table_reply })
+            .unwrap();
+        // Fence the quarantine assertions before shutdown can reset the gauges.
+        let budget = Duration::from_secs(10);
+        let table_len = table_len.recv_timeout(budget);
+        let pending_ops = shared.pending_ops.load(Ordering::Relaxed);
+        let live_slots = bridge.live_slots.load(Ordering::Relaxed);
+        let shutdown = tx.send(WorkerMsg::Shutdown);
+        done_rx
+            .recv_timeout(budget)
+            .expect("quarantined worker should reply and shut down without hanging or unwinding");
+        shutdown.unwrap();
+        worker.join().unwrap();
+
+        // Sequencing at handoff (Dot P2): when the probe ran — after
+        // native ops were cancelled/drained and the gauge reset,
+        // immediately before reply handoff — invocation 1's
+        // EngineFailure must not have been delivered yet.
+        assert_eq!(
+            *probe_observation.lock().unwrap(),
+            Some((false, 0)),
+            "pending EngineFailure must not be observable before native-op cancellation"
+        );
+        let mut pending = pending_reply_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("pending reply receiver parked for probe");
+
+        let detail = format!("runtime quarantined: {PENDING_JOB_PANIC}");
+        for reply in [&mut pending, &mut panicking] {
+            let outcome = reply.try_recv().unwrap();
+            assert!(
+                matches!(outcome, Outcome::EngineFailure { detail: ref actual, source: None }
+                if actual == &detail),
+                "unexpected outcome: {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            next.try_recv().unwrap(),
+            Outcome::EngineFailure { .. }
+        ));
+        assert_eq!(table_len.unwrap(), 0);
+        assert_eq!(markers.load(Ordering::Relaxed), 0);
+        assert_eq!(last_error.lock().unwrap().as_deref(), Some(detail.as_str()));
+        assert!(shared.queue_poisoned.load(Ordering::Relaxed));
+        assert_eq!(shared.poison_events.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.boundary_violations.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.engine_failures.load(Ordering::Relaxed), 3);
+        assert_eq!(shared.timeouts.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.timer_ops_started.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.timer_ops_completed.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.late_completions_dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.native_tasks_aborted.load(Ordering::Relaxed), 1);
+        assert_eq!(pending_ops, 0);
+        assert_eq!(live_slots, 0);
+    }
+
+    #[test]
+    fn pending_job_exception_does_not_stop_the_next_job() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            assert_eq!(execute_one_pending_job(&ctx), JobStep::NoJob);
+            ctx.eval::<(), _>(
+                "queueMicrotask(() => { throw new Error('ordinary exception'); }); \
+                 queueMicrotask(() => { globalThis.nextJobRan = true; });",
+            )
+            .unwrap();
+            assert_eq!(execute_one_pending_job(&ctx), JobStep::JobException);
+            assert!(!ctx.has_exception());
+            assert_eq!(execute_one_pending_job(&ctx), JobStep::Executed);
+            assert!(ctx.globals().get::<_, bool>("nextJobRan").unwrap());
+            assert_eq!(execute_one_pending_job(&ctx), JobStep::NoJob);
+        });
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn pending_job_caught_panic_counts_as_executed() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            register_panicking_callback(&ctx);
+            ctx.eval::<(), _>(
+                "queueMicrotask(() => { try { boom(); } catch (e) { globalThis.caught = true; } });",
+            )
+            .unwrap();
+            assert_eq!(execute_one_pending_job(&ctx), JobStep::Executed);
+            assert!(ctx.globals().get::<_, bool>("caught").unwrap());
+        });
+    }
 
     /// M27-003-A: helper — fresh runtime + context under a profile,
     /// eval a script, return (typeof_value, eval_ok).
