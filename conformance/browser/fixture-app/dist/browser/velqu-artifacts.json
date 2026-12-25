@@ -34,20 +34,20 @@
     }
   ],
   "appId": "app",
-  "packSha256": "67f4cd00872ff96f587bb9be9a2219a3425c59b3ff18ccab3aefbe3e444decb1",
+  "packSha256": "42158117928e3293db54245efbb905e9b87b2dbaa35b4322576741e1c1de9ab4",
   "artifacts": {
     "pack": {
       "role": "pack",
       "url": "app.qpack",
-      "sha256": "67f4cd00872ff96f587bb9be9a2219a3425c59b3ff18ccab3aefbe3e444decb1",
-      "bytes": 19265,
+      "sha256": "42158117928e3293db54245efbb905e9b87b2dbaa35b4322576741e1c1de9ab4",
+      "bytes": 19388,
       "mediaType": "application/x-velqu-qpack"
     },
     "kernelWasm": {
       "role": "kernelWasm",
       "url": "kernel.wasm",
-      "sha256": "0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43",
-      "bytes": 1735005,
+      "sha256": "316aa0e965ccfc7b05b0696edb8a482697168e9555ff6d81b93e29c3dd3eea1c",
+      "bytes": 1737772,
       "mediaType": "application/wasm"
     },
     "handlerBundle": {
@@ -60,7 +60,7 @@
     "manifest": {
       "role": "manifest",
       "url": "browser-manifest.json",
-      "sha256": "911905ab493ca940a8ef7d34fef185ef41c89998e81dfbe210f24f98a3cc486e",
+      "sha256": "d45bead1747a7b291cac6f5795582c6dd277d7f0b7645d9aed94528145897a9b",
       "bytes": 1095,
       "mediaType": "application/json"
     },
@@ -86,5 +86,5 @@
       "mediaType": "application/json"
     }
   },
-  "buildId": "09d5ecb73b9ecf3177a9af61b77085e9600f5f61738716cbe497b73ba1f7a285"
+  "buildId": "12037fcbb66c0e574749e690d90a132e8f3d0965da0ae2ecd5226082cc3d087f"
 }

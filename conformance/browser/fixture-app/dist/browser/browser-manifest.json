@@ -5,7 +5,7 @@
   "handlerAbiVersion": 1,
   "kernelAbiVersion": 1,
   "appId": "app",
-  "packSha256": "67f4cd00872ff96f587bb9be9a2219a3425c59b3ff18ccab3aefbe3e444decb1",
+  "packSha256": "42158117928e3293db54245efbb905e9b87b2dbaa35b4322576741e1c1de9ab4",
   "handlers": [
     {
       "handlerKey": "absent.get",

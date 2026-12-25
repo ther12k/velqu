@@ -216,7 +216,7 @@
       "properties": [
         {
           "name": "velqu:subsequentKernelRefresh",
-          "value": "CI run 51124500676, source 561253ee240129c94e022e9a8cc10d8fc4270bb2, sha256 0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43; historical candidate evidence not revalidated"
+          "value": "CI run 51764222851, source c4e688f371b48d9e9a176e09efd6f13400c408ec, sha256 316aa0e965ccfc7b05b0696edb8a482697168e9555ff6d81b93e29c3dd3eea1c; refreshed 2026-12-25 for #1408 Slice 1 receipt; historical candidate evidence not revalidated"
         }
       ]
     }

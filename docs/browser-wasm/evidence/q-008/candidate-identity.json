@@ -14,13 +14,17 @@
     "bunLockSha256": "56abafc26d0bbfff643c9a413c84f4df3f4c29a1f99905bfaf0321c944a30b76",
     "cargoLockSha256": "1c1b1b4d7eaf3d7c790a3dbae768841fdb31f3c2533d408c931d5d3fb013b486"
   },
-  "vendoredKernel": {"file": "q_browser_kernel_bg.wasm", "sha256": "b0485be753c93e7763e5d3d93dba4d3d081b8ace1ba238dbb11893334b626133", "bytes": 1732433},
-  "subsequentKernelRefresh": {
-    "note": "Distribution refresh only; original candidate identity and historical evidence remain unchanged and do not verify the refreshed build.",
-    "sourceCommit": "561253ee240129c94e022e9a8cc10d8fc4270bb2",
-    "ciRun": "51124500676",
+  "vendoredKernel": {
     "file": "q_browser_kernel_bg.wasm",
-    "sha256": "0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43",
-    "bytes": 1735005
+    "sha256": "b0485be753c93e7763e5d3d93dba4d3d081b8ace1ba238dbb11893334b626133",
+    "bytes": 1732433
+  },
+  "subsequentKernelRefresh": {
+    "note": "Distribution refresh only; original candidate identity and historical evidence remain unchanged and do not verify the refreshed build. Refreshed again 2026-12-25 for #1408 Slice 1 sync-completion receipt pack field.",
+    "sourceCommit": "c4e688f371b48d9e9a176e09efd6f13400c408ec",
+    "ciRun": "51764222851",
+    "file": "q_browser_kernel_bg.wasm",
+    "sha256": "316aa0e965ccfc7b05b0696edb8a482697168e9555ff6d81b93e29c3dd3eea1c",
+    "bytes": 1737772
   }
 }
