@@ -68,3 +68,13 @@ detail:"$.name: minLength 1"}` in both arms.
 Reproduce: `bun test packages/compiler/src/cf-worker.test.ts`;
 `bun examples/cloudflare-worker/bench.ts` (Hono arm needs `hono`
 installed in a scratch location — it is deliberately not a repo dep).
+The bench now runs on the shared paired harness
+(`benchmarks/harness/paired-bench.ts`, characterization in
+`paired-bench.test.ts`): alternating AB/BA rounds, interleaved warmup
+excluded from samples, raw samples in execution order, and percentiles
+from the warm harness definition (`summarizeWarmLatencies`) instead of
+this bench's former local floor(q*n) ranks — so new p50/p95/p99 are
+methodology-comparable with warm-harness numbers, while the table
+above remains the historical 2026-12-25 capture under the old ranks.
+Either way: shared-machine measured samples only, no perf claim beyond
+the run that produced them.

@@ -7,6 +7,7 @@
  * Local Bun numbers are NOT Cloudflare CPU; see README.
  */
 import { emitCloudflareWorker, emitValidator, type CfRoute } from "../../packages/compiler/src/cf-worker";
+import { runPairedBench } from "../../benchmarks/harness/paired-bench";
 
 export const bodySchema = { kind: "object", properties: {
   name: { kind: "string", minLength: 1, maxLength: 64 },
@@ -26,31 +27,43 @@ const payload = JSON.stringify({ name: "rizky", age: 30, tags: ["a", "b"], role:
 const invalid = JSON.stringify({ name: "", age: 999 });
 const mkReq = (body: string) => new Request("http://x/echo", { method: "POST", body, headers: { "content-type": "application/json" } });
 
-function stats(samplesUs: number[]) {
-  const s = [...samplesUs].sort((a, b) => a - b);
-  const at = (q: number) => s[Math.min(s.length - 1, Math.floor(q * s.length))]!;
-  return { n: s.length, p50Us: +at(0.5).toFixed(2), p95Us: +at(0.95).toFixed(2), p99Us: +at(0.99).toFixed(2) };
-}
-
 type FetchFn = (r: Request) => Promise<Response>;
-async function timed(fetchFn: FetchFn, per: number, samples: number[]) {
-  for (let i = 0; i < per; i++) {
-    const t0 = performance.now();
-    const res = await fetchFn(mkReq(payload));
-    await res.text();
-    samples.push((performance.now() - t0) * 1000);
-  }
-}
-/** Alternating rounds so drift/noise hits both arms (Dot R1 P2-3). */
+/**
+ * Paired measurement via benchmarks/harness/paired-bench: alternating
+ * AB/BA rounds so drift/noise hits both arms (Dot R1 P2-3), warmup
+ * interleaved and excluded, percentiles from the shared warm-stats
+ * definition (this bench previously used its own floor(q*n) ranks, not
+ * comparable with the warm harness). Fresh Request construction and
+ * body consumption are inside the timed region for both arms, and
+ * warmup now consumes bodies exactly like sampled rounds. Output is
+ * shared-machine measured samples only — no perf claim beyond the run.
+ */
 async function benchPair(a: FetchFn, b: FetchFn | null, rounds = 7, per = 2000) {
-  for (let i = 0; i < 500; i++) { await a(mkReq(payload)); if (b) await b(mkReq(payload)); }
-  const sa: number[] = [], sb: number[] = [];
-  for (let r = 0; r < rounds; r++) {
-    if (r % 2 === 0) { await timed(a, per, sa); if (b) await timed(b, per, sb); }
-    else { if (b) await timed(b, per, sb); await timed(a, per, sa); }
-  }
-  const wrap = (label: string, s: number[]) => ({ label, ...stats(s), rawSamplesUs: s.map((x) => +x.toFixed(2)) });
-  return { a: wrap("generated", sa), b: b ? wrap("hono", sb) : null };
+  const arms: Record<string, FetchFn> = b ? { generated: a, hono: b } : { generated: a };
+  const result = await runPairedBench({
+    labels: b ? ["generated", "hono"] : ["generated"],
+    warmupPerArm: 500,
+    rounds,
+    perRound: per,
+    measure: async (label) => {
+      const t0 = performance.now();
+      const res = await arms[label]!(mkReq(payload));
+      await res.text();
+      return (performance.now() - t0) * 1000;
+    },
+  });
+  const wrap = (label: string) => ({
+    label,
+    n: result.samplesUs[label]!.length,
+    ...result.summary[label],
+    rawSamplesUs: result.samplesUs[label]!.map((x) => +x.toFixed(2)),
+  });
+  return {
+    a: wrap("generated"),
+    b: b ? wrap("hono") : null,
+    methodology: result.methodology,
+    schedule: result.schedule,
+  };
 }
 const responseSchema = { kind: "object", properties: { greeting: { kind: "string" }, age: { kind: "integer" } }, required: ["greeting", "age"] } as const;
 /** Same byte-cap reader the generated module inlines, for the Hono arm. */
@@ -118,4 +131,6 @@ try {
 const pair = await benchPair((r) => gen.fetch(r), honoFetch);
 out.generated = pair.a;
 if (pair.b) out.hono = pair.b;
+out.methodology = pair.methodology;
+out.schedule = pair.schedule;
 console.log(JSON.stringify(out, null, 2));
