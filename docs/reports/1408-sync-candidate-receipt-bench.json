@@ -1,0 +1,158 @@
+{
+  "schema": "velqu-sync-candidate-receipt-bench/1",
+  "verdict": "inconclusive-within-aa-noise",
+  "candidateIsProof": false,
+  "scope": "compile-side buildPack receipt carriage + pack bytes (verdict); extract timing diagnostic only; runtime inert per #1470 engine tests; no cold/warm claim",
+  "source": {
+    "gitSha": "356345aa01e3dea80706f28c08f39b5724c7b5c3"
+  },
+  "toolchain": {
+    "bun": "1.4.4",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "fixture": {
+    "routes": 100,
+    "presentSha256": "77dba4b0fb3bc6f4f91bc626e55e22db5ec6d52a22e8b10eb012783e4e9d4f19",
+    "absentSha256": "23e541f8beda00bbe9208f19184b4a8c5e3474ce88628e04a918bf98da7a377a",
+    "presentCandidates": 100,
+    "absentCandidates": 0
+  },
+  "flags": {
+    "rounds": 15,
+    "warmup": 3,
+    "packItersPerSample": 50,
+    "percentileMethod": "nearest-rank"
+  },
+  "packBytes": {
+    "present": 173724,
+    "absent": 169324,
+    "deltaPerCandidateRoute": 44
+  },
+  "percentilesMs": {
+    "present": {
+      "p50": 6.364133259999944,
+      "p95": 9.255678100000077,
+      "p99": 9.255678100000077
+    },
+    "absent": {
+      "p50": 6.349962860000087,
+      "p95": 9.556117760000053,
+      "p99": 9.556117760000053
+    },
+    "absentAa": {
+      "p50": 6.181378899999982,
+      "p95": 10.852222980000079,
+      "p99": 10.852222980000079
+    }
+  },
+  "medianDeltaMs": 0.014170399999857253,
+  "aaMedianDeltaMs": -0.16858396000010512,
+  "pairedMedianDeltaMs": 0.10121683999997977,
+  "aaPairedMedianAbsDeltaMs": 0.8113239799998695,
+  "baselineReference": {
+    "note": "prior measured baseline (#1465), not re-measured by this bench",
+    "binaryMiB": 8.26,
+    "firstHandlerP50Ms": 9.5,
+    "warmReqPerSec": 50600
+  },
+  "samples": [
+    {
+      "presentMs": 7.536905319999932,
+      "absentMs": 7.164621619999962,
+      "absentAaMs": 6.181378899999982
+    },
+    {
+      "presentMs": 6.115806280000106,
+      "absentMs": 6.274216560000059,
+      "absentAaMs": 10.414470820000133
+    },
+    {
+      "presentMs": 7.873575259999925,
+      "absentMs": 6.898364960000035,
+      "absentAaMs": 6.143761559999985
+    },
+    {
+      "presentMs": 9.255678100000077,
+      "absentMs": 6.267476679999963,
+      "absentAaMs": 9.479854519999936
+    },
+    {
+      "presentMs": 7.688234599999996,
+      "absentMs": 6.859044659999927,
+      "absentAaMs": 6.047720680000057
+    },
+    {
+      "presentMs": 6.5268492200000034,
+      "absentMs": 6.281609660000104,
+      "absentAaMs": 6.048845160000055
+    },
+    {
+      "presentMs": 6.245927799999918,
+      "absentMs": 7.35272861999998,
+      "absentAaMs": 6.008951979999983
+    },
+    {
+      "presentMs": 6.95104628000001,
+      "absentMs": 5.967981640000071,
+      "absentAaMs": 6.371582440000057
+    },
+    {
+      "presentMs": 5.8146935800000215,
+      "absentMs": 6.349962860000087,
+      "absentAaMs": 5.9779317200000515
+    },
+    {
+      "presentMs": 6.158013680000003,
+      "absentMs": 6.261292419999954,
+      "absentAaMs": 6.903006919999898
+    },
+    {
+      "presentMs": 6.364133259999944,
+      "absentMs": 6.0527427999999786,
+      "absentAaMs": 6.686944259999873
+    },
+    {
+      "presentMs": 5.948002500000002,
+      "absentMs": 7.443201160000026,
+      "absentAaMs": 6.0174074599999585
+    },
+    {
+      "presentMs": 6.5207340600001045,
+      "absentMs": 6.74036025999987,
+      "absentAaMs": 9.46170551999996
+    },
+    {
+      "presentMs": 6.339100360000011,
+      "absentMs": 9.556117760000053,
+      "absentAaMs": 10.852222980000079
+    },
+    {
+      "presentMs": 5.984634579999984,
+      "absentMs": 5.883417740000004,
+      "absentAaMs": 5.9198911799999765
+    }
+  ],
+  "extractDiagnosticSamples": [
+    {
+      "presentMs": 1352.8606579999978,
+      "absentMs": 1002.1816489999983
+    },
+    {
+      "presentMs": 2518.5439879999976,
+      "absentMs": 1704.7925820000019
+    },
+    {
+      "presentMs": 1294.677166999998,
+      "absentMs": 1113.9202780000014
+    },
+    {
+      "presentMs": 1584.2566060000026,
+      "absentMs": 1318.0447329999988
+    },
+    {
+      "presentMs": 1200.409461000003,
+      "absentMs": 1193.5749630000028
+    }
+  ]
+}
