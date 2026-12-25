@@ -1384,7 +1384,7 @@ pub mod qpack2 {
                         validation_fallback_reason: some(val_reason_ref, strings)?,
                         response_fallback_reason: some(resp_reason_ref, strings)?,
                         sync_completion_receipt: if flags & 16 != 0 {
-                            Some(super::super::SyncCompletionReceipt::ProvenSyncV1)
+                            Some(crate::SyncCompletionReceipt::ProvenSyncV1)
                         } else {
                             None
                         },
