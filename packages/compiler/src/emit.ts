@@ -496,6 +496,11 @@ export function buildPack(
               decision.fallbacks.find((f) => f.location.startsWith("response."))?.reason ?? "explicit",
           }
         : {}),
+      // #1408 Slice 1: additive inert receipt, present only when the
+      // compiler proved the async handler synchronous. Absent = generic
+      // path exactly as before (old packs stay byte-identical); present
+      // changes pack metadata only, never engine behavior (Slice 2 HOLD).
+      ...(r.syncCandidate ? { syncCompletionReceipt: r.syncCandidate } : {}),
       deadlineMs: 5000,
     };
 

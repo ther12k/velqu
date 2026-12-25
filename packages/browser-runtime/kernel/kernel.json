@@ -4,14 +4,14 @@
   "provenance": {
     "crate": "q-browser-kernel",
     "builtWith": "rustc 1.96.0 (ac68faa20 2026-05-25), wasm-bindgen 0.2.108 (nodejs-target glue)",
-    "verifiedAtCommit": "unverified; built from 561253ee240129c94e022e9a8cc10d8fc4270bb2",
-    "refreshedBy": "Workflow rebuild for rquickjs 0.15 / quickjs-ng 0.18 engine identity; build artifacts only, verification remains pending.",
+    "verifiedAtCommit": "unverified; built from 45eaa6b21711baca1c3eb77f2a64b92984a473a5",
+    "refreshedBy": "Workflow rebuild for #1408 Slice 1 sync-candidate receipt pack field (q-pack RoutePlanDecl additive, wire sync-candidate-v1); build artifacts only, verification remains pending.",
     "verificationEvidence": "Pending exact-head CI verification after artifact refresh"
   },
   "wasm": {
     "file": "q_browser_kernel_bg.wasm",
-    "sha256": "0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43",
-    "bytes": 1735005
+    "sha256": "e2665f58aa77a4657fedca2aa1e9507107667f0f76a11b251a489f425d3faf58",
+    "bytes": 1737836
   },
   "glue": {
     "file": "q_browser_kernel.nodejs-glue.js",

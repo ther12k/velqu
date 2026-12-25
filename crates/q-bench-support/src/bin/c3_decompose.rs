@@ -177,6 +177,7 @@ fn run_inflight_mode(out_dir: &str, batches: usize, depths: &[usize]) {
                     response_strategy: ResponseStrategy::Native,
                     raw_response: false,
                     context_plan: q_engine::ContextPlan::ValidatedParamsOnly,
+                    sync_completion_receipt: None,
                     deadline: Instant::now() + std::time::Duration::from_millis(2000),
                 }
             })
@@ -476,6 +477,7 @@ fn main() {
             response_strategy: ResponseStrategy::Native,
             raw_response: false,
             context_plan: q_engine::ContextPlan::ValidatedParamsOnly,
+            sync_completion_receipt: None,
             deadline: Instant::now() + std::time::Duration::from_millis(2000),
         }
     };

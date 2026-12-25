@@ -17,7 +17,7 @@
       "validationCodec": "direct-decoder",
       "responseCodec": "direct-encoder",
       "bridge": "single-prevalidated",
-      "sourceFile": "/home/hatch/workspace/velqu-rquickjs015/conformance/browser/fixture-app/src/app.ts"
+      "sourceFile": "conformance/browser/fixture-app/src/app.ts"
     },
     {
       "id": "echo.post",
@@ -34,7 +34,7 @@
       "validationCodec": "direct-decoder",
       "responseCodec": "direct-encoder",
       "bridge": "single-prevalidated",
-      "sourceFile": "/home/hatch/workspace/velqu-rquickjs015/conformance/browser/fixture-app/src/app.ts"
+      "sourceFile": "conformance/browser/fixture-app/src/app.ts"
     },
     {
       "id": "maybe.get",
@@ -51,7 +51,7 @@
       "validationCodec": "direct-decoder",
       "responseCodec": "direct-encoder",
       "bridge": "single-prevalidated",
-      "sourceFile": "/home/hatch/workspace/velqu-rquickjs015/conformance/browser/fixture-app/src/app.ts"
+      "sourceFile": "conformance/browser/fixture-app/src/app.ts"
     },
     {
       "id": "absent.get",
@@ -68,7 +68,7 @@
       "validationCodec": "direct-decoder",
       "responseCodec": "direct-encoder",
       "bridge": "single-prevalidated",
-      "sourceFile": "/home/hatch/workspace/velqu-rquickjs015/conformance/browser/fixture-app/src/app.ts"
+      "sourceFile": "conformance/browser/fixture-app/src/app.ts"
     },
     {
       "id": "param.echo",
@@ -85,7 +85,7 @@
       "validationCodec": "direct-decoder",
       "responseCodec": "direct-encoder",
       "bridge": "single-prevalidated",
-      "sourceFile": "/home/hatch/workspace/velqu-rquickjs015/conformance/browser/fixture-app/src/app.ts"
+      "sourceFile": "conformance/browser/fixture-app/src/app.ts"
     },
     {
       "id": "query.echo",
@@ -102,7 +102,7 @@
       "validationCodec": "direct-decoder",
       "responseCodec": "direct-encoder",
       "bridge": "single-prevalidated",
-      "sourceFile": "/home/hatch/workspace/velqu-rquickjs015/conformance/browser/fixture-app/src/app.ts"
+      "sourceFile": "conformance/browser/fixture-app/src/app.ts"
     },
     {
       "id": "timed.get",
@@ -121,7 +121,7 @@
       "validationCodec": "direct-decoder",
       "responseCodec": "direct-encoder",
       "bridge": "single-prevalidated",
-      "sourceFile": "/home/hatch/workspace/velqu-rquickjs015/conformance/browser/fixture-app/src/app.ts"
+      "sourceFile": "conformance/browser/fixture-app/src/app.ts"
     }
   ],
   "schemas": {
@@ -416,7 +416,7 @@
   "integrity": {
     "algorithm": "sha256",
     "bundleSha256": "122523ec75f80c79ca29be56daf91af5a53905498de8365989f83e6616abb10d",
-    "routesSha256": "66b63f576220534476f63b4b7942e6b6dca0a1e9a5f4e34984a6d864b926fdbb"
+    "routesSha256": "096eaffefefaf14f99b04469e1693b38a482d4d5dac69a6ed506c9188fc5195e"
   },
   "versions": {
     "name": "quickjs-ng",

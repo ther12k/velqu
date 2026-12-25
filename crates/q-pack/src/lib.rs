@@ -1248,6 +1248,16 @@ pub mod qpack2 {
                     if needs.body {
                         flags |= 8;
                     }
+                    // #1408 Slice 1 inert receipt: flags bit 16. The
+                    // receipt is integrity-hash-covered (canonical routes
+                    // JSON), so a pre-receipt decoder that drops the
+                    // unknown bit/field recomputes a different hash and
+                    // fails closed at load — receipt-bearing packs
+                    // require a paired updated runtime/kernel and must
+                    // not be distributed to pre-receipt consumers.
+                    if p.sync_completion_receipt.is_some() {
+                        flags |= 16;
+                    }
                     out.push(flags);
                     out.extend_from_slice(&(p.deadline_ms as u32).to_le_bytes());
                     out.extend_from_slice(
@@ -1377,6 +1387,11 @@ pub mod qpack2 {
                         response_strategy,
                         validation_fallback_reason: some(val_reason_ref, strings)?,
                         response_fallback_reason: some(resp_reason_ref, strings)?,
+                        sync_completion_receipt: if flags & 16 != 0 {
+                            Some(crate::SyncCompletionReceipt::SyncCandidateV1)
+                        } else {
+                            None
+                        },
                         deadline_ms,
                     });
                 }
@@ -2308,6 +2323,9 @@ pub mod qpack2 {
                 validation_fallback_reason: None,
                 response_fallback_reason: Some("measured".into()),
                 deadline_ms: 5000,
+                // #1408 Slice 1: receipt must survive JSON + binary
+                // (flags bit 16) round-trips identically.
+                sync_completion_receipt: Some(crate::SyncCompletionReceipt::SyncCandidateV1),
             }];
             let schemas = vec![SchemaDecl {
                 id: 3,
@@ -3645,6 +3663,19 @@ pub struct RoutePlanDecl {
     /// Present iff `response_strategy` is js; native plans carry none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_fallback_reason: Option<String>,
+    /// #1408 Slice 1: additive inert sync-candidate receipt (compiler-classified
+    /// synchronous async handler, policy-free route). Absent in old packs
+    /// and skipped when None, so ineligible routes keep byte-identical
+    /// plan JSON; present changes metadata only, never engine behavior.
+    /// Binary plans section carries it as flags bit 16. Compatibility:
+    /// the receipt is covered by the routes integrity hash, so a
+    /// pre-receipt reader (old native runtime / old vendored browser
+    /// kernel) that drops the unknown field/bit fails closed with an
+    /// integrity mismatch at load — never silently runs with dropped
+    /// metadata. Receipt-bearing packs require a paired updated
+    /// runtime/kernel; absent-receipt (old) packs load unchanged here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_completion_receipt: Option<SyncCompletionReceipt>,
     #[serde(default = "default_deadline")]
     pub deadline_ms: u64,
 }
@@ -3710,7 +3741,7 @@ fn default_deadline() -> u64 {
     5_000
 }
 
-pub use q_runtime_model::{FunctionDecl, FunctionKind};
+pub use q_runtime_model::{FunctionDecl, FunctionKind, SyncCompletionReceipt};
 
 /// Canonical HTTP method → terminal slot index (mirrors q-router's METHOD_* map).
 pub const METHOD_SLOTS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"];
@@ -4866,6 +4897,21 @@ impl QPack {
                     return reject(format!(
                         "route {} plan.field_needs {:?} != declared needs {:?}",
                         route.id, plan.field_needs, expected_field_needs
+                    ));
+                }
+
+                // #1408 Slice 1: the inert sync-candidate receipt is only
+                // admissible on a policy-free route — the compiler never
+                // proves the policy contract, so a receipt beside a
+                // policy is spoofed/drifted metadata. Fail closed.
+                if plan.sync_completion_receipt.is_some()
+                    && (route.policy.is_some()
+                        || plan.policy_id.is_some()
+                        || plan.policy_handler_id.is_some())
+                {
+                    return reject(format!(
+                        "route {} plan.syncCompletionReceipt present on a policy route",
+                        route.id
                     ));
                 }
 
@@ -6468,6 +6514,7 @@ mod tests {
             validation_fallback_reason: None,
             response_fallback_reason: Some("explicit".into()),
             deadline_ms: 5000,
+            sync_completion_receipt: None,
         });
         p.execution_mode = Some("numeric".into());
         p.policy_manifest = vec![]; // no policies declared
@@ -6617,6 +6664,7 @@ mod tests {
             validation_fallback_reason: None,
             response_fallback_reason: Some("explicit".into()),
             deadline_ms: 5000,
+            sync_completion_receipt: None,
         });
         p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
         let err = p.verify().unwrap_err();
@@ -6681,6 +6729,7 @@ mod tests {
             validation_fallback_reason: None,
             response_fallback_reason: Some("explicit".into()),
             deadline_ms: 5000,
+            sync_completion_receipt: None,
         });
         p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
         let err = p.verify().unwrap_err();
@@ -6712,6 +6761,7 @@ mod tests {
             validation_fallback_reason: None,
             response_fallback_reason: Some("explicit".into()),
             deadline_ms: 5000,
+            sync_completion_receipt: None,
         });
         p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
         let err = p.verify().unwrap_err();
@@ -6748,10 +6798,76 @@ mod tests {
             validation_fallback_reason: None,
             response_fallback_reason: Some("explicit".into()),
             deadline_ms: 5000,
+            sync_completion_receipt: None,
         });
         p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
         let err = p.verify().unwrap_err();
         assert!(matches!(err, PackError::Rejected(m) if m.contains("plan.field_needs")));
+    }
+
+    #[test]
+    fn sync_completion_receipt_policy_free_verifies_and_absent_skips_json() {
+        // #1408 Slice 1: absent receipt keeps plan JSON byte-identical to
+        // pre-receipt packs; present receipt is closed-vocabulary
+        // metadata that verifies on a policy-free route.
+        let mut p = numeric_pack();
+        let plan_json = serde_json::to_string(p.routes[0].plan.as_ref().unwrap()).unwrap();
+        assert!(!plan_json.contains("syncCompletionReceipt"), "{plan_json}");
+        p.routes[0].plan.as_mut().unwrap().sync_completion_receipt =
+            Some(SyncCompletionReceipt::SyncCandidateV1);
+        let plan_json = serde_json::to_string(p.routes[0].plan.as_ref().unwrap()).unwrap();
+        assert!(
+            plan_json.contains(r#""syncCompletionReceipt":"sync-candidate-v1""#),
+            "{plan_json}"
+        );
+        let round: RoutePlanDecl = serde_json::from_str(&plan_json).unwrap();
+        assert_eq!(round, *p.routes[0].plan.as_ref().unwrap());
+        // Unknown receipt vocabulary fails closed at decode.
+        let bogus = plan_json.replace("sync-candidate-v1", "sync-candidate-v99");
+        assert!(serde_json::from_str::<RoutePlanDecl>(&bogus).is_err());
+        p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
+        p.verify().expect("policy-free receipt pack verifies");
+    }
+
+    #[test]
+    fn rejects_sync_completion_receipt_on_policy_route() {
+        // The compiler never proves the policy contract, so a receipt
+        // beside any policy identity is spoofed/drifted metadata.
+        let mut p = numeric_pack();
+        let plan = p.routes[0].plan.as_mut().unwrap();
+        plan.sync_completion_receipt = Some(SyncCompletionReceipt::SyncCandidateV1);
+        plan.policy_id = Some(0);
+        p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
+        let err = p.verify().unwrap_err();
+        assert!(
+            matches!(err, PackError::Rejected(ref m) if m.contains("syncCompletionReceipt")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn receipt_is_hash_bound_so_pre_receipt_reader_fails_closed() {
+        // Compatibility contract (Dot R1 P2): a pre-receipt reader drops
+        // the unknown receipt field/bit before re-serializing canonical
+        // routes, so its recomputed hash cannot match a receipt-bearing
+        // pack. Simulate that reader by dropping the receipt while
+        // keeping the integrity hash: verify must fail closed.
+        let mut p = numeric_pack();
+        p.routes[0].plan.as_mut().unwrap().sync_completion_receipt =
+            Some(SyncCompletionReceipt::SyncCandidateV1);
+        p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
+        p.verify().expect("receipt pack verifies in current reader");
+        let mut old_reader_view = p.clone();
+        old_reader_view.routes[0]
+            .plan
+            .as_mut()
+            .unwrap()
+            .sync_completion_receipt = None;
+        let err = old_reader_view.verify().unwrap_err();
+        assert!(
+            matches!(err, PackError::Rejected(ref m) if m.contains("integrity failure")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -6777,6 +6893,7 @@ mod tests {
             validation_fallback_reason: None,
             response_fallback_reason: Some("explicit".into()),
             deadline_ms: 1000, // differs from route.deadline_ms
+            sync_completion_receipt: None,
         });
         p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
         let err = p.verify().unwrap_err();
@@ -6847,6 +6964,7 @@ mod tests {
             validation_fallback_reason: None,
             response_fallback_reason: Some("explicit".into()),
             deadline_ms: 5000,
+            sync_completion_receipt: None,
         });
         p.contract_hash = p.public_contract_sha256()[..32].to_string();
         p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));

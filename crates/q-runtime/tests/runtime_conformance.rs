@@ -148,6 +148,7 @@ fn fixture_pack() -> q_pack::QPack {
             validation_fallback_reason: None,
             response_fallback_reason: Some("explicit".into()),
             deadline_ms: 5000,
+            sync_completion_receipt: None,
         };
         RouteEntry {
             id: id.into(),
@@ -2544,6 +2545,7 @@ fn source_mapped_exception_identifies_original_location() {
         validation_fallback_reason: None,
         response_fallback_reason: Some("explicit".into()),
         deadline_ms: 5000,
+        sync_completion_receipt: None,
     });
     pack.routes = vec![route];
     pack.policies.clear();
@@ -2812,6 +2814,7 @@ globalThis.__velquFunctions = [bad_shape];
         validation_fallback_reason: None,
         response_fallback_reason: None,
         deadline_ms: 5000,
+        sync_completion_receipt: None,
     });
     r.responses = {
         let mut m = std::collections::BTreeMap::new();
@@ -2957,6 +2960,7 @@ globalThis.__velquFunctions = [ordered_shape, bad_shape2];
         validation_fallback_reason: None,
         response_fallback_reason: None,
         deadline_ms: 5000,
+        sync_completion_receipt: None,
     };
     let responses = |schema: &str| {
         std::collections::BTreeMap::from([(
@@ -3208,6 +3212,7 @@ globalThis.__velquFunctions = [cancel_order, plain_boom];
                 validation_fallback_reason: None,
                 response_fallback_reason: None,
                 deadline_ms: 5000,
+                sync_completion_receipt: None,
             });
             r
         };
@@ -3436,6 +3441,7 @@ globalThis.__velquFunctions = [leaky, declared_ok];
             validation_fallback_reason: None,
             response_fallback_reason: None,
             deadline_ms: 5000,
+            sync_completion_receipt: None,
         });
         r
     };
@@ -3624,6 +3630,7 @@ globalThis.__velquFunctions = [raw_handle, raw_rogue, full_handle];
             validation_fallback_reason: None,
             response_fallback_reason: None,
             deadline_ms: 5000,
+            sync_completion_receipt: None,
         });
         r
     };
@@ -4034,6 +4041,7 @@ globalThis.__velquFunctions = [spin_forever, ok_probe];
             },
             response_fallback_reason: None,
             deadline_ms: 200,
+            sync_completion_receipt: None,
         });
         r.deadline_ms = 200;
         r
@@ -4490,6 +4498,7 @@ globalThis.__velquFunctions = [twin_shape];
             _ => None,
         },
         deadline_ms: 5000,
+        sync_completion_receipt: None,
     };
     let twin = |id: &str, path: &str, strategy: Strategy| {
         let mut r = base.clone();

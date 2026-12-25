@@ -403,6 +403,7 @@ fn main() {
                                     response_strategy: ResponseStrategy::Js,
                                     raw_response: false,
                                     context_plan: q_engine::ContextPlan::RequestBacked,
+                                    sync_completion_receipt: None,
                                     deadline: Instant::now() + Duration::from_millis(2_000),
                                 };
                                 engine.invoke(spec, otx);

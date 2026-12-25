@@ -49,6 +49,15 @@ export interface RouteInfo {
   /** statically evaluable handler → native liveness (RUN-009) */
   liveness: { status: number; contentType: string; body: string } | null;
   capabilities: string[];
+  /**
+   * #1408 Slice 1 inert receipt: "sync-candidate-v1" when the async-authored
+   * handler body matches the fail-closed syntactic sync-candidate
+   * whitelist in classifySyncCandidate (candidate only: assumes pristine
+   * intrinsics, NOT proof of a non-thenable result) and the route has no policy. Metadata only —
+   * engine completion behavior is identical with or without it; Slice 2
+   * remains HOLD. Optional so hand-built RouteInfo stays valid.
+   */
+  syncCandidate?: SyncCandidate | null;
 }
 
 export interface PolicyInfo {
@@ -429,6 +438,235 @@ function literalValueDeep(node: ts.Node): unknown {
   return literalValue(node, "?");
 }
 
+
+// ------------------------------------------------------- #1408 Slice 1 sync candidate
+
+/**
+ * #1408 Slice 1 (inert receipt ONLY): syntactic sync-CANDIDATE
+ * classification of an async-authored handler body — no await/yield on
+ * any path and a result shape that is non-thenable ONLY under explicit
+ * assumptions this classifier does NOT prove: pristine intrinsics (no
+ * Object/Array prototype mutation anywhere in the module graph or by a
+ * prior handler — e.g. module-level
+ * `Object.defineProperty(Array.prototype, "then", ...)` makes even
+ * `async () => []` assimilate; Dot R2 P2), and host-constructed plain
+ * ctx data. The receipt therefore counts a CANDIDATE population for a
+ * future Slice 2 decision, never a proven-eligible population; Slice 2
+ * must runtime-qualify (thenable check with fallback) and prove
+ * whole-effect safety before acting on any candidate. The receipt
+ * changes NO engine behavior: watch+drain+scan, reply timing, and
+ * settlement are identical whether it is present or absent (an async
+ * handler still returns a Promise; a flag cannot make it non-thenable).
+ * Slice 2 (de-async sync-twin) remains HOLD pending owner risk/benefit
+ * acceptance.
+ *
+ * Fail-closed whitelist grammar. Anything outside it is not a candidate:
+ * calls/new/tagged templates (unknown effects, possible thenable return,
+ * getter/constructor side effects), nested functions/classes (closure
+ * escape), loops/try/switch (conservative v1), assignments/updates,
+ * eval/Function/Promise identifiers, `then`/`__proto__`/`prototype`/
+ * `constructor` as any member name, object key, or shorthand (thenable
+ * assimilation / prototype escape — a shorthand `{ then }` bound to a
+ * function value like `[].push` would assimilate), dynamic import,
+ * regex literals (lastIndex state), spread / getter / setter / method /
+ * computed object members, and any ctx access outside the
+ * host-constructed plain-data fields params/query/headers/body
+ * (capabilities like ctx.native are never candidates here). A route
+ * with a policy is not a candidate: the policy contract is outside
+ * these rules, so handler-only shape must not size it as a candidate.
+ */
+export type SyncCandidate = "sync-candidate-v1";
+
+const SYNC_CTX_FIELDS = new Set(["params", "query", "headers", "body"]);
+// Member names that can turn a plain result into a thenable or escape to
+// prototype/constructor machinery. Denied as property/element access,
+// object-literal keys, and shorthand alike (Dot R1 P2: `{ then }` with
+// `const then = [].push` assimilates and stays pending).
+const SYNC_DENIED_MEMBERS = new Set(["then", "__proto__", "prototype", "constructor"]);
+
+function classifySyncCandidate(
+  handleProp: ts.PropertyAssignment | ts.MethodDeclaration,
+): SyncCandidate | null {
+  const fn = ts.isPropertyAssignment(handleProp) ? handleProp.initializer : handleProp;
+  if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn) && !ts.isMethodDeclaration(fn)) {
+    return null; // identifier reference etc.: body not visible here
+  }
+  if (fn.asteriskToken) return null; // generator: yield semantics
+  const mods = ts.canHaveModifiers(fn) ? (ts.getModifiers(fn) ?? []) : [];
+  if (!mods.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return null;
+  if (mods.some((m) => m.kind !== ts.SyntaxKind.AsyncKeyword)) return null;
+  if (!fn.body) return null;
+  if (fn.parameters.length > 1) return null;
+
+  const env = new Set<string>();
+  let ctxName: string | null = null;
+  const param = fn.parameters[0];
+  if (param) {
+    if (param.dotDotDotToken || param.initializer) return null;
+    if (ts.isIdentifier(param.name)) {
+      ctxName = param.name.text;
+    } else if (ts.isObjectBindingPattern(param.name)) {
+      for (const el of param.name.elements) {
+        if (el.dotDotDotToken || el.initializer) return null;
+        const bound = el.propertyName
+          ? ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)
+            ? el.propertyName.text
+            : null
+          : ts.isIdentifier(el.name)
+            ? el.name.text
+            : null;
+        if (!bound || !SYNC_CTX_FIELDS.has(bound)) return null;
+        if (!ts.isIdentifier(el.name)) return null;
+        env.add(el.name.text);
+      }
+    } else {
+      return null;
+    }
+  }
+
+  const exprOk = (node: ts.Node, scope: ReadonlySet<string>): boolean => {
+    if (
+      ts.isStringLiteral(node) ||
+      ts.isNumericLiteral(node) ||
+      ts.isNoSubstitutionTemplateLiteral(node) ||
+      node.kind === ts.SyntaxKind.TrueKeyword ||
+      node.kind === ts.SyntaxKind.FalseKeyword ||
+      node.kind === ts.SyntaxKind.NullKeyword
+    ) {
+      return true;
+    }
+    if (ts.isTemplateExpression(node)) {
+      return node.templateSpans.every((s) => exprOk(s.expression, scope));
+    }
+    if (ts.isIdentifier(node)) return scope.has(node.text);
+    if (
+      ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isTypeAssertionExpression(node) ||
+      ts.isNonNullExpression(node) ||
+      ts.isSatisfiesExpression(node)
+    ) {
+      return exprOk(node.expression, scope);
+    }
+    if (ts.isObjectLiteralExpression(node)) {
+      return node.properties.every((p) => {
+        if (ts.isPropertyAssignment(p)) {
+          if (ts.isComputedPropertyName(p.name)) return false;
+          if (SYNC_DENIED_MEMBERS.has(p.name.text)) return false; // thenable/proto shape
+          return exprOk(p.initializer, scope);
+        }
+        if (ts.isShorthandPropertyAssignment(p)) {
+          if (SYNC_DENIED_MEMBERS.has(p.name.text)) return false;
+          return !p.objectAssignmentInitializer && scope.has(p.name.text);
+        }
+        return false; // spread / getter / setter / method
+      });
+    }
+    if (ts.isArrayLiteralExpression(node)) {
+      return node.elements.every((e) => exprOk(e, scope));
+    }
+    if (ts.isPropertyAccessExpression(node)) {
+      if (SYNC_DENIED_MEMBERS.has(node.name.text)) return false;
+      if (ts.isIdentifier(node.expression) && node.expression.text === ctxName) {
+        return SYNC_CTX_FIELDS.has(node.name.text);
+      }
+      return exprOk(node.expression, scope);
+    }
+    if (ts.isElementAccessExpression(node)) {
+      if (!ts.isStringLiteral(node.argumentExpression)) return false;
+      if (SYNC_DENIED_MEMBERS.has(node.argumentExpression.text)) return false;
+      if (ts.isIdentifier(node.expression) && node.expression.text === ctxName) return false;
+      return exprOk(node.expression, scope);
+    }
+    if (ts.isPrefixUnaryExpression(node)) {
+      const okOps: ts.SyntaxKind[] = [
+        ts.SyntaxKind.ExclamationToken,
+        ts.SyntaxKind.MinusToken,
+        ts.SyntaxKind.PlusToken,
+        ts.SyntaxKind.TildeToken,
+      ];
+      return okOps.includes(node.operator) && exprOk(node.operand, scope);
+    }
+    if (ts.isTypeOfExpression(node)) return exprOk(node.expression, scope);
+    if (ts.isBinaryExpression(node)) {
+      const okOps: ts.SyntaxKind[] = [
+        ts.SyntaxKind.PlusToken,
+        ts.SyntaxKind.MinusToken,
+        ts.SyntaxKind.AsteriskToken,
+        ts.SyntaxKind.SlashToken,
+        ts.SyntaxKind.PercentToken,
+        ts.SyntaxKind.AsteriskAsteriskToken,
+        ts.SyntaxKind.EqualsEqualsToken,
+        ts.SyntaxKind.ExclamationEqualsToken,
+        ts.SyntaxKind.EqualsEqualsEqualsToken,
+        ts.SyntaxKind.ExclamationEqualsEqualsToken,
+        ts.SyntaxKind.LessThanToken,
+        ts.SyntaxKind.LessThanEqualsToken,
+        ts.SyntaxKind.GreaterThanToken,
+        ts.SyntaxKind.GreaterThanEqualsToken,
+        ts.SyntaxKind.AmpersandAmpersandToken,
+        ts.SyntaxKind.BarBarToken,
+        ts.SyntaxKind.QuestionQuestionToken,
+        ts.SyntaxKind.AmpersandToken,
+        ts.SyntaxKind.BarToken,
+        ts.SyntaxKind.CaretToken,
+        ts.SyntaxKind.LessThanLessThanToken,
+        ts.SyntaxKind.GreaterThanGreaterThanToken,
+        ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
+      ];
+      return (
+        okOps.includes(node.operatorToken.kind) &&
+        exprOk(node.left, scope) &&
+        exprOk(node.right, scope)
+      );
+    }
+    if (ts.isConditionalExpression(node)) {
+      return (
+        exprOk(node.condition, scope) &&
+        exprOk(node.whenTrue, scope) &&
+        exprOk(node.whenFalse, scope)
+      );
+    }
+    return false;
+  };
+
+  const stmtOk = (node: ts.Node, scope: Set<string>): boolean => {
+    if (ts.isBlock(node)) {
+      const inner = new Set(scope);
+      return node.statements.every((s) => stmtOk(s, inner));
+    }
+    if (ts.isReturnStatement(node)) {
+      return node.expression ? exprOk(node.expression, scope) : true;
+    }
+    if (ts.isThrowStatement(node)) return exprOk(node.expression, scope);
+    if (ts.isExpressionStatement(node)) return exprOk(node.expression, scope);
+    if (ts.isEmptyStatement(node)) return true;
+    if (ts.isVariableStatement(node)) {
+      const flags = node.declarationList.flags;
+      if (!(flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) return false;
+      for (const decl of node.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) return false;
+        if (!exprOk(decl.initializer, scope)) return false;
+        scope.add(decl.name.text);
+      }
+      return true;
+    }
+    if (ts.isIfStatement(node)) {
+      return (
+        exprOk(node.expression, scope) &&
+        stmtOk(node.thenStatement, new Set(scope)) &&
+        (!node.elseStatement || stmtOk(node.elseStatement, new Set(scope)))
+      );
+    }
+    return false;
+  };
+
+  const ok = ts.isBlock(fn.body)
+    ? fn.body.statements.every((s) => stmtOk(s, env))
+    : exprOk(fn.body, env);
+  return ok ? "sync-candidate-v1" : null;
+}
+
 // ---------------------------------------------------------------- capability detection
 
 function detectCapabilities(fnNode: ts.Node): string[] {
@@ -653,6 +891,11 @@ function routeFromCall(
   const handleNode = ts.isPropertyAssignment(handleProp) ? handleProp.initializer : handleProp;
   const capabilities = detectCapabilities(handleNode);
 
+  // #1408 Slice 1: inert sync-candidate receipt. A policy route is never
+  // eligible (policy contract unproven); the receipt is metadata only
+  // and must not change completion behavior (Slice 2 HOLD).
+  const syncCandidate = policyProp ? null : classifySyncCandidate(handleProp);
+
   const info: RouteInfo = {
     id,
     method,
@@ -668,6 +911,7 @@ function routeFromCall(
     responses,
     liveness,
     capabilities,
+    syncCandidate,
   };
   if (policyRef && policyRefs) policyRefs.set(info, policyRef);
   return info;

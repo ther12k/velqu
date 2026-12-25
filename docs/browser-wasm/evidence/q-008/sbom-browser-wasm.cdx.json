@@ -216,7 +216,7 @@
       "properties": [
         {
           "name": "velqu:subsequentKernelRefresh",
-          "value": "CI run 51124500676, source 561253ee240129c94e022e9a8cc10d8fc4270bb2, sha256 0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43; historical candidate evidence not revalidated"
+          "value": "CI run 51771374753, source 45eaa6b21711baca1c3eb77f2a64b92984a473a5, sha256 e2665f58aa77a4657fedca2aa1e9507107667f0f76a11b251a489f425d3faf58; refreshed 2026-12-25 for #1408 Slice 1 sync-candidate wire rename; historical candidate evidence not revalidated"
         }
       ]
     }

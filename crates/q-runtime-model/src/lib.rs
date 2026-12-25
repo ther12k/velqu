@@ -102,6 +102,26 @@ impl Default for ContextPlan {
     }
 }
 
+/// #1408 Slice 1: inert sync-completion CANDIDATE receipt. The compiler
+/// emits it only when an async-authored handler body matches a
+/// fail-closed syntactic whitelist (no await/yield on any path, no
+/// policy on the route). It is NOT proof of a non-thenable result:
+/// that additionally assumes pristine intrinsics (no prototype
+/// mutation anywhere in the module graph or by a prior handler), which
+/// the classifier does not establish. It is METADATA ONLY: the engine
+/// must complete invocations identically whether the receipt is present
+/// or absent — an async handler still returns a Promise, so watch +
+/// drain + scan still run. It exists to size the candidate population
+/// for a future Slice 2 decision (which must runtime-qualify thenable
+/// behavior), and Slice 2 remains HOLD pending owner risk/benefit
+/// acceptance. Closed vocabulary: unknown values fail pack
+/// verification closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncCompletionReceipt {
+    SyncCandidateV1,
+}
+
 /// No request-store entry is created for policy-free, field-free routes.
 /// Bridge access with this slot fails closed and settlement is a no-op.
 pub const NO_REQUEST_SLOT: usize = usize::MAX;
