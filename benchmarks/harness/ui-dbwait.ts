@@ -157,6 +157,8 @@ export function seedDigest(rows: readonly DbSeedRow[]): string {
  * Reference in-memory DB-wait store implementing the seed/reset contract.
  * A real DB adapter must provide the same guarantees: reset restores the
  * exact seeded digest, and `assertSeeded` fails closed on drifted state.
+ * `SqliteSeededStore` (dbwait-sqlite.ts) is that adapter over a real
+ * SQLite file; its digest must match this reference for the same seed.
  */
 export class SeededStore {
   private rows = new Map<string, string>();
