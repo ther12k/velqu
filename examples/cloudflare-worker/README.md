@@ -8,7 +8,7 @@ emits a zero-import module: static `Map` dispatch on `"METHOD /path"`,
 validators inlined from Schema IR, no middleware chain, no per-request
 context object. Two example routes (`GET /health`, `POST /echo` with
 body+response validation) live in `bench.ts`; behavior tests in
-`packages/compiler/src/cf-worker.test.ts` (6 tests). **Nothing deploys**:
+`packages/compiler/src/cf-worker.test.ts` (8 tests). **Nothing deploys**:
 no wrangler config, no Cloudflare account touched, GA HOLD. Productizing
 this target is a material design change (production is Rust + QuickJS per
 AGENTS.md) and needs an ADR first.
@@ -21,27 +21,33 @@ raw samples retained in the job evidence (`bench-run1/2.json`).
 
 | arm | bundle | p50 | p95 | p99 |
 |---|---|---|---|---|
-| generated direct-dispatch | 4,164 B raw / 2,633 B minified (validator included) | 3.49–3.57 µs | 7.89–8.32 µs | 17.18–23.25 µs |
-| Hono 5.0.5 baseline | 19,890 B minified (**validator excluded**) | 3.91–3.96 µs | 7.80–8.07 µs | 22.00–24.46 µs |
+| generated direct-dispatch | 4,841 B raw / 3,088 B minified | 6.54–6.74 µs | 14.93–32.83 µs | 44.61–85.53 µs |
+| Hono 5.0.5 baseline | 22,240 B minified | 6.64–6.77 µs | 13.99–24.85 µs | 60.80–68.15 µs |
+
+R2 remeasure (Dot R1): both arms now do identical work — same request +
+response validators, same streaming byte-cap reader — alternating rounds,
+both bundles minified with validators+cap included. Earlier R1 numbers
+(3.5 vs 3.9 µs, Hono bundle excl. validator) are superseded: the apparent
+CPU edge was unequal work. Tail percentiles are shared-VM noise.
 
 Validation-error parity: identical `422 {error:"validation_failed",
 detail:"$.name: minLength 1"}` in both arms.
 
 ## Honest verdict
 
-- **Size: real win.** ~7.5× smaller minified even though the generated
-  bundle includes validators and Hono's number excludes them. Matters for
-  Worker size limits / cold parse, grows in our favor per route (validators
-  are per-route either way; framework fixed cost is not).
-- **CPU: negligible.** ~10% p50 (≈0.4 µs) on a noisy shared VM, p95/p99
-  indistinguishable. Both arms are ~3 orders of magnitude under the 10 ms
+- **Size: real win.** ~7.2× smaller minified with identical validators+cap
+  in both bundles. Matters for Worker size limits / cold parse, grows in
+  our favor per route (validators are per-route either way; framework
+  fixed cost is not).
+- **CPU: parity.** p50 within 0.1 µs, tails noise-dominated and not
+  consistently in our favor. Both arms are ~3 orders of magnitude under the 10 ms
   free-plan CPU cap for this payload locally — but local Bun µs are not
   Cloudflare CPU accounting, so no cap claim is made.
 - **Maintenance: Hono wins today.** Params/wildcards, middleware, auth,
   streaming, ecosystem. This spike has none of those (below).
 - Recommendation: keep as spike evidence. Only productize if a real
   Worker target is chosen, then budget for param routing + the gaps;
-  do not build a framework to chase 0.4 µs.
+  do not build a framework to chase noise-level µs.
 
 ## Gaps before any real target
 

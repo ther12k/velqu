@@ -60,7 +60,9 @@ describe("cf-worker spike codegen", () => {
     ]));
     const r = await bad.fetch(new Request("http://x/bad"));
     expect(r.status).toBe(500);
-    expect(((await r.json()) as { error: string }).error).toBe("response_validation_failed");
+    const rj = (await r.json()) as { error: string; detail?: string };
+    expect(rj.error).toBe("response_validation_failed");
+    expect(rj.detail).toBeUndefined();
     const b = await bad.fetch(new Request("http://x/boom"));
     expect(b.status).toBe(500);
     expect(await b.text()).not.toContain("secret detail");
@@ -69,6 +71,33 @@ describe("cf-worker spike codegen", () => {
     expect(() => emitCloudflareWorker([{ method: "GET", path: "/u/:id", handler: "() => null" }])).toThrow("static paths only");
     expect(() => emitCloudflareWorker([routes[0]!, routes[0]!])).toThrow("duplicate route");
     expect(() => emitCloudflareWorker([{ method: "POST", path: "/f", body: { kind: "file", maxBytes: 10 }, handler: "() => null" }])).toThrow("unsupported schema kind");
+  });
+  test("string literal + pattern schemas generate loadable JS (Dot R1 P2-1)", async () => {
+    const w = await load(emitCloudflareWorker([
+      { method: "POST", path: "/lit", body: { kind: "object", properties: {
+        mode: { kind: "literal", value: "ok\"x/y" },
+        code: { kind: "string", pattern: "^a/b\\d+$" },
+      }, required: ["mode", "code"] }, handler: "() => ({ ok: true })" },
+    ]));
+    expect((await w.fetch(post("/lit", JSON.stringify({ mode: 'ok"x/y', code: "a/b42" })))).status).toBe(200);
+    const bad = await w.fetch(post("/lit", JSON.stringify({ mode: "no", code: "a/b42" })));
+    expect(bad.status).toBe(422);
+    expect(((await bad.json()) as { detail: string }).detail).toContain('$.mode: expected "ok\\"x/y"');
+    expect((await w.fetch(post("/lit", JSON.stringify({ mode: 'ok"x/y', code: "zz" })))).status).toBe(422);
+    expect(() => emitCloudflareWorker([{ method: "POST", path: "/p", body: { kind: "string", pattern: "(" }, handler: "() => null" }])).toThrow("invalid schema pattern");
+  });
+  test("body cap counts UTF-8 bytes, streamed without content-length (Dot R1 P2-2)", async () => {
+    const w = await load(emitCloudflareWorker(routes, { maxBodyBytes: 32 }));
+    // 20 multibyte chars = 40 UTF-8 bytes inside JSON > 32 byte cap, < cap in code units for the string field alone
+    const body = JSON.stringify({ name: "é".repeat(20), age: 1 });
+    expect(new TextEncoder().encode(body).length).toBeGreaterThan(32);
+    expect((await w.fetch(post("/echo", body))).status).toBe(413);
+    const stream = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(body.slice(0, 10))); c.enqueue(new TextEncoder().encode(body.slice(10))); c.close(); } });
+    const streamed = new Request("http://x/echo", { method: "POST", body: stream, headers: { "content-type": "application/json" }, duplex: "half" } as RequestInit);
+    expect((await w.fetch(streamed)).status).toBe(413);
+    const exact = JSON.stringify({ name: "a", age: 1 });
+    const w2 = await load(emitCloudflareWorker(routes, { maxBodyBytes: new TextEncoder().encode(exact).length }));
+    expect((await w2.fetch(post("/echo", exact))).status).toBe(200);
   });
   test("generated module has no imports (zero runtime deps)", () => {
     const src = emitCloudflareWorker(routes);
