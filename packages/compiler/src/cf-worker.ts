@@ -70,7 +70,10 @@ function genNode(s: SchemaIr, hint: string, lines: string[]): string {
       body.push(`if (typeof v !== "boolean") ${fail("expected boolean")}`);
       break;
     case "literal":
-      body.push(`if (JSON.stringify(v) !== ${JSON.stringify(JSON.stringify(s.value))}) return p + ${JSON.stringify(": expected " + JSON.stringify(s.value))};`);
+      if (!(s.value === null || typeof s.value === "string" || typeof s.value === "boolean" || (typeof s.value === "number" && Number.isFinite(s.value)))) {
+        throw new Error(`cf-worker spike: literal must be string/boolean/null/finite number, got ${JSON.stringify(s.value)}`);
+      }
+      body.push(`if (v !== ${JSON.stringify(s.value)}) return p + ${JSON.stringify(": expected " + JSON.stringify(s.value))};`);
       break;
     case "enum":
       body.push(`if (!${JSON.stringify(s.values)}.includes(v)) ${fail("expected one of enum")}`);

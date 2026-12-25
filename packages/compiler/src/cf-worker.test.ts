@@ -87,10 +87,11 @@ describe("cf-worker spike codegen", () => {
     expect(() => emitCloudflareWorker([{ method: "POST", path: "/p", body: { kind: "string", pattern: "(" }, handler: "() => null" }])).toThrow("invalid schema pattern");
   });
   test("body cap counts UTF-8 bytes, streamed without content-length (Dot R1 P2-2)", async () => {
-    const w = await load(emitCloudflareWorker(routes, { maxBodyBytes: 32 }));
+    const w = await load(emitCloudflareWorker(routes, { maxBodyBytes: 45 }));
     // 20 multibyte chars = 40 UTF-8 bytes inside JSON > 32 byte cap, < cap in code units for the string field alone
     const body = JSON.stringify({ name: "é".repeat(20), age: 1 });
-    expect(new TextEncoder().encode(body).length).toBeGreaterThan(32);
+    expect(body.length).toBeLessThanOrEqual(45); // UTF-16 units under cap...
+    expect(new TextEncoder().encode(body).length).toBeGreaterThan(45); // ...UTF-8 bytes over cap
     expect((await w.fetch(post("/echo", body))).status).toBe(413);
     const stream = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(body.slice(0, 10))); c.enqueue(new TextEncoder().encode(body.slice(10))); c.close(); } });
     const streamed = new Request("http://x/echo", { method: "POST", body: stream, headers: { "content-type": "application/json" }, duplex: "half" } as RequestInit);
@@ -98,6 +99,15 @@ describe("cf-worker spike codegen", () => {
     const exact = JSON.stringify({ name: "a", age: 1 });
     const w2 = await load(emitCloudflareWorker(routes, { maxBodyBytes: new TextEncoder().encode(exact).length }));
     expect((await w2.fetch(post("/echo", exact))).status).toBe(200);
+  });
+  test("null literal rejects 1e999 overflow, strict compare (Dot R2 P2)", async () => {
+    const w = await load(emitCloudflareWorker([
+      { method: "POST", path: "/nul", body: { kind: "object", properties: { v: { kind: "literal", value: null } }, required: ["v"] }, handler: "() => ({ ok: true })" },
+    ]));
+    expect((await w.fetch(post("/nul", '{"v":null}'))).status).toBe(200);
+    expect((await w.fetch(post("/nul", '{"v":1e999}'))).status).toBe(422);
+    expect((await w.fetch(post("/nul", '{"v":0}'))).status).toBe(422);
+    expect(() => emitCloudflareWorker([{ method: "POST", path: "/x", body: { kind: "literal", value: [1] }, handler: "() => null" }])).toThrow("literal must be");
   });
   test("generated module has no imports (zero runtime deps)", () => {
     const src = emitCloudflareWorker(routes);
