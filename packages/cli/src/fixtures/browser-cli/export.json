@@ -43,8 +43,8 @@
     },
     {
       "file": "kernel.wasm",
-      "bytes": 1735005,
-      "sha256": "0257dec76659aed668c74bd6e52835bdcf4072235cf007cf089a7736adcc2e43"
+      "bytes": 1737772,
+      "sha256": "316aa0e965ccfc7b05b0696edb8a482697168e9555ff6d81b93e29c3dd3eea1c"
     },
     {
       "file": "page.js",
