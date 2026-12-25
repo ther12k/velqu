@@ -1248,9 +1248,13 @@ pub mod qpack2 {
                     if needs.body {
                         flags |= 8;
                     }
-                    // #1408 Slice 1 inert receipt: flags bit 16. Older
-                    // decoders ignore unknown bits (receipt dropped,
-                    // behavior unchanged); no format version bump.
+                    // #1408 Slice 1 inert receipt: flags bit 16. The
+                    // receipt is integrity-hash-covered (canonical routes
+                    // JSON), so a pre-receipt decoder that drops the
+                    // unknown bit/field recomputes a different hash and
+                    // fails closed at load — receipt-bearing packs
+                    // require a paired updated runtime/kernel and must
+                    // not be distributed to pre-receipt consumers.
                     if p.sync_completion_receipt.is_some() {
                         flags |= 16;
                     }
@@ -3663,8 +3667,13 @@ pub struct RoutePlanDecl {
     /// synchronous async handler, policy-free route). Absent in old packs
     /// and skipped when None, so ineligible routes keep byte-identical
     /// plan JSON; present changes metadata only, never engine behavior.
-    /// Binary plans section carries it as flags bit 16 (older decoders
-    /// ignore unknown flag bits — inert by design).
+    /// Binary plans section carries it as flags bit 16. Compatibility:
+    /// the receipt is covered by the routes integrity hash, so a
+    /// pre-receipt reader (old native runtime / old vendored browser
+    /// kernel) that drops the unknown field/bit fails closed with an
+    /// integrity mismatch at load — never silently runs with dropped
+    /// metadata. Receipt-bearing packs require a paired updated
+    /// runtime/kernel; absent-receipt (old) packs load unchanged here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_completion_receipt: Option<SyncCompletionReceipt>,
     #[serde(default = "default_deadline")]
@@ -6832,6 +6841,31 @@ mod tests {
         let err = p.verify().unwrap_err();
         assert!(
             matches!(err, PackError::Rejected(ref m) if m.contains("syncCompletionReceipt")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn receipt_is_hash_bound_so_pre_receipt_reader_fails_closed() {
+        // Compatibility contract (Dot R1 P2): a pre-receipt reader drops
+        // the unknown receipt field/bit before re-serializing canonical
+        // routes, so its recomputed hash cannot match a receipt-bearing
+        // pack. Simulate that reader by dropping the receipt while
+        // keeping the integrity hash: verify must fail closed.
+        let mut p = numeric_pack();
+        p.routes[0].plan.as_mut().unwrap().sync_completion_receipt =
+            Some(SyncCompletionReceipt::ProvenSyncV1);
+        p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
+        p.verify().expect("receipt pack verifies in current reader");
+        let mut old_reader_view = p.clone();
+        old_reader_view.routes[0]
+            .plan
+            .as_mut()
+            .unwrap()
+            .sync_completion_receipt = None;
+        let err = old_reader_view.verify().unwrap_err();
+        assert!(
+            matches!(err, PackError::Rejected(ref m) if m.contains("integrity failure")),
             "{err:?}"
         );
     }

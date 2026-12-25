@@ -99,7 +99,12 @@ on the route plan, carried to `InvocationSpec`. Engine behavior is
 identical present or absent — watch+drain+scan still run because an
 async handler still returns a Promise; the receipt only sizes the
 eligible population. Absent receipt keeps plan JSON byte-identical;
-binary plans carry it as flags bit 16 (older decoders ignore it).
+binary plans carry it as flags bit 16. Compatibility: the receipt is
+integrity-hash-covered, so a pre-receipt reader (old native runtime /
+old vendored browser kernel) that drops the unknown field/bit fails
+closed with an integrity mismatch at load — receipt-bearing packs
+require a paired updated runtime/kernel and must not be distributed to
+pre-receipt consumers; absent-receipt packs load unchanged.
 Pack verify rejects a receipt on a policy route and unknown receipt
 vocabulary. **Slice 2 (de-async sync-twin) remains HOLD** pending owner
 risk/benefit acceptance; no perf saving is claimed for Slice 1.

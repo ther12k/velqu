@@ -455,8 +455,11 @@ function literalValueDeep(node: ts.Node): unknown {
  * calls/new/tagged templates (unknown effects, possible thenable return,
  * getter/constructor side effects), nested functions/classes (closure
  * escape), loops/try/switch (conservative v1), assignments/updates,
- * eval/Function/Promise identifiers, `then` property access (thenable
- * shape), dynamic import, regex literals (lastIndex state), spread /
+ * eval/Function/Promise identifiers, `then`/`__proto__`/`prototype`/
+ * `constructor` as any member name, object key, or shorthand (thenable
+ * assimilation / prototype escape — a shorthand `{ then }` bound to a
+ * function value like `[].push` would assimilate), dynamic import,
+ * regex literals (lastIndex state), spread /
  * getter / setter / method / computed object members, and any ctx access
  * outside the host-constructed plain-data fields params/query/headers/
  * body (capabilities like ctx.native are never provable here). A route
@@ -466,6 +469,11 @@ function literalValueDeep(node: ts.Node): unknown {
 export type SyncProof = "proven-sync-v1";
 
 const SYNC_CTX_FIELDS = new Set(["params", "query", "headers", "body"]);
+// Member names that can turn a plain result into a thenable or escape to
+// prototype/constructor machinery. Denied as property/element access,
+// object-literal keys, and shorthand alike (Dot R1 P2: `{ then }` with
+// `const then = [].push` assimilates and stays pending).
+const SYNC_DENIED_MEMBERS = new Set(["then", "__proto__", "prototype", "constructor"]);
 
 function proveSyncHandler(
   handleProp: ts.PropertyAssignment | ts.MethodDeclaration,
@@ -535,10 +543,11 @@ function proveSyncHandler(
       return node.properties.every((p) => {
         if (ts.isPropertyAssignment(p)) {
           if (ts.isComputedPropertyName(p.name)) return false;
-          if (p.name.text === "then") return false; // thenable shape
+          if (SYNC_DENIED_MEMBERS.has(p.name.text)) return false; // thenable/proto shape
           return exprOk(p.initializer, scope);
         }
         if (ts.isShorthandPropertyAssignment(p)) {
+          if (SYNC_DENIED_MEMBERS.has(p.name.text)) return false;
           return !p.objectAssignmentInitializer && scope.has(p.name.text);
         }
         return false; // spread / getter / setter / method
@@ -548,7 +557,7 @@ function proveSyncHandler(
       return node.elements.every((e) => exprOk(e, scope));
     }
     if (ts.isPropertyAccessExpression(node)) {
-      if (node.name.text === "then") return false;
+      if (SYNC_DENIED_MEMBERS.has(node.name.text)) return false;
       if (ts.isIdentifier(node.expression) && node.expression.text === ctxName) {
         return SYNC_CTX_FIELDS.has(node.name.text);
       }
@@ -556,7 +565,7 @@ function proveSyncHandler(
     }
     if (ts.isElementAccessExpression(node)) {
       if (!ts.isStringLiteral(node.argumentExpression)) return false;
-      if (node.argumentExpression.text === "then") return false;
+      if (SYNC_DENIED_MEMBERS.has(node.argumentExpression.text)) return false;
       if (ts.isIdentifier(node.expression) && node.expression.text === ctxName) return false;
       return exprOk(node.expression, scope);
     }

@@ -99,6 +99,15 @@ describe("#1408 Slice 1 sync proof — reject matrix (fail closed)", () => {
     ["nested sync closure", `async () => { const f = () => 1; return { ok: true }; }`],
     ["custom thenable return shape", `async () => ({ then: 1 })`],
     ["then property access", `async ({ params }) => ({ ok: params.then })`],
+    // Dot R1 P2: shorthand `then` bound to a callable assimilates the
+    // async result (stays pending) — must not be proven.
+    ["shorthand then bound to callable", "async () => { const then = [].push; return { ok: true, then }; }"],
+    ["then key bound to callable", "async () => ({ ok: true, then: [].push })"],
+    ["__proto__ key", "async ({ params }) => ({ __proto__: params })"],
+    ["constructor member access", `async ({ params }) => ({ ok: params.name.constructor })`],
+    ["__proto__ member access", `async ({ params }) => ({ ok: params.__proto__ })`],
+    ["prototype element access", `async ({ params }) => ({ ok: params["prototype"] })`],
+    ["shorthand constructor", "async () => { const constructor = 1; return { constructor }; }"],
     ["ctx capability access", `async (ctx) => ({ ok: ctx.native.timer })`],
     ["destructured capability binding", `async ({ native }) => ({ ok: true })`],
     ["whole ctx return", `async (ctx) => ctx`],
