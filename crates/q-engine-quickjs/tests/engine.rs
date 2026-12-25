@@ -915,7 +915,8 @@ async fn sync_completion_receipt_is_inert_for_async_completion() {
             "receipt must not skip the settlement scan"
         );
         // Queued reaction ran before the next invocation, both ways.
-        let check = run(&mut eng, spec(10 + id, "check.receipt_reaction", &[200], 1000)).await;
+        let check =
+            run(&mut eng, spec(10 + id, "check.receipt_reaction", &[200], 1000)).await;
         match check {
             Outcome::Response {
                 body: BodyOut::JsonText(t),

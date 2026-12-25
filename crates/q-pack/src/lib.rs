@@ -6831,7 +6831,7 @@ mod tests {
         p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
         let err = p.verify().unwrap_err();
         assert!(
-            matches!(err, PackError::Rejected(m) if m.contains("syncCompletionReceipt")),
+            matches!(err, PackError::Rejected(ref m) if m.contains("syncCompletionReceipt")),
             "{err:?}"
         );
     }
