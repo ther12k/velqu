@@ -74,10 +74,10 @@ pub struct InvocationSpec {
     /// worker dispatches on it; a non-`NO_REQUEST_SLOT` slot always
     /// overrides to the generic constructor regardless of plan.
     pub context_plan: ContextPlan,
-    /// #1408 Slice 1: inert compiler sync-proof receipt carried from the
-    /// route plan. The worker MUST ignore it for completion: watch +
+    /// #1408 Slice 1: inert compiler sync-candidate receipt carried from
+    /// the route plan. The worker MUST ignore it for completion: watch +
     /// drain + scan and reply timing are identical present or absent
-    /// (Slice 2 de-async remains HOLD). Carriage only, so the eligible
+    /// (Slice 2 de-async remains HOLD). Carriage only, so the candidate
     /// population is observable at the engine boundary.
     pub sync_completion_receipt: Option<SyncCompletionReceipt>,
     pub deadline: Instant,

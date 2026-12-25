@@ -886,7 +886,7 @@ async fn sync_completion_receipt_is_inert_for_async_completion() {
 
     for (id, receipt) in [
         (1u64, None),
-        (2u64, Some(q_engine::SyncCompletionReceipt::ProvenSyncV1)),
+        (2u64, Some(q_engine::SyncCompletionReceipt::SyncCandidateV1)),
     ] {
         let before = eng.stats();
         let mut s = spec(id, "async.json_receipt", &[200], 1000);
@@ -932,7 +932,7 @@ async fn sync_completion_receipt_is_inert_for_async_completion() {
     // Even a (lying) receipt on a throwing handler changes nothing:
     // same redacted problem outcome as without it.
     let mut s = spec(3, "throw.redacted", &[200], 1000);
-    s.sync_completion_receipt = Some(q_engine::SyncCompletionReceipt::ProvenSyncV1);
+    s.sync_completion_receipt = Some(q_engine::SyncCompletionReceipt::SyncCandidateV1);
     let out = run(&mut eng, s).await;
     assert!(
         !matches!(out, Outcome::Response { status: 200, .. }),

@@ -1,12 +1,15 @@
 /**
- * #1408 Slice 1 inert sync-proof receipt tests.
+ * #1408 Slice 1 inert sync-candidate receipt tests.
  *
- * The compiler proves an async-authored handler body synchronous under a
- * fail-closed whitelist and emits `syncCompletionReceipt` metadata only.
+ * The compiler classifies an async-authored handler body as a syntactic
+ * sync candidate under a fail-closed whitelist and emits
+ * `syncCompletionReceipt` metadata only. Candidate is NOT proof of a
+ * non-thenable result: it assumes pristine intrinsics (no prototype
+ * mutation in the module graph / prior handlers), which is unproven.
  * Engine behavior must be identical present or absent (Slice 2 HOLD);
  * these tests pin the accept/reject matrix and the additive pack shape:
  * absent receipt = no plan key (old packs byte-identical), present =
- * exactly "proven-sync-v1".
+ * exactly "sync-candidate-v1".
  */
 import { describe, it, expect, afterEach } from "bun:test";
 import { extractApp } from "./extract";
@@ -47,38 +50,38 @@ const routeDef = (handle: string, extra = "") =>
     ``,
   ].join("\n");
 
-const proofOf = (handle: string, extra = "") =>
-  extractAppFrom(routeDef(handle, extra)).routes[0].syncProof;
+const candidateOf = (handle: string, extra = "") =>
+  extractAppFrom(routeDef(handle, extra)).routes[0].syncCandidate;
 
-describe("#1408 Slice 1 sync proof — accept matrix", () => {
+describe("#1408 Slice 1 sync candidate — accept matrix", () => {
   it("async literal object return is proven (js.json shape)", () => {
-    expect(proofOf(`async () => ({ ok: true })`)).toBe("proven-sync-v1");
+    expect(candidateOf(`async () => ({ ok: true })`)).toBe("sync-candidate-v1");
   });
 
   it("async literal string return is proven (js.text shape)", () => {
-    expect(proofOf(`async () => "plain"`)).toBe("proven-sync-v1");
+    expect(candidateOf(`async () => "plain"`)).toBe("sync-candidate-v1");
   });
 
   it("destructured params + template + local const is proven", () => {
     expect(
-      proofOf(
+      candidateOf(
         "async ({ params }) => { const msg = `hi ${params.name}`; return { ok: msg.length > 0 }; }",
       ),
-    ).toBe("proven-sync-v1");
+    ).toBe("sync-candidate-v1");
   });
 
   it("ctx.params field access and conditional return is proven", () => {
     expect(
-      proofOf(`async (ctx) => (ctx.params.name === "x" ? { ok: true } : { ok: false })`),
-    ).toBe("proven-sync-v1");
+      candidateOf(`async (ctx) => (ctx.params.name === "x" ? { ok: true } : { ok: false })`),
+    ).toBe("sync-candidate-v1");
   });
 
   it("if/else with proven branches is proven", () => {
     expect(
-      proofOf(
+      candidateOf(
         `async ({ params }) => { if (params.name) { return { ok: true }; } return { ok: false }; }`,
       ),
-    ).toBe("proven-sync-v1");
+    ).toBe("sync-candidate-v1");
   });
 
   it("async method shorthand is proven", () => {
@@ -86,11 +89,26 @@ describe("#1408 Slice 1 sync proof — accept matrix", () => {
       `  handle: async () => ({ ok: true }),`,
       `  async handle() { return { ok: true }; },`,
     );
-    expect(extractAppFrom(src).routes[0].syncProof).toBe("proven-sync-v1");
+    expect(extractAppFrom(src).routes[0].syncCandidate).toBe("sync-candidate-v1");
   });
 });
 
-describe("#1408 Slice 1 sync proof — reject matrix (fail closed)", () => {
+describe("#1408 Slice 1 sync candidate — documented scope limit (Dot R2 P2)", () => {
+  it("module-level prototype mutation is outside candidate scope (assumption, not proof)", () => {
+    // Inherited-then via module-level intrinsic mutation makes even
+    // `async () => []` assimilate at runtime. The classifier examines
+    // the handler body only, so this still yields a CANDIDATE receipt;
+    // that is exactly why the receipt must never be read as proven
+    // non-thenable or proven-eligible. Slice 2 must runtime-qualify.
+    const src = routeDef(`async () => []`).replace(
+      "export const r = route({",
+      'Object.defineProperty(Array.prototype, "then", { value: function () {}, configurable: true });\nexport const r = route({',
+    );
+    expect(extractAppFrom(src).routes[0].syncCandidate).toBe("sync-candidate-v1");
+  });
+});
+
+describe("#1408 Slice 1 sync candidate — reject matrix (fail closed)", () => {
   const rejects: Array<[string, string]> = [
     ["await on any path", `async ({ native }) => { await native.timer.delay(1); return { ok: true }; }`],
     ["sync (non-async) handler needs no receipt", `() => ({ ok: true })`],
@@ -126,7 +144,7 @@ describe("#1408 Slice 1 sync proof — reject matrix (fail closed)", () => {
   ];
   for (const [name, handle] of rejects) {
     it(`rejects: ${name}`, () => {
-      expect(proofOf(handle)).toBeNull();
+      expect(candidateOf(handle)).toBeNull();
     });
   }
 
@@ -153,7 +171,7 @@ describe("#1408 Slice 1 sync proof — reject matrix (fail closed)", () => {
       `export const app = { routes: [r] };`,
       ``,
     ].join("\n");
-    expect(extractAppFrom(src).routes[0].syncProof).toBeNull();
+    expect(extractAppFrom(src).routes[0].syncCandidate).toBeNull();
   });
 });
 
@@ -171,7 +189,7 @@ describe("#1408 Slice 1 receipt pack shape", () => {
 
   it("proven route carries exactly the receipt on its plan", () => {
     expect(packPlan(`async () => ({ ok: true })`).syncCompletionReceipt).toBe(
-      "proven-sync-v1",
+      "sync-candidate-v1",
     );
   });
 

@@ -50,13 +50,14 @@ export interface RouteInfo {
   liveness: { status: number; contentType: string; body: string } | null;
   capabilities: string[];
   /**
-   * #1408 Slice 1 inert receipt: "proven-sync-v1" when the async-authored
-   * handler body is statically proven synchronous (fail-closed whitelist
-   * in proveSyncHandler) and the route has no policy. Metadata only —
+   * #1408 Slice 1 inert receipt: "sync-candidate-v1" when the async-authored
+   * handler body matches the fail-closed syntactic sync-candidate
+   * whitelist in classifySyncCandidate (candidate only: assumes pristine
+   * intrinsics, NOT proof of a non-thenable result) and the route has no policy. Metadata only —
    * engine completion behavior is identical with or without it; Slice 2
    * remains HOLD. Optional so hand-built RouteInfo stays valid.
    */
-  syncProof?: SyncProof | null;
+  syncCandidate?: SyncCandidate | null;
 }
 
 export interface PolicyInfo {
@@ -438,20 +439,28 @@ function literalValueDeep(node: ts.Node): unknown {
 }
 
 
-// ---------------------------------------------------------------- #1408 Slice 1 sync proof
+// ------------------------------------------------------- #1408 Slice 1 sync candidate
 
 /**
- * #1408 Slice 1 (inert receipt ONLY): static proof that an async-authored
- * handler body is provably synchronous — no await/yield on any path and a
- * provably non-thenable result — so the eligible population for a future
- * Slice 2 decision can be sized with real counts. The receipt changes NO
- * engine behavior: watch+drain+scan, reply timing, and settlement are
- * byte-identical whether it is present or absent (an async handler still
- * returns a Promise; a flag cannot make it non-thenable — Dot P2 on the
- * R1 plan). Slice 2 (de-async sync-twin) remains HOLD pending owner
- * risk/benefit acceptance.
+ * #1408 Slice 1 (inert receipt ONLY): syntactic sync-CANDIDATE
+ * classification of an async-authored handler body — no await/yield on
+ * any path and a result shape that is non-thenable ONLY under explicit
+ * assumptions this classifier does NOT prove: pristine intrinsics (no
+ * Object/Array prototype mutation anywhere in the module graph or by a
+ * prior handler — e.g. module-level
+ * `Object.defineProperty(Array.prototype, "then", ...)` makes even
+ * `async () => []` assimilate; Dot R2 P2), and host-constructed plain
+ * ctx data. The receipt therefore counts a CANDIDATE population for a
+ * future Slice 2 decision, never a proven-eligible population; Slice 2
+ * must runtime-qualify (thenable check with fallback) and prove
+ * whole-effect safety before acting on any candidate. The receipt
+ * changes NO engine behavior: watch+drain+scan, reply timing, and
+ * settlement are identical whether it is present or absent (an async
+ * handler still returns a Promise; a flag cannot make it non-thenable).
+ * Slice 2 (de-async sync-twin) remains HOLD pending owner risk/benefit
+ * acceptance.
  *
- * Fail-closed whitelist grammar. Anything outside it is ineligible:
+ * Fail-closed whitelist grammar. Anything outside it is not a candidate:
  * calls/new/tagged templates (unknown effects, possible thenable return,
  * getter/constructor side effects), nested functions/classes (closure
  * escape), loops/try/switch (conservative v1), assignments/updates,
@@ -459,14 +468,14 @@ function literalValueDeep(node: ts.Node): unknown {
  * `constructor` as any member name, object key, or shorthand (thenable
  * assimilation / prototype escape — a shorthand `{ then }` bound to a
  * function value like `[].push` would assimilate), dynamic import,
- * regex literals (lastIndex state), spread /
- * getter / setter / method / computed object members, and any ctx access
- * outside the host-constructed plain-data fields params/query/headers/
- * body (capabilities like ctx.native are never provable here). A route
- * with a policy is ineligible: the policy contract is not proven under
- * these rules, so handler-only proof must not size it as eligible.
+ * regex literals (lastIndex state), spread / getter / setter / method /
+ * computed object members, and any ctx access outside the
+ * host-constructed plain-data fields params/query/headers/body
+ * (capabilities like ctx.native are never candidates here). A route
+ * with a policy is not a candidate: the policy contract is outside
+ * these rules, so handler-only shape must not size it as a candidate.
  */
-export type SyncProof = "proven-sync-v1";
+export type SyncCandidate = "sync-candidate-v1";
 
 const SYNC_CTX_FIELDS = new Set(["params", "query", "headers", "body"]);
 // Member names that can turn a plain result into a thenable or escape to
@@ -475,9 +484,9 @@ const SYNC_CTX_FIELDS = new Set(["params", "query", "headers", "body"]);
 // `const then = [].push` assimilates and stays pending).
 const SYNC_DENIED_MEMBERS = new Set(["then", "__proto__", "prototype", "constructor"]);
 
-function proveSyncHandler(
+function classifySyncCandidate(
   handleProp: ts.PropertyAssignment | ts.MethodDeclaration,
-): SyncProof | null {
+): SyncCandidate | null {
   const fn = ts.isPropertyAssignment(handleProp) ? handleProp.initializer : handleProp;
   if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn) && !ts.isMethodDeclaration(fn)) {
     return null; // identifier reference etc.: body not visible here
@@ -655,7 +664,7 @@ function proveSyncHandler(
   const ok = ts.isBlock(fn.body)
     ? fn.body.statements.every((s) => stmtOk(s, env))
     : exprOk(fn.body, env);
-  return ok ? "proven-sync-v1" : null;
+  return ok ? "sync-candidate-v1" : null;
 }
 
 // ---------------------------------------------------------------- capability detection
@@ -882,10 +891,10 @@ function routeFromCall(
   const handleNode = ts.isPropertyAssignment(handleProp) ? handleProp.initializer : handleProp;
   const capabilities = detectCapabilities(handleNode);
 
-  // #1408 Slice 1: inert sync-proof receipt. A policy route is never
+  // #1408 Slice 1: inert sync-candidate receipt. A policy route is never
   // eligible (policy contract unproven); the receipt is metadata only
   // and must not change completion behavior (Slice 2 HOLD).
-  const syncProof = policyProp ? null : proveSyncHandler(handleProp);
+  const syncCandidate = policyProp ? null : classifySyncCandidate(handleProp);
 
   const info: RouteInfo = {
     id,
@@ -902,7 +911,7 @@ function routeFromCall(
     responses,
     liveness,
     capabilities,
-    syncProof,
+    syncCandidate,
   };
   if (policyRef && policyRefs) policyRefs.set(info, policyRef);
   return info;

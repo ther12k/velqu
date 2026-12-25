@@ -1388,7 +1388,7 @@ pub mod qpack2 {
                         validation_fallback_reason: some(val_reason_ref, strings)?,
                         response_fallback_reason: some(resp_reason_ref, strings)?,
                         sync_completion_receipt: if flags & 16 != 0 {
-                            Some(crate::SyncCompletionReceipt::ProvenSyncV1)
+                            Some(crate::SyncCompletionReceipt::SyncCandidateV1)
                         } else {
                             None
                         },
@@ -2325,7 +2325,7 @@ pub mod qpack2 {
                 deadline_ms: 5000,
                 // #1408 Slice 1: receipt must survive JSON + binary
                 // (flags bit 16) round-trips identically.
-                sync_completion_receipt: Some(crate::SyncCompletionReceipt::ProvenSyncV1),
+                sync_completion_receipt: Some(crate::SyncCompletionReceipt::SyncCandidateV1),
             }];
             let schemas = vec![SchemaDecl {
                 id: 3,
@@ -3663,7 +3663,7 @@ pub struct RoutePlanDecl {
     /// Present iff `response_strategy` is js; native plans carry none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_fallback_reason: Option<String>,
-    /// #1408 Slice 1: additive inert sync-proof receipt (compiler-proven
+    /// #1408 Slice 1: additive inert sync-candidate receipt (compiler-classified
     /// synchronous async handler, policy-free route). Absent in old packs
     /// and skipped when None, so ineligible routes keep byte-identical
     /// plan JSON; present changes metadata only, never engine behavior.
@@ -4900,7 +4900,7 @@ impl QPack {
                     ));
                 }
 
-                // #1408 Slice 1: the inert sync-proof receipt is only
+                // #1408 Slice 1: the inert sync-candidate receipt is only
                 // admissible on a policy-free route — the compiler never
                 // proves the policy contract, so a receipt beside a
                 // policy is spoofed/drifted metadata. Fail closed.
@@ -6814,16 +6814,16 @@ mod tests {
         let plan_json = serde_json::to_string(p.routes[0].plan.as_ref().unwrap()).unwrap();
         assert!(!plan_json.contains("syncCompletionReceipt"), "{plan_json}");
         p.routes[0].plan.as_mut().unwrap().sync_completion_receipt =
-            Some(SyncCompletionReceipt::ProvenSyncV1);
+            Some(SyncCompletionReceipt::SyncCandidateV1);
         let plan_json = serde_json::to_string(p.routes[0].plan.as_ref().unwrap()).unwrap();
         assert!(
-            plan_json.contains(r#""syncCompletionReceipt":"proven-sync-v1""#),
+            plan_json.contains(r#""syncCompletionReceipt":"sync-candidate-v1""#),
             "{plan_json}"
         );
         let round: RoutePlanDecl = serde_json::from_str(&plan_json).unwrap();
         assert_eq!(round, *p.routes[0].plan.as_ref().unwrap());
         // Unknown receipt vocabulary fails closed at decode.
-        let bogus = plan_json.replace("proven-sync-v1", "proven-sync-v99");
+        let bogus = plan_json.replace("sync-candidate-v1", "sync-candidate-v99");
         assert!(serde_json::from_str::<RoutePlanDecl>(&bogus).is_err());
         p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
         p.verify().expect("policy-free receipt pack verifies");
@@ -6835,7 +6835,7 @@ mod tests {
         // beside any policy identity is spoofed/drifted metadata.
         let mut p = numeric_pack();
         let plan = p.routes[0].plan.as_mut().unwrap();
-        plan.sync_completion_receipt = Some(SyncCompletionReceipt::ProvenSyncV1);
+        plan.sync_completion_receipt = Some(SyncCompletionReceipt::SyncCandidateV1);
         plan.policy_id = Some(0);
         p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
         let err = p.verify().unwrap_err();
@@ -6854,7 +6854,7 @@ mod tests {
         // keeping the integrity hash: verify must fail closed.
         let mut p = numeric_pack();
         p.routes[0].plan.as_mut().unwrap().sync_completion_receipt =
-            Some(SyncCompletionReceipt::ProvenSyncV1);
+            Some(SyncCompletionReceipt::SyncCandidateV1);
         p.integrity.routes_sha256 = hex(&Sha256::digest(p.routes_canonical_json().as_bytes()));
         p.verify().expect("receipt pack verifies in current reader");
         let mut old_reader_view = p.clone();

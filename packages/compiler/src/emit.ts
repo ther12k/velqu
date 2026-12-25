@@ -500,7 +500,7 @@ export function buildPack(
       // compiler proved the async handler synchronous. Absent = generic
       // path exactly as before (old packs stay byte-identical); present
       // changes pack metadata only, never engine behavior (Slice 2 HOLD).
-      ...(r.syncProof ? { syncCompletionReceipt: r.syncProof } : {}),
+      ...(r.syncCandidate ? { syncCompletionReceipt: r.syncCandidate } : {}),
       deadlineMs: 5000,
     };
 
