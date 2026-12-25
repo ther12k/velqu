@@ -227,7 +227,7 @@ async function handleFetchEvent(event, env) {
   })());
 }
 // conformance/browser/fixture-app/dist/browser/service-worker.js
-var DEPLOYMENT_SHA256 = "4e8759b51bfc80e3b0cfd1f1be59f3bf3d1a3aa617e7561194b8b35e459b7282";
+var DEPLOYMENT_SHA256 = "474c5a80162bd4bddaf95bf6b0e4f867733dca361087b1d4ec3a7596e6a20053";
 var APP_ID = "app";
 var SCOPE = "/";
 var BASE_URL = self.registration.scope;

@@ -20,11 +20,11 @@
     "bytes": 1732433
   },
   "subsequentKernelRefresh": {
-    "note": "Distribution refresh only; original candidate identity and historical evidence remain unchanged and do not verify the refreshed build. Refreshed again 2026-12-25 for #1408 Slice 1 sync-completion receipt pack field.",
-    "sourceCommit": "c4e688f371b48d9e9a176e09efd6f13400c408ec",
-    "ciRun": "51764222851",
+    "note": "Distribution refresh only; original candidate identity and historical evidence remain unchanged and do not verify the refreshed build. Refreshed again 2026-12-25 for #1408 Slice 1 sync-candidate receipt wire rename.",
+    "sourceCommit": "45eaa6b21711baca1c3eb77f2a64b92984a473a5",
+    "ciRun": "51771374753",
     "file": "q_browser_kernel_bg.wasm",
-    "sha256": "316aa0e965ccfc7b05b0696edb8a482697168e9555ff6d81b93e29c3dd3eea1c",
-    "bytes": 1737772
+    "sha256": "e2665f58aa77a4657fedca2aa1e9507107667f0f76a11b251a489f425d3faf58",
+    "bytes": 1737836
   }
 }

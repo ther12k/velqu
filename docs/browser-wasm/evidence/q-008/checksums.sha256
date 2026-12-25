@@ -10,11 +10,12 @@
 # fixture browser artifacts regenerated. Historical evidence is not revalidated.
 # See evidence/gate/gate-record.md.
 # Refreshed 2026-12-25 for #1408 Slice 1 receipt: kernel rebuilt in CI run 51764222851 from c4e688f371b48d9e9a176e09efd6f13400c408ec; fixture browser artifacts regenerated. Historical evidence is not revalidated.
-42158117928e3293db54245efbb905e9b87b2dbaa35b4322576741e1c1de9ab4  conformance/browser/fixture-app/dist/browser/app.qpack
-316aa0e965ccfc7b05b0696edb8a482697168e9555ff6d81b93e29c3dd3eea1c  conformance/browser/fixture-app/dist/browser/kernel.wasm
-4e8759b51bfc80e3b0cfd1f1be59f3bf3d1a3aa617e7561194b8b35e459b7282  conformance/browser/fixture-app/dist/browser/velqu-artifacts.json
+# Refreshed 2026-12-25 for #1408 Slice 1 sync-candidate wire rename: kernel rebuilt in CI run 51771374753 from 45eaa6b21711baca1c3eb77f2a64b92984a473a5; fixture browser artifacts regenerated. Historical evidence is not revalidated.
+60d5baadf9aeafac388171758413e0fdfa6c7439904f18406d26b573a0deb126  conformance/browser/fixture-app/dist/browser/app.qpack
+e2665f58aa77a4657fedca2aa1e9507107667f0f76a11b251a489f425d3faf58  conformance/browser/fixture-app/dist/browser/kernel.wasm
+474c5a80162bd4bddaf95bf6b0e4f867733dca361087b1d4ec3a7596e6a20053  conformance/browser/fixture-app/dist/browser/velqu-artifacts.json
 bf64f0a51ac6557459aa7f516b5bdda7425c3a625cf3f0a1df0f917823590dce  docs/beta/BROWSER_WASM.md
 74b892ecbe0e32644155ac9b0885e357cfa480b126d6264225fb86bd270f0390  docs/specs/browser-support-matrix.md
-5996d86bfcbe0fbc2540669b257f9f3356c35c95dea596dd355f23b47ee21464  packages/browser-runtime/kernel/kernel.json
-316aa0e965ccfc7b05b0696edb8a482697168e9555ff6d81b93e29c3dd3eea1c  packages/browser-runtime/kernel/q_browser_kernel_bg.wasm
+26298f1721937eb1202f80ffed2f18660a82b738b93620167cd9fbd6c365b3e6  packages/browser-runtime/kernel/kernel.json
+e2665f58aa77a4657fedca2aa1e9507107667f0f76a11b251a489f425d3faf58  packages/browser-runtime/kernel/q_browser_kernel_bg.wasm
 8434c8575f330c8ae666cf7a57afef5c49fd3d02d8f5f3216c0b7eb9d302e5de  packages/browser-runtime/kernel/q_browser_kernel.nodejs-glue.js

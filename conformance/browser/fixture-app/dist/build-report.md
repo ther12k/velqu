@@ -21,7 +21,7 @@
 
 ## Artifacts
 
-- app.qpack: 19388 B
+- app.qpack: 19397 B
 - route-manifest.json: 3511 B
 - schema-manifest.json: 2968 B
 - capability-manifest.json: 722 B
