@@ -8,7 +8,7 @@ emits a zero-import module: static `Map` dispatch on `"METHOD /path"`,
 validators inlined from Schema IR, no middleware chain, no per-request
 context object. Two example routes (`GET /health`, `POST /echo` with
 body+response validation) live in `bench.ts`; behavior tests in
-`packages/compiler/src/cf-worker.test.ts` (8 tests). **Nothing deploys**:
+`packages/compiler/src/cf-worker.test.ts` (9 tests). **Nothing deploys**:
 no wrangler config, no Cloudflare account touched, GA HOLD. Productizing
 this target is a material design change (production is Rust + QuickJS per
 AGENTS.md) and needs an ADR first.
