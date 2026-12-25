@@ -14,10 +14,12 @@
  *   verifies the digest before returning;
  * - `assertSeeded()` fails closed on any drift (mutated, added, or
  *   deleted rows, or a database seeded from a different seed/count);
- * - opening an existing non-empty database never silently reseeds:
- *   the constructor asserts the seeded digest and throws on drift, so
- *   a benchmark repetition can never start against drifted state by
- *   accident. Call `reset()` explicitly to restore.
+ * - opening an existing database never silently reseeds: a persisted
+ *   seed marker distinguishes first initialization from existing state,
+ *   so even a database whose rows were all deleted externally fails
+ *   closed on reopen instead of looking fresh. The constructor asserts
+ *   the seeded digest and throws on drift; delete the file to
+ *   reinitialize from scratch.
  */
 
 import { Database } from "bun:sqlite";
@@ -36,14 +38,32 @@ export class SqliteSeededStore {
     this.expectedDigest = seedDigest(generateSeedRows(seed, count));
     this.db = new Database(path);
     try {
-      this.db.run(
-        "CREATE TABLE IF NOT EXISTS dbwait_kv (id TEXT PRIMARY KEY, payload TEXT NOT NULL)",
+      const tables = new Set(
+        (this.db
+          .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('dbwait_kv', 'dbwait_meta')")
+          .all() as { name: string }[]).map((r) => r.name),
       );
-      const row = this.db.query("SELECT COUNT(*) AS n FROM dbwait_kv").get() as { n: number };
-      if (row.n === 0) {
+      if (tables.size === 0) {
+        // First initialization only: no prior state exists to drift from.
+        this.db.run("CREATE TABLE dbwait_kv (id TEXT PRIMARY KEY, payload TEXT NOT NULL)");
+        this.db.run(
+          "CREATE TABLE dbwait_meta (seed INTEGER NOT NULL, count INTEGER NOT NULL, digest TEXT NOT NULL)",
+        );
+        this.db.run("INSERT INTO dbwait_meta (seed, count, digest) VALUES (?, ?, ?)", [
+          seed,
+          count,
+          this.expectedDigest,
+        ]);
         this.reset();
       } else {
-        // Existing state: fail closed on drift instead of reseeding.
+        // Existing state (including all rows deleted): fail closed.
+        if (!tables.has("dbwait_meta") || !tables.has("dbwait_kv"))
+          throw new Error("db-wait: existing database is missing its seed marker; refusing to reseed");
+        const meta = this.db.query("SELECT seed, count, digest FROM dbwait_meta").get() as
+          | { seed: number; count: number; digest: string }
+          | null;
+        if (!meta || meta.seed !== seed || meta.count !== count || meta.digest !== this.expectedDigest)
+          throw new Error("db-wait: state drifted from seeded digest; reset required before measuring");
         this.assertSeeded();
       }
     } catch (err) {

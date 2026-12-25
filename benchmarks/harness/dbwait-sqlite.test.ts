@@ -74,6 +74,16 @@ describe("db-wait sqlite adapter", () => {
     expect(() => new SqliteSeededStore(path, 1, 6)).toThrow(/drifted/);
   });
 
+
+  test("all rows deleted externally: reopen fails closed, never silently reseeds", () => {
+    const path = tempDb();
+    const first = new SqliteSeededStore(path, 5, 5);
+    for (let i = 1; i <= 5; i++) first.delete(`row_${i}`);
+    first.close();
+    expect(() => new SqliteSeededStore(path, 5, 5)).toThrow(/drifted/);
+    expect(() => new SqliteSeededStore(path, 6, 5)).toThrow(/drifted/);
+  });
+
   test("invalid seed/count rejected before touching storage", () => {
     expect(() => new SqliteSeededStore(tempDb(), 1.5, 5)).toThrow(/seed must be an integer/);
     expect(() => new SqliteSeededStore(tempDb(), 1, 0)).toThrow(/count must be a positive integer/);
