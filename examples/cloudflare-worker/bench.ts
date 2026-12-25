@@ -7,7 +7,7 @@
  * Local Bun numbers are NOT Cloudflare CPU; see README.
  */
 import { emitCloudflareWorker, emitValidator, type CfRoute } from "../../packages/compiler/src/cf-worker";
-import { runPairedBench } from "../../benchmarks/harness/paired-bench";
+import { assertBenchHttpOutcome, runBenchPreflight, runPairedBench } from "../../benchmarks/harness/paired-bench";
 
 export const bodySchema = { kind: "object", properties: {
   name: { kind: "string", minLength: 1, maxLength: 64 },
@@ -25,9 +25,20 @@ export const routes: CfRoute[] = [
 
 const payload = JSON.stringify({ name: "rizky", age: 30, tags: ["a", "b"], role: "admin" });
 const invalid = JSON.stringify({ name: "", age: 999 });
+/** Exact expected outcomes: preflight and every measured request must
+ * match these, or the run fails closed with no receipt (Dot R1 P2). */
+const expectedOk = { status: 200, body: JSON.stringify({ greeting: "hi rizky", age: 30 }) };
+const expectedInvalid = {
+  status: 422,
+  body: JSON.stringify({ error: "validation_failed", detail: "$.name: minLength 1" }),
+};
 const mkReq = (body: string) => new Request("http://x/echo", { method: "POST", body, headers: { "content-type": "application/json" } });
 
 type FetchFn = (r: Request) => Promise<Response>;
+const outcomeOf = async (fetchFn: FetchFn, body: string) => {
+  const res = await fetchFn(mkReq(body));
+  return { status: res.status, body: await res.text() };
+};
 /**
  * Paired measurement via benchmarks/harness/paired-bench: alternating
  * AB/BA rounds so drift/noise hits both arms (Dot R1 P2-3), warmup
@@ -48,15 +59,22 @@ async function benchPair(a: FetchFn, b: FetchFn | null, rounds = 7, per = 2000) 
     measure: async (label) => {
       const t0 = performance.now();
       const res = await arms[label]!(mkReq(payload));
-      await res.text();
-      return (performance.now() - t0) * 1000;
+      const text = await res.text();
+      const elapsedUs = (performance.now() - t0) * 1000;
+      // After the clock stops: status+body must be the expected success
+      // outcome, else throw and invalidate the whole run (warmup too) —
+      // a fast 422/500 is never counted as a successful sample.
+      assertBenchHttpOutcome(label, { status: res.status, body: text }, expectedOk);
+      return elapsedUs;
     },
   });
   const wrap = (label: string) => ({
     label,
     n: result.samplesUs[label]!.length,
     ...result.summary[label],
-    rawSamplesUs: result.samplesUs[label]!.map((x) => +x.toFixed(2)),
+    // Exact doubles, unrounded: the summary must recompute from the
+    // emitted raw samples bit-for-bit (Dot R1 P3).
+    rawSamplesUs: [...result.samplesUs[label]!],
   });
   return {
     a: wrap("generated"),
@@ -78,15 +96,26 @@ async function readBodyCapped(req: Request, max = 65536): Promise<string | null>
 const src = emitCloudflareWorker(routes);
 const gen = (await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"))).default;
 const out: Record<string, unknown> = {};
-const genOk = await gen.fetch(mkReq(payload));
-out.generatedOk = { status: genOk.status, body: await genOk.json() };
-const genInvalid = await gen.fetch(mkReq(invalid));
-out.generatedInvalid = { status: genInvalid.status, body: await genInvalid.json() };
+const [genOk, genInvalid] = await runBenchPreflight([
+  { label: "generated valid payload", expected: expectedOk, run: () => outcomeOf((r) => gen.fetch(r), payload) },
+  { label: "generated invalid payload", expected: expectedInvalid, run: () => outcomeOf((r) => gen.fetch(r), invalid) },
+]);
+out.generatedOk = { status: genOk!.status, body: JSON.parse(genOk!.body) };
+out.generatedInvalid = { status: genInvalid!.status, body: JSON.parse(genInvalid!.body) };
 
 let honoFetch: FetchFn | null = null;
+let HonoCtor: any = null;
 try {
   // @ts-expect-error optional scratch dependency, not in repo
-  const { Hono } = await import("hono");
+  HonoCtor = (await import("hono")).Hono;
+} catch (e) {
+  out.hono = `not installed: ${e instanceof Error ? e.message : String(e)}`;
+}
+// Only a missing optional dependency degrades to single-arm. Once Hono
+// is present, preflight/bundle failures throw: a wrong Hono outcome must
+// fail the run closed, never silently drop the arm and emit a receipt.
+if (HonoCtor) {
+  const Hono = HonoCtor;
   const validate = new Function(`${emitValidator(bodySchema as never, "validateBody")}; return validateBody;`)() as (v: unknown, p: string) => string | null;
   const validateRes = new Function(`${emitValidator(responseSchema as never, "validateResponse")}; return validateResponse;`)() as (v: unknown, p: string) => string | null;
   const app = new Hono();
@@ -105,10 +134,12 @@ try {
     return c.json(outBody);
   });
   honoFetch = (r) => app.fetch(r);
-  const honoOk = await app.fetch(mkReq(payload));
-  out.honoOk = { status: honoOk.status, body: await honoOk.json() };
-  const honoInvalid = await app.fetch(mkReq(invalid));
-  out.honoInvalid = { status: honoInvalid.status, body: await honoInvalid.json() };
+  const [honoOk, honoInvalid] = await runBenchPreflight([
+    { label: "hono valid payload", expected: expectedOk, run: () => outcomeOf((r) => app.fetch(r), payload) },
+    { label: "hono invalid payload", expected: expectedInvalid, run: () => outcomeOf((r) => app.fetch(r), invalid) },
+  ]);
+  out.honoOk = { status: honoOk!.status, body: JSON.parse(honoOk!.body) };
+  out.honoInvalid = { status: honoInvalid!.status, body: JSON.parse(honoInvalid!.body) };
   out.validationParity = JSON.stringify(out.generatedInvalid) === JSON.stringify(out.honoInvalid)
     && JSON.stringify(out.generatedOk) === JSON.stringify(out.honoOk);
   // Bundle sizes: BOTH entries minified, both incl. validators + byte cap.
@@ -125,8 +156,6 @@ try {
   };
   await Bun.file(genEntry).delete?.().catch(() => {});
   await Bun.file(honoEntry).delete?.().catch(() => {});
-} catch (e) {
-  out.hono = `not installed / failed: ${e instanceof Error ? e.message : String(e)}`;
 }
 const pair = await benchPair((r) => gen.fetch(r), honoFetch);
 out.generated = pair.a;

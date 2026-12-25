@@ -48,6 +48,53 @@ export interface PairedBenchResult {
   };
 }
 
+export interface BenchHttpOutcome {
+  status: number;
+  body: string;
+}
+
+/**
+ * Fail-closed outcome gate for HTTP bench arms: a sample may only be
+ * counted (warm-stats calls every counted sample a successful request)
+ * when its status AND body match the expected outcome exactly. A fast
+ * 422/500 on a valid payload, or two arms agreeing on the same wrong
+ * answer, must invalidate the run instead of producing a comparable-
+ * looking p95. Throws on mismatch; callers let it propagate so no
+ * summary/receipt is emitted for a failed run.
+ */
+export function assertBenchHttpOutcome(
+  label: string,
+  actual: BenchHttpOutcome,
+  expected: BenchHttpOutcome,
+): BenchHttpOutcome {
+  if (actual.status !== expected.status || actual.body !== expected.body) {
+    const got = actual.body.length > 200 ? `${actual.body.slice(0, 200)}...` : actual.body;
+    throw new Error(
+      `paired bench outcome mismatch for ${label}: expected ${expected.status} ${expected.body}, got ${actual.status} ${got}`,
+    );
+  }
+  return actual;
+}
+
+/**
+ * Run each required preflight check in order against its expected
+ * outcome (not merely arm-vs-arm parity: both arms wrong the same way
+ * still fails). First mismatch throws before any sampling starts.
+ */
+export async function runBenchPreflight(
+  checks: readonly {
+    label: string;
+    expected: BenchHttpOutcome;
+    run: () => Promise<BenchHttpOutcome>;
+  }[],
+): Promise<BenchHttpOutcome[]> {
+  const outcomes: BenchHttpOutcome[] = [];
+  for (const check of checks) {
+    outcomes.push(assertBenchHttpOutcome(check.label, await check.run(), check.expected));
+  }
+  return outcomes;
+}
+
 function validateLabels(labels: PairedBenchLabels): string[] {
   if (labels.length < 1 || labels.length > 2) {
     throw new Error("paired bench needs one or two arm labels");

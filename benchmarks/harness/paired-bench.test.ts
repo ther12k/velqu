@@ -5,7 +5,13 @@
  * measured run's methodology is reproducible from its output alone.
  */
 import { describe, expect, test } from "bun:test";
-import { pairedBenchSchedule, runPairedBench } from "./paired-bench";
+import {
+  assertBenchHttpOutcome,
+  pairedBenchSchedule,
+  runBenchPreflight,
+  runPairedBench,
+} from "./paired-bench";
+import { summarizeWarmLatencies } from "./warm-stats";
 
 describe("paired bench schedule", () => {
   test("alternates AB/BA deterministically", () => {
@@ -116,6 +122,19 @@ describe("runPairedBench", () => {
     expect(measured).toBe(0);
   });
 
+  test("raw samples are exact doubles the summary recomputes from", async () => {
+    const exact = [10.123456789, 20.987654321, 30.555555555];
+    const result = await runPairedBench({
+      labels: ["a"],
+      warmupPerArm: 0,
+      rounds: 1,
+      perRound: 3,
+      measure: async (_label, ctx) => exact[ctx.index]!,
+    });
+    expect(result.samplesUs.a).toEqual(exact);
+    expect(summarizeWarmLatencies([...result.samplesUs.a!])).toEqual(result.summary.a!);
+  });
+
   test("rejects non-finite or negative latencies, warmup included", async () => {
     await expect(
       runPairedBench({
@@ -135,5 +154,90 @@ describe("runPairedBench", () => {
         measure: async () => -1,
       }),
     ).rejects.toThrow("non-finite or negative");
+  });
+});
+
+describe("fail-closed HTTP outcome gate (Dot R1 P2)", () => {
+  const ok = { status: 200, body: '{"greeting":"hi rizky","age":30}' };
+  const invalid = {
+    status: 422,
+    body: '{"error":"validation_failed","detail":"$.name: minLength 1"}',
+  };
+
+  test("preflight passes exact expected valid and invalid outcomes", async () => {
+    const outcomes = await runBenchPreflight([
+      { label: "generated valid payload", expected: ok, run: async () => ok },
+      { label: "generated invalid payload", expected: invalid, run: async () => invalid },
+    ]);
+    expect(outcomes).toEqual([ok, invalid]);
+  });
+
+  test("preflight rejects a fast 422 on the valid payload before sampling", async () => {
+    await expect(
+      runBenchPreflight([
+        { label: "generated valid payload", expected: ok, run: async () => invalid },
+      ]),
+    ).rejects.toThrow("outcome mismatch for generated valid payload: expected 200");
+  });
+
+  test("preflight rejects both arms wrong the same way (500), first check wins", async () => {
+    let ran = 0;
+    const boom = async () => {
+      ran++;
+      return { status: 500, body: '{"error":"internal"}' };
+    };
+    await expect(
+      runBenchPreflight([
+        { label: "generated valid payload", expected: ok, run: boom },
+        { label: "hono valid payload", expected: ok, run: boom },
+      ]),
+    ).rejects.toThrow("got 500");
+    expect(ran).toBe(1);
+  });
+
+  test("preflight rejects right status with the wrong body", async () => {
+    await expect(
+      runBenchPreflight([
+        {
+          label: "hono valid payload",
+          expected: ok,
+          run: async () => ({ status: 200, body: '{"greeting":"hi nobody","age":30}' }),
+        },
+      ]),
+    ).rejects.toThrow("outcome mismatch for hono valid payload");
+  });
+
+  test("a measured 500 invalidates the run instead of counting as success", async () => {
+    const outcomes = [ok, { status: 500, body: '{"error":"internal"}' }];
+    await expect(
+      runPairedBench({
+        labels: ["generated"],
+        warmupPerArm: 0,
+        rounds: 1,
+        perRound: 2,
+        measure: async (label, ctx) => {
+          assertBenchHttpOutcome(label, outcomes[ctx.index]!, ok);
+          return 5; // fast, but the second sample never reaches counting
+        },
+      }),
+    ).rejects.toThrow("outcome mismatch for generated: expected 200");
+  });
+
+  test("a warmup 422 fails before any sample is measured", async () => {
+    let measured = 0;
+    await expect(
+      runPairedBench({
+        labels: ["generated"],
+        warmupPerArm: 1,
+        rounds: 1,
+        perRound: 1,
+        measure: async (label) => {
+          measured++;
+          assertBenchHttpOutcome(label, invalid, ok);
+          return 5;
+        },
+      }),
+    ).rejects.toThrow("got 422");
+    expect(measured).toBe(1);
   });
 });
