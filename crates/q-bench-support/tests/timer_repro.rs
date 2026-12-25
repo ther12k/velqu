@@ -58,6 +58,7 @@ __velquRegister("promise.int", promise_int);
         response_strategy: ResponseStrategy::Js,
         raw_response: false,
         context_plan: q_engine::ContextPlan::RequestBacked,
+        sync_completion_receipt: None,
         deadline: Instant::now() + Duration::from_millis(1000),
     };
     let (tx, rx) = tokio::sync::oneshot::channel();

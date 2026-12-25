@@ -3101,6 +3101,12 @@ async fn pipeline(state: &ServeState, req: NativeRequest) -> (HandlerResult, Str
                 // request-time derivation). Debug parity with the runtime
                 // slot decision — divergence is a contract violation.
                 context_plan: state.context_plans[route_index],
+                // #1408 Slice 1: inert receipt carriage from the verified
+                // route plan; the worker ignores it for completion.
+                sync_completion_receipt: route
+                    .plan
+                    .as_ref()
+                    .and_then(|plan| plan.sync_completion_receipt),
                 deadline: request_deadline,
             };
 
@@ -4169,6 +4175,7 @@ mod dispatch_gate_tests {
             response_strategy: q_engine::ResponseStrategy::Js,
             raw_response: false,
             context_plan: q_engine::ContextPlan::RequestBacked,
+            sync_completion_receipt: None,
             deadline: Instant::now() + Duration::from_secs(30),
         }
     }

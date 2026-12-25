@@ -102,6 +102,22 @@ impl Default for ContextPlan {
     }
 }
 
+/// #1408 Slice 1: inert sync-completion receipt. The compiler emits it
+/// only when an async-authored handler body is statically proven
+/// synchronous (no await/yield on any path, provably non-thenable
+/// result, no policy on the route). It is METADATA ONLY: the engine
+/// must complete invocations identically whether the receipt is present
+/// or absent — an async handler still returns a Promise, so watch +
+/// drain + scan still run. It exists to size the eligible population
+/// for a future Slice 2 decision, which remains HOLD pending owner
+/// risk/benefit acceptance. Closed vocabulary: unknown values fail
+/// pack verification closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncCompletionReceipt {
+    ProvenSyncV1,
+}
+
 /// No request-store entry is created for policy-free, field-free routes.
 /// Bridge access with this slot fails closed and settlement is a no-op.
 pub const NO_REQUEST_SLOT: usize = usize::MAX;

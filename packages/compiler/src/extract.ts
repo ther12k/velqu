@@ -49,6 +49,14 @@ export interface RouteInfo {
   /** statically evaluable handler → native liveness (RUN-009) */
   liveness: { status: number; contentType: string; body: string } | null;
   capabilities: string[];
+  /**
+   * #1408 Slice 1 inert receipt: "proven-sync-v1" when the async-authored
+   * handler body is statically proven synchronous (fail-closed whitelist
+   * in proveSyncHandler) and the route has no policy. Metadata only —
+   * engine completion behavior is identical with or without it; Slice 2
+   * remains HOLD. Optional so hand-built RouteInfo stays valid.
+   */
+  syncProof?: SyncProof | null;
 }
 
 export interface PolicyInfo {
@@ -429,6 +437,218 @@ function literalValueDeep(node: ts.Node): unknown {
   return literalValue(node, "?");
 }
 
+
+// ---------------------------------------------------------------- #1408 Slice 1 sync proof
+
+/**
+ * #1408 Slice 1 (inert receipt ONLY): static proof that an async-authored
+ * handler body is provably synchronous — no await/yield on any path and a
+ * provably non-thenable result — so the eligible population for a future
+ * Slice 2 decision can be sized with real counts. The receipt changes NO
+ * engine behavior: watch+drain+scan, reply timing, and settlement are
+ * byte-identical whether it is present or absent (an async handler still
+ * returns a Promise; a flag cannot make it non-thenable — Dot P2 on the
+ * R1 plan). Slice 2 (de-async sync-twin) remains HOLD pending owner
+ * risk/benefit acceptance.
+ *
+ * Fail-closed whitelist grammar. Anything outside it is ineligible:
+ * calls/new/tagged templates (unknown effects, possible thenable return,
+ * getter/constructor side effects), nested functions/classes (closure
+ * escape), loops/try/switch (conservative v1), assignments/updates,
+ * eval/Function/Promise identifiers, `then` property access (thenable
+ * shape), dynamic import, regex literals (lastIndex state), spread /
+ * getter / setter / method / computed object members, and any ctx access
+ * outside the host-constructed plain-data fields params/query/headers/
+ * body (capabilities like ctx.native are never provable here). A route
+ * with a policy is ineligible: the policy contract is not proven under
+ * these rules, so handler-only proof must not size it as eligible.
+ */
+export type SyncProof = "proven-sync-v1";
+
+const SYNC_CTX_FIELDS = new Set(["params", "query", "headers", "body"]);
+
+function proveSyncHandler(
+  handleProp: ts.PropertyAssignment | ts.MethodDeclaration,
+): SyncProof | null {
+  const fn = ts.isPropertyAssignment(handleProp) ? handleProp.initializer : handleProp;
+  if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn) && !ts.isMethodDeclaration(fn)) {
+    return null; // identifier reference etc.: body not visible here
+  }
+  if (fn.asteriskToken) return null; // generator: yield semantics
+  const mods = ts.canHaveModifiers(fn) ? (ts.getModifiers(fn) ?? []) : [];
+  if (!mods.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return null;
+  if (mods.some((m) => m.kind !== ts.SyntaxKind.AsyncKeyword)) return null;
+  if (!fn.body) return null;
+  if (fn.parameters.length > 1) return null;
+
+  const env = new Set<string>();
+  let ctxName: string | null = null;
+  const param = fn.parameters[0];
+  if (param) {
+    if (param.dotDotDotToken || param.initializer) return null;
+    if (ts.isIdentifier(param.name)) {
+      ctxName = param.name.text;
+    } else if (ts.isObjectBindingPattern(param.name)) {
+      for (const el of param.name.elements) {
+        if (el.dotDotDotToken || el.initializer) return null;
+        const bound = el.propertyName
+          ? ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)
+            ? el.propertyName.text
+            : null
+          : ts.isIdentifier(el.name)
+            ? el.name.text
+            : null;
+        if (!bound || !SYNC_CTX_FIELDS.has(bound)) return null;
+        if (!ts.isIdentifier(el.name)) return null;
+        env.add(el.name.text);
+      }
+    } else {
+      return null;
+    }
+  }
+
+  const exprOk = (node: ts.Node, scope: ReadonlySet<string>): boolean => {
+    if (
+      ts.isStringLiteral(node) ||
+      ts.isNumericLiteral(node) ||
+      ts.isNoSubstitutionTemplateLiteral(node) ||
+      node.kind === ts.SyntaxKind.TrueKeyword ||
+      node.kind === ts.SyntaxKind.FalseKeyword ||
+      node.kind === ts.SyntaxKind.NullKeyword
+    ) {
+      return true;
+    }
+    if (ts.isTemplateExpression(node)) {
+      return node.templateSpans.every((s) => exprOk(s.expression, scope));
+    }
+    if (ts.isIdentifier(node)) return scope.has(node.text);
+    if (
+      ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isTypeAssertionExpression(node) ||
+      ts.isNonNullExpression(node) ||
+      ts.isSatisfiesExpression(node)
+    ) {
+      return exprOk(node.expression, scope);
+    }
+    if (ts.isObjectLiteralExpression(node)) {
+      return node.properties.every((p) => {
+        if (ts.isPropertyAssignment(p)) {
+          if (ts.isComputedPropertyName(p.name)) return false;
+          if (p.name.text === "then") return false; // thenable shape
+          return exprOk(p.initializer, scope);
+        }
+        if (ts.isShorthandPropertyAssignment(p)) {
+          return !p.objectAssignmentInitializer && scope.has(p.name.text);
+        }
+        return false; // spread / getter / setter / method
+      });
+    }
+    if (ts.isArrayLiteralExpression(node)) {
+      return node.elements.every((e) => exprOk(e, scope));
+    }
+    if (ts.isPropertyAccessExpression(node)) {
+      if (node.name.text === "then") return false;
+      if (ts.isIdentifier(node.expression) && node.expression.text === ctxName) {
+        return SYNC_CTX_FIELDS.has(node.name.text);
+      }
+      return exprOk(node.expression, scope);
+    }
+    if (ts.isElementAccessExpression(node)) {
+      if (!ts.isStringLiteral(node.argumentExpression)) return false;
+      if (node.argumentExpression.text === "then") return false;
+      if (ts.isIdentifier(node.expression) && node.expression.text === ctxName) return false;
+      return exprOk(node.expression, scope);
+    }
+    if (ts.isPrefixUnaryExpression(node)) {
+      const okOps: ts.SyntaxKind[] = [
+        ts.SyntaxKind.ExclamationToken,
+        ts.SyntaxKind.MinusToken,
+        ts.SyntaxKind.PlusToken,
+        ts.SyntaxKind.TildeToken,
+      ];
+      return okOps.includes(node.operator) && exprOk(node.operand, scope);
+    }
+    if (ts.isTypeOfExpression(node)) return exprOk(node.expression, scope);
+    if (ts.isBinaryExpression(node)) {
+      const okOps: ts.SyntaxKind[] = [
+        ts.SyntaxKind.PlusToken,
+        ts.SyntaxKind.MinusToken,
+        ts.SyntaxKind.AsteriskToken,
+        ts.SyntaxKind.SlashToken,
+        ts.SyntaxKind.PercentToken,
+        ts.SyntaxKind.AsteriskAsteriskToken,
+        ts.SyntaxKind.EqualsEqualsToken,
+        ts.SyntaxKind.ExclamationEqualsToken,
+        ts.SyntaxKind.EqualsEqualsEqualsToken,
+        ts.SyntaxKind.ExclamationEqualsEqualsToken,
+        ts.SyntaxKind.LessThanToken,
+        ts.SyntaxKind.LessThanEqualsToken,
+        ts.SyntaxKind.GreaterThanToken,
+        ts.SyntaxKind.GreaterThanEqualsToken,
+        ts.SyntaxKind.AmpersandAmpersandToken,
+        ts.SyntaxKind.BarBarToken,
+        ts.SyntaxKind.QuestionQuestionToken,
+        ts.SyntaxKind.AmpersandToken,
+        ts.SyntaxKind.BarToken,
+        ts.SyntaxKind.CaretToken,
+        ts.SyntaxKind.LessThanLessThanToken,
+        ts.SyntaxKind.GreaterThanGreaterThanToken,
+        ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
+      ];
+      return (
+        okOps.includes(node.operatorToken.kind) &&
+        exprOk(node.left, scope) &&
+        exprOk(node.right, scope)
+      );
+    }
+    if (ts.isConditionalExpression(node)) {
+      return (
+        exprOk(node.condition, scope) &&
+        exprOk(node.whenTrue, scope) &&
+        exprOk(node.whenFalse, scope)
+      );
+    }
+    return false;
+  };
+
+  const stmtOk = (node: ts.Node, scope: Set<string>): boolean => {
+    if (ts.isBlock(node)) {
+      const inner = new Set(scope);
+      return node.statements.every((s) => stmtOk(s, inner));
+    }
+    if (ts.isReturnStatement(node)) {
+      return node.expression ? exprOk(node.expression, scope) : true;
+    }
+    if (ts.isThrowStatement(node)) return exprOk(node.expression, scope);
+    if (ts.isExpressionStatement(node)) return exprOk(node.expression, scope);
+    if (ts.isEmptyStatement(node)) return true;
+    if (ts.isVariableStatement(node)) {
+      const flags = node.declarationList.flags;
+      if (!(flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) return false;
+      for (const decl of node.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) return false;
+        if (!exprOk(decl.initializer, scope)) return false;
+        scope.add(decl.name.text);
+      }
+      return true;
+    }
+    if (ts.isIfStatement(node)) {
+      return (
+        exprOk(node.expression, scope) &&
+        stmtOk(node.thenStatement, new Set(scope)) &&
+        (!node.elseStatement || stmtOk(node.elseStatement, new Set(scope)))
+      );
+    }
+    return false;
+  };
+
+  const ok = ts.isBlock(fn.body)
+    ? fn.body.statements.every((s) => stmtOk(s, env))
+    : exprOk(fn.body, env);
+  return ok ? "proven-sync-v1" : null;
+}
+
 // ---------------------------------------------------------------- capability detection
 
 function detectCapabilities(fnNode: ts.Node): string[] {
@@ -653,6 +873,11 @@ function routeFromCall(
   const handleNode = ts.isPropertyAssignment(handleProp) ? handleProp.initializer : handleProp;
   const capabilities = detectCapabilities(handleNode);
 
+  // #1408 Slice 1: inert sync-proof receipt. A policy route is never
+  // eligible (policy contract unproven); the receipt is metadata only
+  // and must not change completion behavior (Slice 2 HOLD).
+  const syncProof = policyProp ? null : proveSyncHandler(handleProp);
+
   const info: RouteInfo = {
     id,
     method,
@@ -668,6 +893,7 @@ function routeFromCall(
     responses,
     liveness,
     capabilities,
+    syncProof,
   };
   if (policyRef && policyRefs) policyRefs.set(info, policyRef);
   return info;

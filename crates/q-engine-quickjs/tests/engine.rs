@@ -39,6 +39,7 @@ fn spec(id: u64, handler: &str, allowed: &[u16], deadline_ms: u64) -> Invocation
         response_strategy: ResponseStrategy::Js,
         raw_response: false,
         context_plan: q_engine::ContextPlan::RequestBacked,
+        sync_completion_receipt: None,
         deadline: Instant::now() + Duration::from_millis(deadline_ms),
     }
 }
@@ -60,6 +61,13 @@ fn insert_request(engine: &QuickJsEngine, meta: q_engine::RequestMeta) -> q_brid
 const BUNDLE: &str = r#"
 function js_text(ctx) { return "plain"; }
 function js_json(ctx) { return { ok: true }; }
+async function async_json_receipt(ctx) {
+  Promise.resolve().then(() => {
+    globalThis.__receiptReaction = (globalThis.__receiptReaction || 0) + 1;
+  });
+  return { ok: true };
+}
+function check_receipt_reaction(ctx) { return { n: globalThis.__receiptReaction || 0 }; }
 function requestless(ctx) {
   return {
     hasParams: Object.prototype.hasOwnProperty.call(ctx, "params"),
@@ -404,6 +412,8 @@ async function promise_with_floating_busy(ctx) {
 }
 __velquRegister("js.text", js_text);
 __velquRegister("js.json", js_json);
+__velquRegister("async.json_receipt", async_json_receipt);
+__velquRegister("check.receipt_reaction", check_receipt_reaction);
 __velquRegister("requestless", requestless);
 __velquRegister("hello.get", hello);
 __velquRegister("hello.slotless", hello_slotless);
@@ -558,6 +568,8 @@ fn expected_table() -> BTreeMap<String, String> {
     [
         "js.text",
         "js.json",
+        "async.json_receipt",
+        "check.receipt_reaction",
         "requestless",
         "hello.get",
         "hello.slotless",
@@ -652,7 +664,7 @@ fn load_default(eng: &mut QuickJsEngine) -> Result<q_engine::LoadStats, String> 
 async fn load_verifies_handler_table_and_caches() {
     let mut eng = engine();
     let stats = load_default(&mut eng).expect("load");
-    assert_eq!(stats.handlers_registered, 76);
+    assert_eq!(stats.handlers_registered, 78);
     // a table mismatch must fail
     let mut bad = expected_table();
     bad.insert("extra.handler".into(), String::new());
@@ -860,6 +872,68 @@ async fn sync_fast_path_zero_plumbing_cost() {
     );
     assert_eq!(stats.engine_failures, 0);
     assert_eq!(stats.timeouts, 0);
+    eng.shutdown();
+}
+
+#[tokio::test]
+async fn sync_completion_receipt_is_inert_for_async_completion() {
+    // #1408 Slice 1: the receipt is metadata only. An async-authored
+    // handler still returns a Promise, so watch+drain+scan must run and
+    // the queued reaction must execute exactly as without the receipt —
+    // a flag must never skip completion work (Slice 2 HOLD).
+    let mut eng = engine();
+    load_default(&mut eng).unwrap();
+
+    for (id, receipt) in [
+        (1u64, None),
+        (2u64, Some(q_engine::SyncCompletionReceipt::ProvenSyncV1)),
+    ] {
+        let before = eng.stats();
+        let mut s = spec(id, "async.json_receipt", &[200], 1000);
+        s.sync_completion_receipt = receipt;
+        let out = run(&mut eng, s).await;
+        match out {
+            Outcome::Response {
+                status: 200,
+                body: BodyOut::JsonText(t),
+                ..
+            } => assert_eq!(t, "{\"ok\":true}"),
+            o => panic!("{o:?}"),
+        }
+        let after = eng.stats();
+        assert_eq!(
+            after.promise_watches - before.promise_watches,
+            1,
+            "receipt must not skip the promise watch"
+        );
+        assert!(
+            after.job_queue_drains > before.job_queue_drains,
+            "receipt must not skip the job drain"
+        );
+        assert!(
+            after.settlement_scans > before.settlement_scans,
+            "receipt must not skip the settlement scan"
+        );
+        // Queued reaction ran before the next invocation, both ways.
+        let check = run(&mut eng, spec(10 + id, "check.receipt_reaction", &[200], 1000)).await;
+        match check {
+            Outcome::Response {
+                body: BodyOut::JsonText(t),
+                ..
+            } => assert_eq!(t, format!("{{\"n\":{id}}}")),
+            o => panic!("{o:?}"),
+        }
+    }
+
+    // Even a (lying) receipt on a throwing handler changes nothing:
+    // same redacted problem outcome as without it.
+    let mut s = spec(3, "throw.redacted", &[200], 1000);
+    s.sync_completion_receipt = Some(q_engine::SyncCompletionReceipt::ProvenSyncV1);
+    let out = run(&mut eng, s).await;
+    assert!(
+        !matches!(out, Outcome::Response { status: 200, .. }),
+        "throw with receipt must keep the generic problem outcome, got {out:?}"
+    );
     eng.shutdown();
 }
 

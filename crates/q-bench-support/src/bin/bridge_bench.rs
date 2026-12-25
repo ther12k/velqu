@@ -451,6 +451,7 @@ fn run_case(
         response_strategy: case.strategy,
         raw_response: false,
         context_plan: q_engine::ContextPlan::RequestBacked,
+        sync_completion_receipt: None,
         deadline: Instant::now() + std::time::Duration::from_millis(1000),
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -497,6 +498,7 @@ fn run_case(
         response_strategy: case.strategy,
         raw_response: false,
         context_plan: q_engine::ContextPlan::RequestBacked,
+        sync_completion_receipt: None,
         deadline: Instant::now() + std::time::Duration::from_millis(1000),
     };
     let (tx, rx) = tokio::sync::oneshot::channel();

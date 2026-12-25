@@ -4333,6 +4333,7 @@ mod tests {
                 response_strategy: ResponseStrategy::Js,
                 raw_response: false,
                 context_plan: q_engine::ContextPlan::RequestBacked,
+                sync_completion_receipt: None,
                 deadline: Instant::now() + Duration::from_secs(30),
             };
             tx.send(WorkerMsg::Invoke(Box::new(InvokeJob {

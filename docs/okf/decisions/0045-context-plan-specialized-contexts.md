@@ -86,3 +86,20 @@ in-worker H-style decomposition + SYNC-handler completion.
 - No pack format, OpenAPI, contract, or public API change.
 - Handoff decomposition (H1/H2/H3) remains the NEXT measurement packet; no
   transport change in this ADR.
+
+## Amendment 2026-12-25 — #1408 Slice 1 inert sync-proof receipt
+
+Slice 1 of the sync-completion direction ships as **inert proof/receipt
+only** (Dot+Gemini plan gate 100/100, master `19e93aa9`): the compiler
+statically proves an async-authored handler body synchronous under a
+fail-closed whitelist (no await/yield on any path, provably non-thenable
+result, no calls/nested functions/ctx capability access, policy-free
+route) and emits an additive `syncCompletionReceipt: "proven-sync-v1"`
+on the route plan, carried to `InvocationSpec`. Engine behavior is
+identical present or absent — watch+drain+scan still run because an
+async handler still returns a Promise; the receipt only sizes the
+eligible population. Absent receipt keeps plan JSON byte-identical;
+binary plans carry it as flags bit 16 (older decoders ignore it).
+Pack verify rejects a receipt on a policy route and unknown receipt
+vocabulary. **Slice 2 (de-async sync-twin) remains HOLD** pending owner
+risk/benefit acceptance; no perf saving is claimed for Slice 1.
