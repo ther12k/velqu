@@ -93,6 +93,15 @@ jobs:
           VELQU_PG_LIVE_TEST: "1"
         run: cargo test -p q-capability-postgres --test live -- --nocapture
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.0"
+
+      - name: DB-wait Postgres adapter tests (live network)
+        env:
+          VELQU_DBWAIT_PG_URL: postgres://velqu_bench:velqu_bench@127.0.0.1:5433/velqu_bench
+        run: bun test benchmarks/harness/dbwait-postgres.test.ts
+
       - name: Stop benchmark Postgres
         if: always()
         run: cd benchmarks/real-world && docker compose down -v
