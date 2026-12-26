@@ -1,9 +1,9 @@
 {
   "format": "velqu-cold-start-v2",
-  "runId": "cold-1796250436608",
+  "runId": "cold-1797166254399",
   "samplesPer": 60,
   "expectedRowsPerCell": 60,
-  "generatedAt": "2026-12-02T22:27:52.155Z",
+  "generatedAt": "2026-12-13T12:51:26.779Z",
   "environment": {
     "bun": "1.4.0",
     "kernel": "Linux version 6.18.60-instabox (instabox@instabox) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #1 SMP PREEMPT_DYNAMIC 2026-10-30 00:00:00 UTC",
@@ -16,779 +16,779 @@
       "routeId": "health.live",
       "total": {
         "n": 60,
-        "mean": 3.326,
-        "stdev": 0.228,
-        "p50": 3.363,
-        "p95": 3.696,
-        "p99": 3.766
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 3.115,
-        "stdev": 0.199,
-        "p50": 3.148,
-        "p95": 3.42,
-        "p99": 3.448
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.211,
-        "stdev": 0.045,
-        "p50": 0.203,
-        "p95": 0.283,
-        "p99": 0.33
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 9125,
-        "stdev": 107.338,
-        "p50": 9100,
-        "p95": 9320,
-        "p99": 9360
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "velqu",
-      "class": "C1",
-      "routeId": "js.text",
-      "total": {
-        "n": 60,
-        "mean": 3.376,
-        "stdev": 0.295,
-        "p50": 3.351,
-        "p95": 3.736,
-        "p99": 3.963
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 3.119,
-        "stdev": 0.268,
-        "p50": 3.102,
-        "p95": 3.432,
-        "p99": 3.632
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.257,
-        "stdev": 0.047,
-        "p50": 0.259,
-        "p95": 0.331,
-        "p99": 0.346
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 9123.8,
-        "stdev": 109.606,
-        "p50": 9108,
-        "p95": 9312,
-        "p99": 9344
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "velqu",
-      "class": "C2",
-      "routeId": "js.json",
-      "total": {
-        "n": 60,
-        "mean": 3.516,
-        "stdev": 0.446,
-        "p50": 3.48,
-        "p95": 3.905,
-        "p99": 4.391
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 3.158,
-        "stdev": 0.196,
-        "p50": 3.169,
-        "p95": 3.467,
-        "p99": 3.485
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.358,
-        "stdev": 0.434,
-        "p50": 0.278,
-        "p95": 0.615,
-        "p99": 1.088
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 9124.067,
-        "stdev": 105.685,
-        "p50": 9120,
-        "p95": 9304,
-        "p99": 9340
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "velqu",
-      "class": "C3",
-      "routeId": "hello.get",
-      "total": {
-        "n": 60,
-        "mean": 3.406,
-        "stdev": 0.252,
-        "p50": 3.42,
-        "p95": 3.795,
-        "p99": 3.822
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 3.123,
-        "stdev": 0.216,
-        "p50": 3.138,
-        "p95": 3.469,
-        "p99": 3.517
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.283,
-        "stdev": 0.08,
-        "p50": 0.281,
-        "p95": 0.377,
-        "p99": 0.398
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 9140.133,
-        "stdev": 107.426,
-        "p50": 9136,
-        "p95": 9348,
-        "p99": 9380
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "velqu",
-      "class": "C3b",
-      "routeId": "users.create",
-      "total": {
-        "n": 60,
-        "mean": 3.454,
-        "stdev": 0.24,
-        "p50": 3.452,
-        "p95": 3.807,
-        "p99": 3.935
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 3.128,
-        "stdev": 0.195,
-        "p50": 3.146,
-        "p95": 3.451,
-        "p99": 3.556
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.325,
-        "stdev": 0.063,
-        "p50": 0.317,
-        "p95": 0.419,
-        "p99": 0.46
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 9148,
-        "stdev": 118.785,
-        "p50": 9120,
-        "p95": 9368,
-        "p99": 9376
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "velqu",
-      "class": "C4",
-      "routeId": "users.get",
-      "total": {
-        "n": 60,
-        "mean": 3.742,
-        "stdev": 0.451,
-        "p50": 3.68,
-        "p95": 4.228,
-        "p99": 4.749
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 3.167,
-        "stdev": 0.251,
-        "p50": 3.128,
-        "p95": 3.485,
-        "p99": 3.681
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.575,
-        "stdev": 0.402,
-        "p50": 0.516,
-        "p95": 0.673,
-        "p99": 0.737
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 9666.467,
-        "stdev": 80.737,
-        "p50": 9668,
-        "p95": 9800,
-        "p99": 9808
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "velqu",
-      "class": "C5",
-      "routeId": "async.timer",
-      "total": {
-        "n": 60,
-        "mean": 14.57,
-        "stdev": 0.412,
-        "p50": 14.564,
-        "p95": 15.086,
-        "p99": 15.176
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 3.125,
-        "stdev": 0.203,
-        "p50": 3.134,
-        "p95": 3.516,
-        "p99": 3.539
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 11.445,
-        "stdev": 0.314,
-        "p50": 11.423,
-        "p95": 11.547,
-        "p99": 11.654
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 9148.8,
-        "stdev": 125.13,
-        "p50": 9152,
-        "p95": 9344,
-        "p99": 9380
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-rust",
-      "class": "C0",
-      "routeId": "health.live",
-      "total": {
-        "n": 60,
-        "mean": 0.928,
-        "stdev": 0.172,
-        "p50": 0.9,
-        "p95": 1.187,
-        "p99": 1.244
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 0.742,
-        "stdev": 0.146,
-        "p50": 0.715,
-        "p95": 0.972,
-        "p99": 1.019
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.186,
-        "stdev": 0.04,
-        "p50": 0.182,
-        "p95": 0.244,
-        "p99": 0.291
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 3342.2,
-        "stdev": 57.889,
-        "p50": 3356,
-        "p95": 3416,
-        "p99": 3424
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-rust",
-      "class": "C1",
-      "routeId": "js.text",
-      "total": {
-        "n": 60,
-        "mean": 0.922,
-        "stdev": 0.15,
-        "p50": 0.916,
-        "p95": 1.148,
-        "p99": 1.177
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 0.736,
-        "stdev": 0.116,
-        "p50": 0.719,
-        "p95": 0.935,
-        "p99": 0.953
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.187,
-        "stdev": 0.054,
-        "p50": 0.177,
-        "p95": 0.257,
-        "p99": 0.371
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 3339.8,
-        "stdev": 52.467,
-        "p50": 3340,
-        "p95": 3408,
-        "p99": 3424
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-rust",
-      "class": "C2",
-      "routeId": "js.json",
-      "total": {
-        "n": 60,
-        "mean": 0.969,
-        "stdev": 0.193,
-        "p50": 0.956,
-        "p95": 1.294,
-        "p99": 1.361
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 0.762,
-        "stdev": 0.15,
-        "p50": 0.738,
-        "p95": 1.034,
-        "p99": 1.106
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.207,
-        "stdev": 0.074,
-        "p50": 0.201,
-        "p95": 0.279,
-        "p99": 0.338
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 3337.4,
-        "stdev": 58.437,
-        "p50": 3336,
-        "p95": 3424,
-        "p99": 3432
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-rust",
-      "class": "C3",
-      "routeId": "hello.get",
-      "total": {
-        "n": 60,
-        "mean": 0.935,
-        "stdev": 0.152,
-        "p50": 0.923,
-        "p95": 1.215,
-        "p99": 1.228
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 0.73,
-        "stdev": 0.121,
-        "p50": 0.718,
-        "p95": 0.958,
-        "p99": 1.013
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.205,
-        "stdev": 0.056,
-        "p50": 0.19,
-        "p95": 0.309,
-        "p99": 0.319
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 3339.733,
-        "stdev": 57.35,
-        "p50": 3336,
-        "p95": 3440,
-        "p99": 3444
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-rust",
-      "class": "C3b",
-      "routeId": "users.create",
-      "total": {
-        "n": 60,
-        "mean": 1.004,
-        "stdev": 0.177,
-        "p50": 0.984,
-        "p95": 1.345,
-        "p99": 1.378
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 0.765,
-        "stdev": 0.142,
-        "p50": 0.753,
-        "p95": 0.99,
-        "p99": 1.075
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.239,
-        "stdev": 0.098,
-        "p50": 0.226,
-        "p95": 0.32,
-        "p99": 0.367
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 3328.733,
-        "stdev": 53.574,
-        "p50": 3332,
-        "p95": 3416,
-        "p99": 3420
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-rust",
-      "class": "C4",
-      "routeId": "users.get",
-      "total": {
-        "n": 60,
-        "mean": 0.987,
-        "stdev": 0.297,
-        "p50": 0.943,
-        "p95": 1.224,
-        "p99": 1.241
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 0.759,
-        "stdev": 0.133,
-        "p50": 0.747,
-        "p95": 0.999,
-        "p99": 1.005
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 0.228,
-        "stdev": 0.229,
-        "p50": 0.197,
-        "p95": 0.286,
-        "p99": 0.298
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 3334.067,
-        "stdev": 56.787,
-        "p50": 3336,
-        "p95": 3412,
-        "p99": 3416
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-rust",
-      "class": "C5",
-      "routeId": "async.timer",
-      "total": {
-        "n": 60,
-        "mean": 12.153,
-        "stdev": 0.305,
-        "p50": 12.095,
-        "p95": 12.597,
-        "p99": 12.886
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 0.802,
-        "stdev": 0.176,
-        "p50": 0.784,
-        "p95": 1.038,
-        "p99": 1.151
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 11.352,
-        "stdev": 0.22,
-        "p50": 11.31,
-        "p95": 11.481,
-        "p99": 12.073
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 3344.6,
-        "stdev": 55.242,
-        "p50": 3352,
-        "p95": 3432,
-        "p99": 3452
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-bun",
-      "class": "C0",
-      "routeId": "health.live",
-      "total": {
-        "n": 60,
-        "mean": 4.364,
-        "stdev": 0.457,
-        "p50": 4.304,
-        "p95": 5.179,
-        "p99": 5.381
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 2.839,
-        "stdev": 0.329,
-        "p50": 2.845,
-        "p95": 3.377,
-        "p99": 3.503
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 1.525,
-        "stdev": 0.228,
-        "p50": 1.508,
-        "p95": 1.802,
-        "p99": 1.902
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 19038.067,
-        "stdev": 134.985,
-        "p50": 19020,
-        "p95": 19308,
-        "p99": 19324
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-bun",
-      "class": "C1",
-      "routeId": "js.text",
-      "total": {
-        "n": 60,
-        "mean": 4.406,
-        "stdev": 0.553,
-        "p50": 4.335,
-        "p95": 5.391,
-        "p99": 5.504
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 2.9,
-        "stdev": 0.376,
-        "p50": 2.887,
-        "p95": 3.582,
-        "p99": 3.693
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 1.507,
-        "stdev": 0.241,
-        "p50": 1.494,
-        "p95": 1.81,
-        "p99": 2.084
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 18753.333,
-        "stdev": 120.068,
-        "p50": 18752,
-        "p95": 18956,
-        "p99": 19056
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-bun",
-      "class": "C2",
-      "routeId": "js.json",
-      "total": {
-        "n": 60,
-        "mean": 4.401,
-        "stdev": 0.472,
-        "p50": 4.407,
-        "p95": 5.186,
-        "p99": 5.231
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 2.885,
-        "stdev": 0.344,
-        "p50": 2.883,
-        "p95": 3.487,
-        "p99": 3.596
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 1.517,
-        "stdev": 0.177,
-        "p50": 1.489,
-        "p95": 1.881,
-        "p99": 1.961
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 19030.533,
-        "stdev": 103.591,
-        "p50": 19008,
-        "p95": 19188,
-        "p99": 19216
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-bun",
-      "class": "C3",
-      "routeId": "hello.get",
-      "total": {
-        "n": 60,
-        "mean": 4.453,
-        "stdev": 0.495,
-        "p50": 4.41,
-        "p95": 5.231,
-        "p99": 5.48
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 2.883,
-        "stdev": 0.346,
-        "p50": 2.843,
-        "p95": 3.485,
-        "p99": 3.636
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 1.57,
-        "stdev": 0.194,
-        "p50": 1.529,
-        "p95": 1.888,
-        "p99": 2.103
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 19553.8,
-        "stdev": 137.872,
-        "p50": 19532,
-        "p95": 19772,
-        "p99": 19812
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-bun",
-      "class": "C3b",
-      "routeId": "users.create",
-      "total": {
-        "n": 60,
-        "mean": 4.74,
-        "stdev": 0.554,
-        "p50": 4.772,
-        "p95": 5.569,
-        "p99": 5.614
-      },
-      "toReady": {
-        "n": 60,
-        "mean": 2.959,
-        "stdev": 0.343,
-        "p50": 3.03,
-        "p95": 3.488,
-        "p99": 3.548
-      },
-      "readyToFirst": {
-        "n": 60,
-        "mean": 1.782,
-        "stdev": 0.274,
-        "p50": 1.775,
-        "p95": 2.36,
-        "p99": 2.45
-      },
-      "rssKbAfterReady": {
-        "n": 60,
-        "mean": 21027,
-        "stdev": 119.552,
-        "p50": 21004,
-        "p95": 21228,
-        "p99": 21256
-      },
-      "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
-    },
-    {
-      "candidate": "raw-bun",
-      "class": "C4",
-      "routeId": "users.get",
-      "total": {
-        "n": 60,
-        "mean": 4.499,
-        "stdev": 0.533,
-        "p50": 4.481,
-        "p95": 5.241,
-        "p99": 5.39
+        "mean": 3.056,
+        "stdev": 0.324,
+        "p50": 3.06,
+        "p95": 3.591,
+        "p99": 3.743
       },
       "toReady": {
         "n": 60,
         "mean": 2.87,
-        "stdev": 0.364,
-        "p50": 2.889,
-        "p95": 3.397,
-        "p99": 3.418
+        "stdev": 0.274,
+        "p50": 2.872,
+        "p95": 3.373,
+        "p99": 3.413
       },
       "readyToFirst": {
         "n": 60,
-        "mean": 1.629,
-        "stdev": 0.242,
-        "p50": 1.614,
-        "p95": 2.075,
-        "p99": 2.114
+        "mean": 0.186,
+        "stdev": 0.06,
+        "p50": 0.184,
+        "p95": 0.303,
+        "p99": 0.33
       },
       "rssKbAfterReady": {
         "n": 60,
-        "mean": 19907.267,
-        "stdev": 140.63,
-        "p50": 19904,
-        "p95": 20200,
-        "p99": 20208
+        "mean": 9171.6,
+        "stdev": 187.605,
+        "p50": 9208,
+        "p95": 9444,
+        "p99": 9488
       },
       "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "velqu",
+      "class": "C1",
+      "routeId": "js.text",
+      "total": {
+        "n": 60,
+        "mean": 3.106,
+        "stdev": 0.296,
+        "p50": 3.133,
+        "p95": 3.592,
+        "p99": 3.764
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.863,
+        "stdev": 0.252,
+        "p50": 2.916,
+        "p95": 3.217,
+        "p99": 3.322
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 0.243,
+        "stdev": 0.088,
+        "p50": 0.223,
+        "p95": 0.372,
+        "p99": 0.597
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 9171.533,
+        "stdev": 188.189,
+        "p50": 9244,
+        "p95": 9420,
+        "p99": 9492
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "velqu",
+      "class": "C2",
+      "routeId": "js.json",
+      "total": {
+        "n": 60,
+        "mean": 3.137,
+        "stdev": 0.308,
+        "p50": 3.143,
+        "p95": 3.665,
+        "p99": 3.764
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.891,
+        "stdev": 0.257,
+        "p50": 2.889,
+        "p95": 3.268,
+        "p99": 3.352
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 0.246,
+        "stdev": 0.075,
+        "p50": 0.235,
+        "p95": 0.363,
+        "p99": 0.438
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 9123.6,
+        "stdev": 189.652,
+        "p50": 9164,
+        "p95": 9432,
+        "p99": 9436
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "velqu",
+      "class": "C3",
+      "routeId": "hello.get",
+      "total": {
+        "n": 60,
+        "mean": 3.138,
+        "stdev": 0.257,
+        "p50": 3.129,
+        "p95": 3.567,
+        "p99": 3.675
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.877,
+        "stdev": 0.196,
+        "p50": 2.899,
+        "p95": 3.207,
+        "p99": 3.231
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 0.261,
+        "stdev": 0.107,
+        "p50": 0.237,
+        "p95": 0.401,
+        "p99": 0.436
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 9116.267,
+        "stdev": 193.057,
+        "p50": 9084,
+        "p95": 9436,
+        "p99": 9484
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "velqu",
+      "class": "C3b",
+      "routeId": "users.create",
+      "total": {
+        "n": 60,
+        "mean": 3.182,
+        "stdev": 0.333,
+        "p50": 3.229,
+        "p95": 3.709,
+        "p99": 3.908
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.89,
+        "stdev": 0.26,
+        "p50": 2.938,
+        "p95": 3.227,
+        "p99": 3.316
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 0.292,
+        "stdev": 0.101,
+        "p50": 0.282,
+        "p95": 0.411,
+        "p99": 0.596
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 9190,
+        "stdev": 182.419,
+        "p50": 9232,
+        "p95": 9488,
+        "p99": 9512
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "velqu",
+      "class": "C4",
+      "routeId": "users.get",
+      "total": {
+        "n": 60,
+        "mean": 3.398,
+        "stdev": 0.408,
+        "p50": 3.358,
+        "p95": 3.957,
+        "p99": 4.755
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.904,
+        "stdev": 0.279,
+        "p50": 2.898,
+        "p95": 3.203,
+        "p99": 3.405
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 0.494,
+        "stdev": 0.205,
+        "p50": 0.451,
+        "p95": 0.685,
+        "p99": 0.754
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 9763.4,
+        "stdev": 135.962,
+        "p50": 9808,
+        "p95": 9960,
+        "p99": 9980
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "velqu",
+      "class": "C5",
+      "routeId": "async.timer",
+      "total": {
+        "n": 60,
+        "mean": 14.296,
+        "stdev": 0.349,
+        "p50": 14.295,
+        "p95": 14.829,
+        "p99": 15.098
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.871,
+        "stdev": 0.242,
+        "p50": 2.898,
+        "p95": 3.286,
+        "p99": 3.302
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 11.425,
+        "stdev": 0.248,
+        "p50": 11.384,
+        "p95": 11.584,
+        "p99": 11.942
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 9240.6,
+        "stdev": 172.616,
+        "p50": 9276,
+        "p95": 9504,
+        "p99": 9516
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-rust",
+      "class": "C0",
+      "routeId": "health.live",
+      "total": {
+        "n": 60,
+        "mean": 0.89,
+        "stdev": 0.274,
+        "p50": 0.846,
+        "p95": 1.317,
+        "p99": 1.403
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 0.703,
+        "stdev": 0.158,
+        "p50": 0.672,
+        "p95": 0.985,
+        "p99": 1.061
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 0.188,
+        "stdev": 0.172,
+        "p50": 0.16,
+        "p95": 0.296,
+        "p99": 0.357
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 3326.133,
+        "stdev": 52.842,
+        "p50": 3340,
+        "p95": 3388,
+        "p99": 3408
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-rust",
+      "class": "C1",
+      "routeId": "js.text",
+      "total": {
+        "n": 60,
+        "mean": 0.876,
+        "stdev": 0.219,
+        "p50": 0.827,
+        "p95": 1.304,
+        "p99": 1.418
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 0.719,
+        "stdev": 0.172,
+        "p50": 0.687,
+        "p95": 1.012,
+        "p99": 1.115
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 0.157,
+        "stdev": 0.067,
+        "p50": 0.137,
+        "p95": 0.279,
+        "p99": 0.403
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 3314.467,
+        "stdev": 58.96,
+        "p50": 3320,
+        "p95": 3412,
+        "p99": 3416
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-rust",
+      "class": "C2",
+      "routeId": "js.json",
+      "total": {
+        "n": 60,
+        "mean": 0.901,
+        "stdev": 0.194,
+        "p50": 0.919,
+        "p95": 1.192,
+        "p99": 1.247
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 0.736,
+        "stdev": 0.158,
+        "p50": 0.749,
+        "p95": 0.988,
+        "p99": 1.021
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 0.166,
+        "stdev": 0.047,
+        "p50": 0.168,
+        "p95": 0.255,
+        "p99": 0.279
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 3308.867,
+        "stdev": 53.835,
+        "p50": 3312,
+        "p95": 3384,
+        "p99": 3400
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-rust",
+      "class": "C3",
+      "routeId": "hello.get",
+      "total": {
+        "n": 60,
+        "mean": 0.9,
+        "stdev": 0.205,
+        "p50": 0.922,
+        "p95": 1.187,
+        "p99": 1.453
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 0.739,
+        "stdev": 0.177,
+        "p50": 0.734,
+        "p95": 0.957,
+        "p99": 1.134
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 0.161,
+        "stdev": 0.047,
+        "p50": 0.157,
+        "p95": 0.234,
+        "p99": 0.3
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 3322.8,
+        "stdev": 52.917,
+        "p50": 3328,
+        "p95": 3404,
+        "p99": 3424
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-rust",
+      "class": "C3b",
+      "routeId": "users.create",
+      "total": {
+        "n": 60,
+        "mean": 0.924,
+        "stdev": 0.225,
+        "p50": 0.916,
+        "p95": 1.235,
+        "p99": 1.47
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 0.721,
+        "stdev": 0.153,
+        "p50": 0.719,
+        "p95": 0.951,
+        "p99": 1.013
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 0.204,
+        "stdev": 0.116,
+        "p50": 0.175,
+        "p95": 0.309,
+        "p99": 0.464
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 3313.4,
+        "stdev": 57.67,
+        "p50": 3324,
+        "p95": 3412,
+        "p99": 3424
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-rust",
+      "class": "C4",
+      "routeId": "users.get",
+      "total": {
+        "n": 60,
+        "mean": 0.916,
+        "stdev": 0.181,
+        "p50": 0.899,
+        "p95": 1.238,
+        "p99": 1.262
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 0.739,
+        "stdev": 0.143,
+        "p50": 0.719,
+        "p95": 0.945,
+        "p99": 1.038
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 0.177,
+        "stdev": 0.059,
+        "p50": 0.163,
+        "p95": 0.287,
+        "p99": 0.356
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 3320.133,
+        "stdev": 56.195,
+        "p50": 3332,
+        "p95": 3408,
+        "p99": 3412
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-rust",
+      "class": "C5",
+      "routeId": "async.timer",
+      "total": {
+        "n": 60,
+        "mean": 12.042,
+        "stdev": 0.264,
+        "p50": 12.033,
+        "p95": 12.352,
+        "p99": 12.413
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 0.74,
+        "stdev": 0.129,
+        "p50": 0.756,
+        "p95": 0.943,
+        "p99": 0.982
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 11.302,
+        "stdev": 0.186,
+        "p50": 11.272,
+        "p95": 11.397,
+        "p99": 11.545
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 3338.6,
+        "stdev": 57.294,
+        "p50": 3344,
+        "p95": 3420,
+        "p99": 3428
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-bun",
+      "class": "C0",
+      "routeId": "health.live",
+      "total": {
+        "n": 60,
+        "mean": 4.013,
+        "stdev": 0.549,
+        "p50": 4.067,
+        "p95": 4.811,
+        "p99": 4.958
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.714,
+        "stdev": 0.349,
+        "p50": 2.72,
+        "p95": 3.251,
+        "p99": 3.348
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 1.299,
+        "stdev": 0.258,
+        "p50": 1.301,
+        "p95": 1.71,
+        "p99": 1.736
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 18927.533,
+        "stdev": 116.225,
+        "p50": 18924,
+        "p95": 19152,
+        "p99": 19180
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-bun",
+      "class": "C1",
+      "routeId": "js.text",
+      "total": {
+        "n": 60,
+        "mean": 4.02,
+        "stdev": 0.594,
+        "p50": 3.937,
+        "p95": 5.069,
+        "p99": 5.345
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.763,
+        "stdev": 0.366,
+        "p50": 2.757,
+        "p95": 3.374,
+        "p99": 3.445
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 1.258,
+        "stdev": 0.276,
+        "p50": 1.204,
+        "p95": 1.678,
+        "p99": 1.995
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 18661.733,
+        "stdev": 108.252,
+        "p50": 18640,
+        "p95": 18820,
+        "p99": 18900
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-bun",
+      "class": "C2",
+      "routeId": "js.json",
+      "total": {
+        "n": 60,
+        "mean": 4.266,
+        "stdev": 0.725,
+        "p50": 4.332,
+        "p95": 5.514,
+        "p99": 5.652
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.844,
+        "stdev": 0.411,
+        "p50": 2.883,
+        "p95": 3.469,
+        "p99": 3.627
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 1.421,
+        "stdev": 0.345,
+        "p50": 1.381,
+        "p95": 1.968,
+        "p99": 2.191
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 18915,
+        "stdev": 114.103,
+        "p50": 18920,
+        "p95": 19128,
+        "p99": 19224
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-bun",
+      "class": "C3",
+      "routeId": "hello.get",
+      "total": {
+        "n": 60,
+        "mean": 4.285,
+        "stdev": 0.57,
+        "p50": 4.348,
+        "p95": 4.988,
+        "p99": 5.125
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.86,
+        "stdev": 0.35,
+        "p50": 2.901,
+        "p95": 3.315,
+        "p99": 3.332
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 1.425,
+        "stdev": 0.29,
+        "p50": 1.43,
+        "p95": 1.902,
+        "p99": 1.965
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 19446.867,
+        "stdev": 116.452,
+        "p50": 19440,
+        "p95": 19692,
+        "p99": 19732
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-bun",
+      "class": "C3b",
+      "routeId": "users.create",
+      "total": {
+        "n": 60,
+        "mean": 4.105,
+        "stdev": 0.568,
+        "p50": 4.093,
+        "p95": 4.985,
+        "p99": 5.098
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.681,
+        "stdev": 0.333,
+        "p50": 2.7,
+        "p95": 3.234,
+        "p99": 3.249
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 1.424,
+        "stdev": 0.267,
+        "p50": 1.391,
+        "p95": 1.849,
+        "p99": 1.952
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 20986.333,
+        "stdev": 93.119,
+        "p50": 20992,
+        "p95": 21116,
+        "p99": 21208
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
+    },
+    {
+      "candidate": "raw-bun",
+      "class": "C4",
+      "routeId": "users.get",
+      "total": {
+        "n": 60,
+        "mean": 4.015,
+        "stdev": 0.602,
+        "p50": 4.012,
+        "p95": 4.898,
+        "p99": 5.001
+      },
+      "toReady": {
+        "n": 60,
+        "mean": 2.65,
+        "stdev": 0.357,
+        "p50": 2.689,
+        "p95": 3.189,
+        "p99": 3.319
+      },
+      "readyToFirst": {
+        "n": 60,
+        "mean": 1.365,
+        "stdev": 0.308,
+        "p50": 1.317,
+        "p95": 1.887,
+        "p99": 2.173
+      },
+      "rssKbAfterReady": {
+        "n": 60,
+        "mean": 19813.267,
+        "stdev": 110.397,
+        "p50": 19804,
+        "p95": 20048,
+        "p99": 20080
+      },
+      "failures": 0,
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
     },
     {
       "candidate": "raw-bun",
@@ -796,38 +796,38 @@
       "routeId": "async.timer",
       "total": {
         "n": 60,
-        "mean": 14.753,
-        "stdev": 0.534,
-        "p50": 14.783,
-        "p95": 15.707,
-        "p99": 15.935
+        "mean": 14.219,
+        "stdev": 0.669,
+        "p50": 14.201,
+        "p95": 15.253,
+        "p99": 15.7
       },
       "toReady": {
         "n": 60,
-        "mean": 2.939,
-        "stdev": 0.355,
-        "p50": 2.957,
-        "p95": 3.489,
-        "p99": 3.639
+        "mean": 2.701,
+        "stdev": 0.39,
+        "p50": 2.688,
+        "p95": 3.329,
+        "p99": 3.392
       },
       "readyToFirst": {
         "n": 60,
-        "mean": 11.814,
-        "stdev": 0.226,
-        "p50": 11.798,
-        "p95": 12.251,
-        "p99": 12.296
+        "mean": 11.518,
+        "stdev": 0.309,
+        "p50": 11.512,
+        "p95": 11.989,
+        "p99": 12.271
       },
       "rssKbAfterReady": {
         "n": 60,
-        "mean": 20865.733,
-        "stdev": 98.548,
+        "mean": 20858.267,
+        "stdev": 82.091,
         "p50": 20836,
-        "p95": 21104,
-        "p99": 21116
+        "p95": 21032,
+        "p99": 21080
       },
       "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
     },
     {
       "candidate": "elysia2",
@@ -835,38 +835,38 @@
       "routeId": "health.live",
       "total": {
         "n": 60,
-        "mean": 51.89,
-        "stdev": 2.106,
-        "p50": 51.596,
-        "p95": 55.689,
-        "p99": 57.179
+        "mean": 46.566,
+        "stdev": 2.229,
+        "p50": 46.71,
+        "p95": 49.367,
+        "p99": 50.458
       },
       "toReady": {
         "n": 60,
-        "mean": 43.677,
-        "stdev": 1.563,
-        "p50": 43.509,
-        "p95": 46.29,
-        "p99": 47.563
+        "mean": 39.379,
+        "stdev": 1.596,
+        "p50": 39.439,
+        "p95": 41.841,
+        "p99": 42.143
       },
       "readyToFirst": {
         "n": 60,
-        "mean": 8.213,
-        "stdev": 0.772,
-        "p50": 8.157,
-        "p95": 9.452,
-        "p99": 9.616
+        "mean": 7.187,
+        "stdev": 0.83,
+        "p50": 7.087,
+        "p95": 8.574,
+        "p99": 8.89
       },
       "rssKbAfterReady": {
         "n": 60,
-        "mean": 44685.067,
-        "stdev": 262.812,
-        "p50": 44696,
-        "p95": 45092,
-        "p99": 45216
+        "mean": 44432.733,
+        "stdev": 258.724,
+        "p50": 44452,
+        "p95": 44772,
+        "p99": 44816
       },
       "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
     },
     {
       "candidate": "elysia2",
@@ -874,38 +874,38 @@
       "routeId": "js.text",
       "total": {
         "n": 60,
-        "mean": 51.974,
-        "stdev": 2.311,
-        "p50": 51.833,
-        "p95": 55.687,
-        "p99": 56.994
+        "mean": 46.506,
+        "stdev": 4.37,
+        "p50": 45.353,
+        "p95": 50.911,
+        "p99": 51.754
       },
       "toReady": {
         "n": 60,
-        "mean": 43.628,
-        "stdev": 1.753,
-        "p50": 43.364,
-        "p95": 46.606,
-        "p99": 48.109
+        "mean": 39.55,
+        "stdev": 3.629,
+        "p50": 38.511,
+        "p95": 42.411,
+        "p99": 43.244
       },
       "readyToFirst": {
         "n": 60,
-        "mean": 8.347,
-        "stdev": 0.831,
-        "p50": 8.131,
-        "p95": 9.902,
-        "p99": 10.341
+        "mean": 6.956,
+        "stdev": 0.992,
+        "p50": 6.768,
+        "p95": 8.51,
+        "p99": 9.25
       },
       "rssKbAfterReady": {
         "n": 60,
-        "mean": 44801.2,
-        "stdev": 235.937,
-        "p50": 44820,
-        "p95": 45176,
-        "p99": 45208
+        "mean": 44568.867,
+        "stdev": 246.1,
+        "p50": 44628,
+        "p95": 44896,
+        "p99": 44948
       },
       "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
     },
     {
       "candidate": "elysia2",
@@ -913,38 +913,38 @@
       "routeId": "js.json",
       "total": {
         "n": 60,
-        "mean": 52.21,
-        "stdev": 2.771,
-        "p50": 52.088,
-        "p95": 56.698,
-        "p99": 58.532
+        "mean": 46.008,
+        "stdev": 2.46,
+        "p50": 45.945,
+        "p95": 49.999,
+        "p99": 51.83
       },
       "toReady": {
         "n": 60,
-        "mean": 43.911,
-        "stdev": 2.073,
-        "p50": 43.742,
-        "p95": 47.379,
-        "p99": 48.85
+        "mean": 38.984,
+        "stdev": 1.668,
+        "p50": 38.981,
+        "p95": 41.902,
+        "p99": 43.103
       },
       "readyToFirst": {
         "n": 60,
-        "mean": 8.298,
-        "stdev": 0.86,
-        "p50": 8.236,
-        "p95": 9.682,
-        "p99": 9.84
+        "mean": 7.023,
+        "stdev": 0.975,
+        "p50": 6.754,
+        "p95": 8.797,
+        "p99": 9.372
       },
       "rssKbAfterReady": {
         "n": 60,
-        "mean": 44686.4,
-        "stdev": 302.203,
-        "p50": 44724,
-        "p95": 45160,
-        "p99": 45188
+        "mean": 44432.8,
+        "stdev": 296.523,
+        "p50": 44500,
+        "p95": 44788,
+        "p99": 44844
       },
       "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
     },
     {
       "candidate": "elysia2",
@@ -952,38 +952,38 @@
       "routeId": "hello.get",
       "total": {
         "n": 60,
-        "mean": 74.893,
-        "stdev": 3.462,
-        "p50": 74.877,
-        "p95": 82.154,
-        "p99": 83.349
+        "mean": 67.806,
+        "stdev": 3.047,
+        "p50": 67.734,
+        "p95": 72.361,
+        "p99": 73.984
       },
       "toReady": {
         "n": 60,
-        "mean": 43.479,
-        "stdev": 1.668,
-        "p50": 43.532,
-        "p95": 46.344,
-        "p99": 47.031
+        "mean": 39.575,
+        "stdev": 1.754,
+        "p50": 39.574,
+        "p95": 41.913,
+        "p99": 42.335
       },
       "readyToFirst": {
         "n": 60,
-        "mean": 31.414,
-        "stdev": 2.093,
-        "p50": 31.395,
-        "p95": 36.241,
-        "p99": 36.813
+        "mean": 28.231,
+        "stdev": 1.62,
+        "p50": 28.115,
+        "p95": 30.898,
+        "p99": 31.163
       },
       "rssKbAfterReady": {
         "n": 60,
-        "mean": 48859.933,
-        "stdev": 230.946,
-        "p50": 48892,
-        "p95": 49196,
-        "p99": 49288
+        "mean": 48738.933,
+        "stdev": 220.455,
+        "p50": 48784,
+        "p95": 49016,
+        "p99": 49040
       },
       "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
     },
     {
       "candidate": "elysia2",
@@ -991,38 +991,38 @@
       "routeId": "users.create",
       "total": {
         "n": 60,
-        "mean": 75.628,
-        "stdev": 3.117,
-        "p50": 75.261,
-        "p95": 81.224,
-        "p99": 82.14
+        "mean": 67.526,
+        "stdev": 3.247,
+        "p50": 66.703,
+        "p95": 73.246,
+        "p99": 74.077
       },
       "toReady": {
         "n": 60,
-        "mean": 43.775,
-        "stdev": 1.755,
-        "p50": 43.292,
-        "p95": 46.496,
-        "p99": 48.071
+        "mean": 39.178,
+        "stdev": 1.659,
+        "p50": 38.78,
+        "p95": 42.49,
+        "p99": 42.897
       },
       "readyToFirst": {
         "n": 60,
-        "mean": 31.852,
-        "stdev": 1.701,
-        "p50": 31.689,
-        "p95": 35.749,
-        "p99": 36.097
+        "mean": 28.348,
+        "stdev": 1.712,
+        "p50": 28.147,
+        "p95": 31.291,
+        "p99": 31.586
       },
       "rssKbAfterReady": {
         "n": 60,
-        "mean": 50517.467,
-        "stdev": 273.008,
-        "p50": 50556,
-        "p95": 50948,
-        "p99": 50972
+        "mean": 50246.467,
+        "stdev": 297.74,
+        "p50": 50300,
+        "p95": 50640,
+        "p99": 50644
       },
       "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
     },
     {
       "candidate": "elysia2",
@@ -1030,38 +1030,38 @@
       "routeId": "users.get",
       "total": {
         "n": 60,
-        "mean": 75.168,
-        "stdev": 3.236,
-        "p50": 74.292,
-        "p95": 80.613,
-        "p99": 82.437
+        "mean": 68.267,
+        "stdev": 4.313,
+        "p50": 68.193,
+        "p95": 73.907,
+        "p99": 76.206
       },
       "toReady": {
         "n": 60,
-        "mean": 43.586,
-        "stdev": 1.743,
-        "p50": 43.214,
-        "p95": 47,
-        "p99": 47.184
+        "mean": 39.31,
+        "stdev": 1.842,
+        "p50": 39.071,
+        "p95": 42.091,
+        "p99": 42.278
       },
       "readyToFirst": {
         "n": 60,
-        "mean": 31.583,
-        "stdev": 1.745,
-        "p50": 31.343,
-        "p95": 34.699,
-        "p99": 35.385
+        "mean": 28.957,
+        "stdev": 3.047,
+        "p50": 28.754,
+        "p95": 32.144,
+        "p99": 32.878
       },
       "rssKbAfterReady": {
         "n": 60,
-        "mean": 49045.933,
-        "stdev": 249.005,
-        "p50": 49096,
-        "p95": 49372,
-        "p99": 49440
+        "mean": 48837.667,
+        "stdev": 295.399,
+        "p50": 48892,
+        "p95": 49260,
+        "p99": 49280
       },
       "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
     },
     {
       "candidate": "elysia2",
@@ -1069,38 +1069,38 @@
       "routeId": "async.timer",
       "total": {
         "n": 60,
-        "mean": 87.565,
-        "stdev": 3.063,
-        "p50": 87.06,
-        "p95": 92.552,
-        "p99": 93.977
+        "mean": 80.953,
+        "stdev": 3.403,
+        "p50": 81.07,
+        "p95": 85.765,
+        "p99": 86.725
       },
       "toReady": {
         "n": 60,
-        "mean": 43.3,
-        "stdev": 1.533,
-        "p50": 42.98,
-        "p95": 46.257,
-        "p99": 46.654
+        "mean": 39.769,
+        "stdev": 1.659,
+        "p50": 39.585,
+        "p95": 42.58,
+        "p99": 43.312
       },
       "readyToFirst": {
         "n": 60,
-        "mean": 44.266,
-        "stdev": 1.922,
-        "p50": 44.054,
-        "p95": 47.917,
-        "p99": 48.067
+        "mean": 41.184,
+        "stdev": 1.948,
+        "p50": 41.417,
+        "p95": 44.145,
+        "p99": 44.459
       },
       "rssKbAfterReady": {
         "n": 60,
-        "mean": 50206.467,
-        "stdev": 253.108,
-        "p50": 50268,
-        "p95": 50512,
-        "p99": 50572
+        "mean": 50035,
+        "stdev": 266.419,
+        "p50": 50072,
+        "p95": 50368,
+        "p99": 50468
       },
       "failures": 0,
-      "raw": "benchmarks/raw/cold-start/cold-1796250436608.jsonl"
+      "raw": "benchmarks/raw/cold-start/cold-1797166254399.jsonl"
     }
   ]
 }
