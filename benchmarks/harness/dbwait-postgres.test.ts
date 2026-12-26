@@ -79,6 +79,16 @@ live("db-wait postgres adapter (live network)", () => {
     await cleanup.close();
   });
 
+  test("unsigned-32 seed beyond INTEGER range seeds, reopens, matches reference", async () => {
+    const p = prefix();
+    const store = await PostgresSeededStore.open(url!, 2147483648, 3, p);
+    expect(await store.digest()).toBe(new SeededStore(2147483648, 3).digest());
+    await store.close();
+    const reopened = await PostgresSeededStore.open(url!, 2147483648, 3, p);
+    await reopened.assertSeeded();
+    await reopened.drop();
+  });
+
   test("invalid prefix and seed are rejected before touching storage", async () => {
     await expect(PostgresSeededStore.open(url!, 1, 1, "bad;DROP")).rejects.toThrow(/prefix/);
     await expect(PostgresSeededStore.open(url!, 1.5, 1, prefix())).rejects.toThrow(/seed/);

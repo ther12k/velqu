@@ -62,27 +62,36 @@ export class PostgresSeededStore {
       const present = new Set(tables.map((r) => r.table_name));
       if (present.size === 0) {
         // First initialization only: no prior state exists to drift from.
-        await store.sql.unsafe(`CREATE TABLE ${store.kv} (id TEXT PRIMARY KEY, payload TEXT NOT NULL)`);
-        await store.sql.unsafe(
-          `CREATE TABLE ${store.meta} (seed INTEGER NOT NULL, count INTEGER NOT NULL, digest TEXT NOT NULL)`,
-        );
-        await store.sql.unsafe(`INSERT INTO ${store.meta} (seed, count, digest) VALUES ($1, $2, $3)`, [
-          seed,
-          count,
-          store.expectedDigest,
-        ]);
-        await store.reset();
+        // Tables + marker + rows commit atomically (Postgres DDL is
+        // transactional), so a failed init leaves no half state behind.
+        // Seed is decimal TEXT: the shared contract accepts every safe
+        // integer (LCG is unsigned 32-bit), which overflows INTEGER.
+        const rows = generateSeedRows(seed, count);
+        await store.sql.begin(async (tx) => {
+          await tx.unsafe(`CREATE TABLE ${store.kv} (id TEXT PRIMARY KEY, payload TEXT NOT NULL)`);
+          await tx.unsafe(
+            `CREATE TABLE ${store.meta} (seed TEXT NOT NULL, count INTEGER NOT NULL, digest TEXT NOT NULL)`,
+          );
+          await tx.unsafe(`INSERT INTO ${store.meta} (seed, count, digest) VALUES ($1, $2, $3)`, [
+            String(seed),
+            count,
+            store.expectedDigest,
+          ]);
+          for (const r of rows)
+            await tx.unsafe(`INSERT INTO ${store.kv} (id, payload) VALUES ($1, $2)`, [r.id, r.payload]);
+        });
+        await store.assertSeeded();
       } else {
         // Existing state (including all rows deleted): fail closed.
         if (!present.has(store.meta) || !present.has(store.kv))
           throw new Error("db-wait: existing database is missing its seed marker; refusing to reseed");
         const meta = (await store.sql.unsafe(`SELECT seed, count, digest FROM ${store.meta}`)) as {
-          seed: number;
+          seed: string;
           count: number;
           digest: string;
         }[];
         const row = meta[0];
-        if (!row || meta.length !== 1 || row.seed !== seed || row.count !== count || row.digest !== store.expectedDigest)
+        if (!row || meta.length !== 1 || row.seed !== String(seed) || row.count !== count || row.digest !== store.expectedDigest)
           throw new Error("db-wait: state drifted from seeded digest; reset required before measuring");
         await store.assertSeeded();
       }
